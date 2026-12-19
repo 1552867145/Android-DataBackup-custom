@@ -25,6 +25,7 @@ import com.xayah.core.model.util.set
 import com.xayah.core.service.R
 import com.xayah.core.service.model.NecessaryInfo
 import com.xayah.core.service.packages.AbstractPackagesService
+import com.xayah.core.service.util.IncrementalBackupUtil
 import com.xayah.core.service.util.IncrementalContext
 import com.xayah.core.service.util.PackagesBackupUtil
 import com.xayah.core.util.DateUtil
@@ -112,13 +113,42 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
 
     /**
      * 本次任务是否参与增量（跳过重打 / 借用保护版本）。
-     * 云端必须为 false：云端备份「先写本地暂存目录 → 再上传」，一旦暂存目录残留旧归档，
-     * 跳过判定会命中并连带跳过上传 → 远端主备份缺该类型（本地不会，因为本地 SKIP 时文件本就在原位）。
+     * 云端同样支持增量，但必须基于远端 manifest 判定（见 [mRemoteIncremental]），
+     * 不能拿本地暂存归档判断，否则可能跳过上传导致远端缺件。
      */
     protected open val mIncrementalEnabled: Boolean = true
 
+    /** 是否以远端 manifest 作为增量判定依据（云端实现为 true）。 */
+    protected open val mRemoteIncremental: Boolean = false
+    protected open fun startPackageMetrics(): (() -> String)? = null
+    protected open val usePackageSnapshots: Boolean = false
+
+    protected open suspend fun allRemoteUnchanged(p: PackageEntity, unchanged: Set<DataType>): Boolean =
+        mPackagesBackupUtil.allRemoteTypesUnchanged(p, unchanged)
+
+    /** 计算远端主目录中与当前源一致的类型集合；本地实现恒为空。 */
+    protected open suspend fun computeRemoteUnchangedTypes(
+        p: PackageEntity,
+        decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+        mainDir: String,
+    ): Set<DataType> = emptySet()
+
+    /** 解析当前远端主目录（preserve 关闭 / 无主记录时用于远端增量判定）。 */
+    protected open suspend fun resolveCurrentRemoteMainDir(p: PackageEntity): String? = null
+
+    /** 构造传给各类型备份的增量上下文。 */
+    protected open suspend fun buildIncrementalContext(
+        decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+        refDir: String?,
+        remoteUnchanged: Set<DataType>,
+    ): IncrementalContext = IncrementalContext(
+        enabled = true,
+        refDir = refDir,
+        decisions = decisions,
+    )
+
     abstract suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String, ctx: IncrementalContext)
-    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {}
+    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String, p: PackageEntity): Boolean = true
     protected open suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onConfigsSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onIconsSaved(path: String, entity: ProcessingInfoEntity) {}
@@ -219,8 +249,8 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
     }
 
     override suspend fun onProcessing() {
-        // createTargetDirs() before readStatFs().
-        mTaskEntity.update(rawBytes = mTaskRepo.getRawBytes(TaskType.PACKAGE), availableBytes = mTaskRepo.getAvailableBytes(OpType.BACKUP), totalBytes = mTaskRepo.getTotalBytes(OpType.BACKUP), totalCount = mPkgEntities.size)
+        // Preprocessing creates the actual archive directory: local destination or cloud staging.
+        mTaskEntity.update(rawBytes = mTaskRepo.getRawBytes(TaskType.PACKAGE), availableBytes = mTaskRepo.getAvailableBytes(OpType.BACKUP, mRootDir), totalBytes = mTaskRepo.getTotalBytes(OpType.BACKUP, mRootDir), totalCount = mPkgEntities.size)
         log { "Task count: ${mPkgEntities.size}." }
 
         val killAppOption = mContext.readKillAppOption().first()
@@ -241,6 +271,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                 )
                 log { "Current package: ${pkg.packageEntity}" }
 
+                val metrics = startPackageMetrics()
                 killApp(killAppOption, pkg)
 
                 pkg.update(state = OperationState.PROCESSING)
@@ -265,21 +296,48 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                 // 保留历史备份 + 增量协同：
                 //  - 全部选中类型都没变 → 连归档都不做，逐类型直接命中主目录 manifest 走 SKIP
                 //  - 有变化 → 归档旧主备份，并把归档目录作为「借用来源」：未变化的类型从保护版本继承归档，只有变化的类型重打
-                //  - 云端（mIncrementalEnabled=false）完全不参与：云端是「先写本地暂存再上传」，
-                //    暂存目录若因上次任务中断而残留，跳过判定会命中 → 上传被跳过 → 远端主备份缺该类型
-                val decisions = if (mIncrementalEnabled) mPackagesBackupUtil.evaluateIncremental(p) else emptyMap()
+                //  - 云端基于远端 manifest 判定，本地暂存残留不会影响跳过判定；云端未变化类型从远端保护版本迁移回新主目录
+                val decisions = if (mIncrementalEnabled) mPackagesBackupUtil.evaluateIncremental(p, apkOnly = usePackageSnapshots) else emptyMap()
+                var remoteUnchanged = emptySet<DataType>()
                 var refDir: String? = null
-                if (preserveBackups) {
-                    val existingMain = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, 0L, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
-                    if (existingMain != null) {
-                        val mainDir = resolveMainBackupDir(existingMain)
-                        val unchanged = mainDir != null && runCatching { mPackagesBackupUtil.allTypesUnchanged(p, decisions, mainDir) }.getOrDefault(false)
-                        if (unchanged.not()) refDir = archiveMainBackup(existingMain)
-                        log { "Preserve: allTypesUnchanged=$unchanged, reuse source=$refDir" }
+                val existingMain = if (preserveBackups) {
+                    mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, 0L, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
+                } else {
+                    null
+                }
+                if (existingMain != null) {
+                    val mainDir = resolveMainBackupDir(existingMain)
+                    if (mainDir != null && mRemoteIncremental) {
+                        remoteUnchanged = computeRemoteUnchangedTypes(p, decisions, mainDir)
+                    }
+                    val unchanged = when {
+                        mRemoteIncremental -> try {
+                            mainDir != null && allRemoteUnchanged(p, remoteUnchanged)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "Backup preflight: ${e.message}")
+                            pkg.update(state = OperationState.ERROR)
+                            mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                            return@executeAtLeast
+                        }
+                        mainDir != null -> runCatching { mPackagesBackupUtil.allTypesUnchanged(p, decisions, mainDir) }.getOrDefault(false)
+                        else -> false
+                    }
+                    if (unchanged.not()) {
+                        refDir = archiveMainBackup(existingMain)
+                        // 云端归档结果不明确时不能假设新主目录已有归档，保守回退为全量备份。
+                        if (mRemoteIncremental && refDir == null) remoteUnchanged = emptySet()
+                    }
+                    log { "Preserve: allTypesUnchanged=$unchanged, reuse source=$refDir" }
+                } else if (mRemoteIncremental) {
+                    val mainDir = resolveCurrentRemoteMainDir(p)
+                    if (mainDir != null) {
+                        remoteUnchanged = computeRemoteUnchangedTypes(p, decisions, mainDir)
                     }
                 }
                 val ctx = if (mIncrementalEnabled) {
-                    IncrementalContext(enabled = true, refDir = refDir, decisions = decisions)
+                    buildIncrementalContext(decisions = decisions, refDir = refDir, remoteUnchanged = remoteUnchanged)
                 } else {
                     IncrementalContext.DISABLED
                 }
@@ -306,8 +364,16 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                             extraInfo = p.extraInfo.copy(activated = false)
                         )
                         val configDst = PathUtil.getPackageRestoreConfigDst(dstDir = dstDir)
-                        mRootService.writeJson(data = restoreEntity, dst = configDst)
-                        onConfigSaved(path = configDst, archivesRelativeDir = resolveArchiveRelativeDir(p))
+                        val saved = runCatchingOnService {
+                            check(mRootService.writeJson(data = restoreEntity, dst = configDst).isSuccess)
+                            check(onConfigSaved(path = configDst, archivesRelativeDir = resolveArchiveRelativeDir(p), p = p))
+                        }
+                        if (!saved) {
+                            pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "Failed to save backup config")
+                            pkg.update(state = OperationState.ERROR)
+                            mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                            return@executeAtLeast
+                        }
                         mPackageDao.upsert(restoreEntity)
                         mPackageDao.upsert(cleanP)
                         pkg.update(packageEntity = cleanP)
@@ -322,6 +388,10 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     pkg.update(dataType = DataType.PACKAGE_DATA, state = OperationState.ERROR)
                     pkg.update(dataType = DataType.PACKAGE_OBB, state = OperationState.ERROR)
                     pkg.update(dataType = DataType.PACKAGE_MEDIA, state = OperationState.ERROR)
+                }
+                metrics?.invoke()?.let { summary ->
+                    log { summary }
+                    pkg.update(dataType = DataType.PACKAGE_USER, log = "${pkg.userInfo.log}\n$summary".trim())
                 }
                 pkg.update(state = if (pkg.isSuccess) OperationState.DONE else OperationState.ERROR)
             }

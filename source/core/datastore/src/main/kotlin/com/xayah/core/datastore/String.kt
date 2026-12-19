@@ -11,6 +11,12 @@ import com.xayah.core.model.util.of
 import kotlinx.coroutines.flow.map
 
 // -----------------------------------------Keys-----------------------------------------
+private val KeySnapshotCheckResult = stringPreferencesKey("snapshot_check_result")
+fun Context.readSnapshotCheckResult() = readStoreString(KeySnapshotCheckResult, "")
+suspend fun Context.saveSnapshotCheckResult(value: String) {
+    saveStoreString(KeySnapshotCheckResult, value)
+}
+
 val KeyBackupSavePath = stringPreferencesKey("backup_save_path")
 val KeyAppVersionName = stringPreferencesKey("app_version_name")
 val KeyCloudActivatedAccountName = stringPreferencesKey("cloud_activated_account_name")

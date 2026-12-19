@@ -33,6 +33,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.xayah.core.datastore.KeySnapshotStrict
+import com.xayah.core.datastore.KeySnapshotWeekly
+import com.xayah.core.datastore.readSnapshotCheckResult
+import com.xayah.core.work.WorkManagerInitializer
 import com.xayah.core.datastore.KeyBackupConfigs
 import com.xayah.core.datastore.KeyBackupItself
 import com.xayah.core.datastore.KeyCheckKeystore
@@ -136,7 +140,7 @@ fun PageBackupSettings() {
 
                 val splitSize by context.readCloudSplitSize().collectAsStateWithLifecycle(initialValue = CloudSplitSize.DISABLED)
                 val splitSizeIndex by remember(splitSize) { mutableIntStateOf(splitSize.ordinal) }
-                // 行点击打开选择弹窗（关闭 / 1 GB / 2 GB / 4 GB）
+                // 行点击打开选择弹窗（关闭 / 128 MB / 256 MB / 512 MB / 1 GB / 2 GB / 4 GB）
                 suspend fun pickSplitSize() {
                     val (state, selectedIndex) = dialogState.select(
                         title = context.getString(R.string.cloud_split_size),
@@ -175,6 +179,20 @@ fun PageBackupSettings() {
                 ) {
                     pickSplitSize()
                 }
+
+                Switchable(
+                    key = KeySnapshotStrict, defValue = false,
+                    title = stringResource(R.string.snapshot_strict),
+                    checkedText = stringResource(R.string.snapshot_strict_desc),
+                )
+                val auditResult by context.readSnapshotCheckResult().collectAsStateWithLifecycle(initialValue = "")
+                Switchable(
+                    key = KeySnapshotWeekly, defValue = false,
+                    title = stringResource(R.string.snapshot_weekly),
+                    checkedText = stringResource(R.string.snapshot_weekly_desc),
+                    desc = auditResult.takeIf { it.isNotBlank() },
+                    onCheckedChange = { WorkManagerInitializer.scheduleSnapshotCheck(context, it) },
+                )
 
                 val compressionType by context.readCompressionType().collectAsStateWithLifecycle(initialValue = CompressionType.ZSTD)
                 // 与「保留历史备份」同一形态：开关控制展开/折叠（默认展开，行为与之前一致）

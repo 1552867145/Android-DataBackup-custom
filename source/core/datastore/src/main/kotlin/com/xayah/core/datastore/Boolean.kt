@@ -33,6 +33,10 @@ val KeyCustomCompressionLevel = booleanPreferencesKey("custom_compression_level"
 val KeyCustomCompressionThreads = booleanPreferencesKey("custom_compression_threads")
     val KeyFixDataOwnership = booleanPreferencesKey("fix_data_ownership")
     val KeyDefaultBackupAll = booleanPreferencesKey("default_backup_all")
+val KeySnapshotStrict = booleanPreferencesKey("snapshot_strict")
+val KeySnapshotWeekly = booleanPreferencesKey("snapshot_weekly")
+fun Context.readSnapshotStrict() = readStoreBoolean(key = KeySnapshotStrict, defValue = false)
+fun Context.readSnapshotWeekly() = readStoreBoolean(key = KeySnapshotWeekly, defValue = false)
 val KeyCloudPkgOnlyDir = booleanPreferencesKey("cloud_pkg_only_dir")
 
 // -----------------------------------------Read-----------------------------------------

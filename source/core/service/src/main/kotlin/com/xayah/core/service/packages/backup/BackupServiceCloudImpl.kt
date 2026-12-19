@@ -18,17 +18,26 @@ import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.model.util.get
 import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.WebDAVClientImpl
+import com.xayah.core.service.util.PackagesSnapshotBackupUtil
+import com.xayah.core.util.FileSnapshotChainUtil
+import com.xayah.core.util.SnapshotCommitCoordinator
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.service.util.CommonBackupUtil
+import com.xayah.core.service.util.IncrementalBackupUtil
 import com.xayah.core.service.util.IncrementalContext
 import com.xayah.core.service.util.PackagesBackupUtil
 import com.xayah.core.util.DateUtil
 import com.xayah.core.util.PathUtil
+import com.xayah.core.util.PackageMaintenanceGate
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
 import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
 
@@ -64,25 +73,173 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     override suspend fun onTargetDirsCreated() {
-        mCloudRepo.getClient().also { (c, e) ->
-            mCloudEntity = e
-            mClient = c
+        var phase = false
+        try {
+            mCloudRepo.getClient().also { (c, e) ->
+                mCloudEntity = e
+                mClient = c
+            }
+            if (mClient is WebDAVClientImpl) {
+                phase = beginMaintenancePhase(requireLease = false)
+                val lease = PackageMaintenanceGate.acquire(mContext.cacheDir, "WebDAV packages backup task ${mTaskEntity.id}")
+                synchronized(maintenanceStateLock) { maintenanceLease = lease }
+                log { "Local maintenance gate acquired for WebDAV packages backup." }
+            }
+
+            mRemotePath = mCloudEntity.remote
+            mRemoteAppsDir = mPathUtil.getCloudRemoteAppsDir(mRemotePath)
+            mRemoteConfigsDir = mPathUtil.getCloudRemoteConfigsDir(mRemotePath)
+            mTaskEntity.update(cloud = mCloudEntity.name, backupDir = mRemotePath)
+            mPkgOnlyDir = mContext.readCloudPkgOnlyDir().first()
+            if (mPkgOnlyDir) log { "Cloud pkg-only dir name is enabled, uploading with legacy (package name only) directory names." }
+
+            log { "Trying to create: $mRemoteAppsDir." }
+            log { "Trying to create: $mRemoteConfigsDir." }
+            mClient.mkdirRecursively(mRemoteAppsDir)
+            mClient.mkdirRecursively(mRemoteConfigsDir)
+        } catch (e: Throwable) {
+            maintenanceInitializationFailure = e.message ?: e.javaClass.simpleName
+            releaseMaintenanceLease()
+            if (::mClient.isInitialized && mClient is WebDAVClientImpl) runCatching { mClient.disconnect() }
+            throw e
+        } finally {
+            if (phase) endMaintenancePhase()
         }
+    }
 
-        mRemotePath = mCloudEntity.remote
-        mRemoteAppsDir = mPathUtil.getCloudRemoteAppsDir(mRemotePath)
-        mRemoteConfigsDir = mPathUtil.getCloudRemoteConfigsDir(mRemotePath)
-        mTaskEntity.update(cloud = mCloudEntity.name, backupDir = mRemotePath)
-        mPkgOnlyDir = mContext.readCloudPkgOnlyDir().first()
-        if (mPkgOnlyDir) log { "Cloud pkg-only dir name is enabled, uploading with legacy (package name only) directory names." }
+    private fun requireMaintenanceLease() {
+        if (!::mClient.isInitialized && maintenanceInitializationFailure != null) {
+            error("Cloud target initialization failed: $maintenanceInitializationFailure")
+        }
+        if (::mClient.isInitialized && mClient is WebDAVClientImpl) {
+            synchronized(maintenanceStateLock) {
+                check(!maintenanceDestroyRequested && maintenanceLease != null) {
+                    "WebDAV packages backup blocked: local maintenance gate is not held or service was stopped. ${maintenanceInitializationFailure.orEmpty()}"
+                }
+            }
+        }
+    }
 
-        log { "Trying to create: $mRemoteAppsDir." }
-        log { "Trying to create: $mRemoteConfigsDir." }
-        mClient.mkdirRecursively(mRemoteAppsDir)
-        mClient.mkdirRecursively(mRemoteConfigsDir)
+    override suspend fun onProcessing() {
+        var phase = false
+        try {
+            // The base preprocessing records failures and continues. A failed gate must stop writes.
+            try {
+                phase = beginMaintenancePhase()
+            } catch (e: IllegalStateException) {
+                val reason = e.message ?: "WebDAV packages backup blocked by local maintenance gate"
+                maintenanceInitializationFailure = reason
+                log { reason }
+                mPkgEntities.forEach { pkg ->
+                    pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = reason)
+                    pkg.update(state = OperationState.ERROR)
+                }
+                mTaskEntity.update(totalCount = mPkgEntities.size, successCount = 0, failureCount = mPkgEntities.size)
+                return
+            }
+            super.onProcessing()
+        } catch (e: Throwable) {
+            releaseMaintenanceLease()
+            throw e
+        } finally {
+            if (phase) endMaintenancePhase()
+        }
+    }
+
+    override suspend fun beforePostProcessing() {
+        try {
+            requireMaintenanceLease()
+        } catch (e: IllegalStateException) {
+            log { "Skipping WebDAV cloud postprocessing: ${e.message}" }
+            return
+        }
+        super.beforePostProcessing()
+    }
+
+    override suspend fun onPostProcessing(entity: ProcessingInfoEntity) {
+        var phase = false
+        try {
+            try {
+                phase = beginMaintenancePhase()
+            } catch (e: IllegalStateException) {
+                entity.update(state = OperationState.ERROR, progress = 1f, log = "Cloud postprocessing skipped: ${e.message}")
+                return
+            }
+            super.onPostProcessing(entity)
+        } catch (e: Throwable) {
+            releaseMaintenanceLease()
+            throw e
+        } finally {
+            if (phase) endMaintenancePhase()
+        }
+    }
+
+    override suspend fun afterPostProcessing() {
+        var phase = false
+        try {
+            // This includes the existing preserved-version cleanup after clear()/disconnect().
+            try {
+                phase = beginMaintenancePhase()
+            } catch (e: IllegalStateException) {
+                log { "Skipping WebDAV completion and preserved-version cleanup: ${e.message}" }
+                return
+            }
+            super.afterPostProcessing()
+        } finally {
+            releaseMaintenanceLease()
+            if (phase) endMaintenancePhase()
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            val idle = synchronized(maintenanceStateLock) {
+                maintenanceDestroyRequested = true
+                maintenanceActiveCalls == 0
+            }
+            // stopSelf does not cancel the caller's coroutine. Keep its lease until it exits.
+            if (idle) releaseMaintenanceLease()
+        } finally {
+            super.onDestroy()
+        }
+    }
+
+    private fun beginMaintenancePhase(requireLease: Boolean = true): Boolean {
+        if (requireLease && !::mClient.isInitialized && maintenanceInitializationFailure != null) {
+            error("Cloud target initialization failed: $maintenanceInitializationFailure")
+        }
+        if (!::mClient.isInitialized || mClient !is WebDAVClientImpl) return false
+        synchronized(maintenanceStateLock) {
+            check(!maintenanceDestroyRequested) { "WebDAV packages backup service was stopped" }
+            if (requireLease) requireMaintenanceLease()
+            maintenanceActiveCalls++
+        }
+        return true
+    }
+
+    private fun endMaintenancePhase() {
+        val release = synchronized(maintenanceStateLock) {
+            maintenanceActiveCalls--
+            maintenanceDestroyRequested && maintenanceActiveCalls == 0
+        }
+        if (release) releaseMaintenanceLease()
+    }
+
+    private fun releaseMaintenanceLease() {
+        val lease = synchronized(maintenanceStateLock) {
+            maintenanceLease.also { maintenanceLease = null }
+        } ?: return
+        runCatching { lease.close() }.onFailure { failure ->
+            log { "Failed to release local maintenance gate: ${failure.message}" }
+        }
     }
 
     private fun getRemoteAppDir(archivesRelativeDir: String) = "${mRemoteAppsDir}/${archivesRelativeDir}"
+
+    // WebDAV 非 404 会抛异常，FTP 断连可能静默返回 false；无法确认存在时一律按不存在处理，
+    // 让增量判定保守退化为全量备份，绝不因探测失败漏传。
+    private fun remoteExists(path: String): Boolean =
+        runCatching { mClient.exists(path) }.getOrDefault(false)
 
     // 「云端目录名不含中文」开关：开启后云端目录走 legacyArchivesRelativeDir（纯包名），
     // 避免不支持 UTF-8 文件名的 FTP/网盘服务器出现乱码目录甚至上传失败。本地目录名不受影响。
@@ -94,17 +251,98 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     /**
-     * 云端不参与增量：见 [mIncrementalEnabled] 说明。云端若命中「未变化跳过」，上传会被连带跳过，
-     * 而远端新主备份目录此时是空的 → 远端缺件。
+     * 云端同样支持增量，但必须基于远端 manifest 判定（[mRemoteIncremental] = true）。
+     * 未变化类型若已随 preserve 归档，则从远端保护版本迁回新主目录，不重新打包上传。
      */
-    override val mIncrementalEnabled: Boolean = false
+    override val mIncrementalEnabled: Boolean = true
+    override val mRemoteIncremental: Boolean = true
+    override fun startPackageMetrics(): (() -> String)? {
+        snapshots.clearPreflight()
+        return (mClient as? WebDAVClientImpl)?.measureTransfers()
+    }
+    override val usePackageSnapshots: Boolean get() = mClient is WebDAVClientImpl
+
+    @Inject
+    lateinit var snapshots: PackagesSnapshotBackupUtil
+
+    override suspend fun allRemoteUnchanged(p: PackageEntity, unchanged: Set<DataType>): Boolean {
+        val dav = mClient as? WebDAVClientImpl ?: return super.allRemoteUnchanged(p, unchanged)
+        if (with(mPackagesBackupUtil) { p.getDataSelected(DataType.PACKAGE_APK) } && DataType.PACKAGE_APK !in unchanged) return false
+        return snapshots.allUnchanged(dav, mRemotePath, p)
+    }
+
+    override suspend fun resolveMainBackupDir(existingMain: PackageEntity): String? {
+        val srcNew = "${mRemoteAppsDir}/${existingMain.archivesRelativeDir}"
+        val srcLegacy = "${mRemoteAppsDir}/${existingMain.legacyArchivesRelativeDir}"
+        return if (remoteExists(srcNew)) srcNew
+        else if (remoteExists(srcLegacy)) srcLegacy
+        else null
+    }
+
+    override suspend fun resolveCurrentRemoteMainDir(p: PackageEntity): String? {
+        val dir = getRemoteAppDir(resolveArchiveRelativeDir(p))
+        return dir.takeIf { remoteExists(it) }
+    }
+
+    override suspend fun computeRemoteUnchangedTypes(
+        p: PackageEntity,
+        decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+        mainDir: String,
+    ): Set<DataType> = mPackagesBackupUtil.computeRemoteUnchanged(
+        p = p,
+        decisions = decisions,
+        client = mClient,
+        mainDir = mainDir,
+    )
+
+    override suspend fun buildIncrementalContext(
+        decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+        refDir: String?,
+        remoteUnchanged: Set<DataType>,
+    ): IncrementalContext = IncrementalContext(
+        enabled = true,
+        refDir = refDir,
+        decisions = decisions,
+        remoteClient = mClient,
+        remoteRefDir = refDir,
+        remoteUnchanged = remoteUnchanged,
+    )
 
     override suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String, ctx: IncrementalContext) {
+        val dav = mClient as? WebDAVClientImpl
+        if (dav != null && type != DataType.PACKAGE_APK) {
+            snapshots.backup(dav, mRemotePath, p, type, t)
+            t.update(dataType = type, progress = 1f)
+            t.update(processingIndex = t.processingIndex + 1)
+            return
+        }
         val remoteAppDir = getRemoteAppDir(resolveArchiveRelativeDir(p))
-        val result = if (type == DataType.PACKAGE_APK) {
-            mPackagesBackupUtil.backupApk(p = p, t = t, r = r, dstDir = dstDir, ctx = ctx)
+        if (type in ctx.remoteUnchanged) {
+            val remoteRefDir = ctx.remoteRefDir
+            if (remoteRefDir == null) {
+                // 远端主目录中的归档与当前源一致，原地保留即可。
+                t.update(dataType = type, state = OperationState.SKIP, progress = 1f)
+                t.update(processingIndex = t.processingIndex + 1)
+                return
+            }
+            val srcArchive = mPackagesBackupUtil.archiveDstIn(remoteRefDir, type, p)
+            if (mCloudRepo.migrateRemoteArchive(client = mClient, srcArchive = srcArchive, dstDir = remoteAppDir)) {
+                t.update(dataType = type, state = OperationState.SKIP, progress = 1f)
+                t.update(processingIndex = t.processingIndex + 1)
+                return
+            }
+            log { "Failed to migrate unchanged archive for $type, fallback to full backup." }
+        }
+        // 迁移失败的类型必须从 remoteUnchanged 移除，否则 backupApk/backupData 会再次直接 SKIP。
+        val effectiveCtx = if (type in ctx.remoteUnchanged) {
+            ctx.copy(remoteUnchanged = ctx.remoteUnchanged - type)
         } else {
-            mPackagesBackupUtil.backupData(p = p, t = t, r = r, dataType = type, dstDir = dstDir, ctx = ctx)
+            ctx
+        }
+        val result = if (type == DataType.PACKAGE_APK) {
+            mPackagesBackupUtil.backupApk(p = p, t = t, r = r, dstDir = dstDir, ctx = effectiveCtx)
+        } else {
+            mPackagesBackupUtil.backupData(p = p, t = t, r = r, dataType = type, dstDir = dstDir, ctx = effectiveCtx)
         }
         if (result.isSuccess && t.get(type).state != OperationState.SKIP) {
             mPackagesBackupUtil.upload(client = mClient, p = p, t = t, dataType = type, srcDir = dstDir, dstDir = remoteAppDir)
@@ -113,8 +351,20 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         t.update(processingIndex = t.processingIndex + 1)
     }
 
-    override suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {
-        mCloudRepo.upload(client = mClient, src = path, dstDir = getRemoteAppDir(archivesRelativeDir))
+    override suspend fun onConfigSaved(path: String, archivesRelativeDir: String, p: PackageEntity): Boolean {
+        val dir = getRemoteAppDir(archivesRelativeDir)
+        val dav = mClient as? WebDAVClientImpl
+        if (dav != null) {
+            // The version pointer follows the config when the user preserves a backup.
+            // Older preserved directories without it must never follow the current head.
+            val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
+            SnapshotCommitCoordinator(dav, root).readHead()?.let { head ->
+                val pointer = "$dir/${FileSnapshotChainUtil.HEAD_FILE_NAME}"
+                dav.replaceTextStrict(pointer, FileSnapshotChainUtil.serializeHead(head))
+                check(FileSnapshotChainUtil.parseHead(dav.readTextStrict(pointer)) == head)
+            }
+        }
+        return mCloudRepo.upload(client = mClient, src = path, dstDir = dir).isSuccess
     }
 
     override suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {
@@ -177,15 +427,15 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     // 修复：保留历史备份在云场景失效。归档旧主备份需在远程执行 rename，否则旧备份被新备份上传覆盖。
-    // 返回 null：云端无本地可借用的归档（增量「继承」只对本地生效）
+    // 返回归档后的远端目录：未变化类型据此从保护版本迁移回新主目录；失败返回 null，由调用方回退全量。
     override suspend fun archiveMainBackup(existingMain: PackageEntity): String? {
         // 定位现存主备份的真实路径：先按新（应用名_包名）找，再回退旧（纯包名），
         // 这样无论「云端目录仅用包名」开关处于哪种状态都能命中现有目录。
         val srcNew = "${mRemoteAppsDir}/${existingMain.archivesRelativeDir}"
         val srcLegacy = "${mRemoteAppsDir}/${existingMain.legacyArchivesRelativeDir}"
-        val isLegacy = !mClient.exists(srcNew) && mClient.exists(srcLegacy)
+        val isLegacy = !remoteExists(srcNew) && remoteExists(srcLegacy)
         val src = if (isLegacy) srcLegacy else srcNew
-        if (!mClient.exists(src)) return null
+        if (!remoteExists(src)) return null
 
         // 归档必须落在**源目录自身的父目录**下（即 src 后追加 @preserveId）。
         // 若按 archivesRelativeDir 算目标，开关在两次备份间翻转时会变成跨父目录 rename，
@@ -194,21 +444,73 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         var preserveId = DateUtil.getPreserveTimestamp()
         var archived = existingMain.copy(indexInfo = existingMain.indexInfo.copy(preserveId = preserveId))
         var dst = "${mRemoteAppsDir}/${preserveArchiveRelativeDir(srcRel, preserveId)}"
-        while (mClient.exists(dst)) {
+        while (remoteExists(dst)) {
             preserveId = DateUtil.nextPreserveTimestamp(preserveId)
             archived = existingMain.copy(indexInfo = existingMain.indexInfo.copy(preserveId = preserveId))
             dst = "${mRemoteAppsDir}/${preserveArchiveRelativeDir(srcRel, preserveId)}"
         }
 
-        // 写新 config（preserveId 已更新）到本地临时目录，上传到远程 src，再远程改名
-        val tmpDir = mPathUtil.getCloudTmpDir()
-        val tmpJsonPath = PathUtil.getPackageRestoreConfigDst(tmpDir)
-        mRootService.writeJson(data = archived, dst = tmpJsonPath)
-        mCloudRepo.upload(client = mClient, src = tmpJsonPath, dstDir = src)
-        mRootService.deleteRecursively(tmpDir)
-        mClient.renameTo(src, dst)
-        mPackageDao.upsert(archived)
-        return null
+        // 使用本任务独占的临时目录：绝不复用/删除整个云端暂存目录，避免并发或失败时误删其他暂存文件。
+        val tmpDir = File(
+            mContext.cacheDir,
+            "preserve_${System.currentTimeMillis()}_${UUID.randomUUID()}",
+        )
+        try {
+            if (tmpDir.mkdirs().not()) {
+                log { "Failed to create preserve temp dir: ${tmpDir.path}" }
+                return null
+            }
+            val tmpJsonPath = PathUtil.getPackageRestoreConfigDst(tmpDir.path)
+            val writeResult = mRootService.writeJson(data = archived, dst = tmpJsonPath)
+            if (writeResult.isSuccess.not()) {
+                log { "Failed to write archived config for $src: ${writeResult.outString}" }
+                return null
+            }
+            val uploadResult = mCloudRepo.upload(client = mClient, src = tmpJsonPath, dstDir = src)
+            if (uploadResult.isSuccess.not()) {
+                log { "Failed to upload archived config to $src: ${uploadResult.outString.take(300)}" }
+                return null
+            }
+
+            var renamed = false
+            try {
+                mClient.renameTo(src, dst)
+                renamed = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log { "Failed to rename archived cloud backup: $src -> $dst: ${e.message}" }
+            }
+            if (renamed.not()) {
+                // rename 失败：src 仍在原位，但 config 已被改成 archived；尽量写回原记录，
+                // 避免主目录被扫描成 preserveId 非 0 的幽灵历史版本。
+                try {
+                    val restoreWrite = mRootService.writeJson(data = existingMain, dst = tmpJsonPath)
+                    if (restoreWrite.isSuccess) {
+                        val restoreUpload = mCloudRepo.upload(client = mClient, src = tmpJsonPath, dstDir = src)
+                        if (restoreUpload.isSuccess.not()) {
+                            log { "Failed to restore config for $src: ${restoreUpload.outString.take(300)}" }
+                        }
+                    } else {
+                        log { "Failed to write original config for $src: ${restoreWrite.outString}" }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    log { "Failed to restore config for $src: ${e.message}" }
+                }
+                return null
+            }
+            mPackageDao.upsert(archived)
+            return dst
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log { "Failed to archive main cloud backup $src: ${e.message}" }
+            return null
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     // 修复：清理超量旧归档需在远程执行删除，否则远程旧版本不会被真正删除
@@ -218,9 +520,11 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         // FTP 的 exists() 断连时静默返回 false 会让远端旧目录变成幽灵。重建短连接再删。
         var removed = false
         mCloudRepo.withClient(name = mCloudEntity.name) { client, _ ->
-            val dir = if (client.exists(dirNew)) dirNew else "${mRemoteAppsDir}/${old.legacyArchivesRelativeDir}"
-            if (client.exists(dir)) client.deleteRecursively(dir)
-            removed = client.exists(dir).not()
+            val dir = if (runCatching { client.exists(dirNew) }.getOrDefault(false)) dirNew
+            else "${mRemoteAppsDir}/${old.legacyArchivesRelativeDir}"
+            if (runCatching { client.exists(dir) }.getOrDefault(false)) client.deleteRecursively(dir)
+            // 删除后的复查无法确认时按「仍存在」处理，保留 DB 记录，避免产生幽灵版本。
+            removed = runCatching { client.exists(dir) }.getOrDefault(true).not()
         }
         if (removed) {
             mPackageDao.delete(old.id)
@@ -251,4 +555,9 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     private lateinit var mRemoteAppsDir: String
     private lateinit var mRemoteConfigsDir: String
     private var mPkgOnlyDir = false
+    private var maintenanceLease: AutoCloseable? = null
+    private var maintenanceInitializationFailure: String? = null
+    private val maintenanceStateLock = Any()
+    private var maintenanceActiveCalls = 0
+    private var maintenanceDestroyRequested = false
 }

@@ -22,20 +22,29 @@ import android.os.StatFs
 import android.os.UserHandle
 import android.os.UserHandleHidden
 import android.os.UserManagerHidden
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.view.SurfaceControlHidden
 import androidx.core.content.pm.PermissionInfoCompat
 import com.android.server.display.DisplayControl
 import com.topjohnwu.superuser.ShellUtils
+import com.google.gson.stream.JsonReader
 import com.xayah.core.datastore.ConstantUtil.DEFAULT_IDLE_TIMEOUT
 import com.xayah.core.hiddenapi.castTo
 import com.xayah.core.model.database.PackagePermission
 import com.xayah.core.rootservice.IRemoteRootService
 import com.xayah.core.rootservice.parcelables.PathParcelable
+import com.xayah.core.rootservice.parcelables.SnapshotEntryParcelable
 import com.xayah.core.rootservice.parcelables.StatFsParcelable
 import com.xayah.core.rootservice.parcelables.StorageStatsParcelable
 import com.xayah.core.rootservice.util.ExceptionUtil.tryOn
 import com.xayah.core.rootservice.util.ExceptionUtil.tryWithBoolean
 import com.xayah.core.rootservice.util.SsaidUtil
+import com.xayah.core.util.FileSnapshotChainUtil
+import com.xayah.core.util.PackageLogicalSnapshot
+import com.xayah.core.util.SnapshotTar
+import com.xayah.core.util.SnapshotInstaller
 import com.xayah.core.util.FileUtil
 import com.xayah.core.util.HashUtil
 import com.xayah.core.util.PathUtil
@@ -450,6 +459,317 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         )
     }
 
+    /**
+     * 严格扫描：任何目录读取、lstat、readlink 或非法条目类型都会使整次扫描失败，
+     * 返回 Parcel 中先写成功标志和错误信息，再写条目列表。不会把异常伪装成空目录。
+     */
+    override fun scanFileTreeStrict(path: String): ParcelFileDescriptor =
+        scanFileTreeStrictWithFilters(path, emptyArray(), emptyArray(), null)
+
+    override fun scanFileTreeStrictWithFilters(
+        path: String,
+        prunedRelativeDirs: Array<String>?,
+        excludedPatterns: Array<String>?,
+        previous: ParcelFileDescriptor?,
+    ): ParcelFileDescriptor = synchronized(lock) {
+        var ok = true
+        var error: String? = null
+        var entries: List<SnapshotEntryParcelable> = emptyList()
+        var scanner: SnapshotFileScanner? = null
+        try {
+            val index = previous?.let {
+                com.xayah.core.util.SnapshotHashIndex.read(ParcelFileDescriptor.AutoCloseInputStream(it))
+            } ?: com.xayah.core.util.SnapshotHashIndex.EMPTY
+            scanner = SnapshotFileScanner(index)
+            val present = try {
+                Os.lstat(path)
+                true
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.ENOENT) throw e
+                false
+            }
+            if (!present) {
+                ok = false
+                error = "SNAPSHOT_ROOT_MISSING"
+            } else entries = scanner.scan(
+                path = path,
+                prunedRelativeDirs = prunedRelativeDirs?.toList().orEmpty(),
+                excludedPatterns = excludedPatterns?.toList().orEmpty(),
+            )
+        } catch (t: Throwable) {
+            ok = false
+            error = t.message ?: t.javaClass.simpleName
+        }
+        writeToParcel { parcel ->
+            parcel.writeInt(if (ok) 1 else 0)
+            parcel.writeString(error)
+            parcel.writeLong(scanner?.hashedBytes ?: 0L)
+            parcel.writeInt(scanner?.reusedFiles ?: 0)
+            parcel.writeTypedList(entries)
+        }
+    }
+
+    /**
+     * 批量恢复元数据。调用方按“文件/软链接 → 目录（深到浅）”分块传入，
+     * 避免先把父目录改成不可遍历权限后无法处理子项。任何一项失败都立即返回 false。
+     */
+    override fun applySnapshotMetadata(entries: Array<SnapshotEntryParcelable>?): Boolean = synchronized(lock) {
+        if (entries == null) return@synchronized false
+        try {
+            entries.forEach { entry ->
+                if (entry.path.isBlank() || !File(entry.path).isAbsolute) {
+                    throw IOException("Invalid metadata path: ${entry.path}")
+                }
+                val mode = Os.lstat(entry.path).st_mode
+                require(when (entry.type) {
+                    SnapshotEntryParcelable.TYPE_DIR -> OsConstants.S_ISDIR(mode)
+                    SnapshotEntryParcelable.TYPE_FILE -> OsConstants.S_ISREG(mode)
+                    SnapshotEntryParcelable.TYPE_SYMLINK -> OsConstants.S_ISLNK(mode)
+                    else -> false
+                })
+                if (entry.uid >= 0 && entry.gid >= 0) {
+                    Os.lchown(entry.path, entry.uid, entry.gid)
+                }
+                if (entry.type != SnapshotEntryParcelable.TYPE_SYMLINK && entry.mode >= 0) {
+                    Os.chmod(entry.path, entry.mode and 0xFFF)
+                }
+                if (entry.mtime > 0L) {
+                    val link = entry.type == SnapshotEntryParcelable.TYPE_SYMLINK
+                    if (link || !File(entry.path).setLastModified(entry.mtime * 1000L)) {
+                        applyFileMtime(entry.path, entry.mtime, symlink = link)
+                    }
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isValidAbsolutePath(path: String): Boolean =
+        path.isNotBlank() && path.startsWith('/') && '\u0000' !in path
+
+    private fun normalizeAbsolutePath(path: String): String? {
+        if (!isValidAbsolutePath(path)) return null
+        val parts = ArrayDeque<String>()
+        path.split('/').forEach { part ->
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                else -> parts.addLast(part)
+            }
+        }
+        return "/" + parts.joinToString("/")
+    }
+
+    private fun mkdirsStrictInternal(path: String): Boolean {
+        val normalized = normalizeAbsolutePath(path) ?: return false
+        fun ensureDirectory(target: String): Boolean {
+            if (target == "/") return true
+            try {
+                val stat = Os.lstat(target)
+                return OsConstants.S_ISDIR(stat.st_mode)
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.ENOENT) return false
+            }
+            val parent = File(target).parent ?: return false
+            if (!ensureDirectory(parent)) return false
+            try {
+                Os.mkdir(target, 0x1ED)
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.EEXIST) return false
+            }
+            return runCatching {
+                val stat = Os.lstat(target)
+                OsConstants.S_ISDIR(stat.st_mode)
+            }.getOrDefault(false)
+        }
+        return runCatching { ensureDirectory(normalized) }.getOrDefault(false)
+    }
+
+    override fun mkdirsStrict(path: String): Boolean = synchronized(lock) {
+        mkdirsStrictInternal(path)
+    }
+
+    override fun movePathStrict(src: String, dst: String): Boolean = synchronized(lock) {
+        if (!isValidAbsolutePath(src) || !isValidAbsolutePath(dst)) return@synchronized false
+        val source = File(src).path
+        val target = File(dst).path
+        if (source == "/" || target == "/") return@synchronized false
+        try {
+            Os.lstat(source)
+            val parent = File(target).parent ?: return@synchronized false
+            if (!OsConstants.S_ISDIR(Os.lstat(parent).st_mode)) return@synchronized false
+            val targetExists = try {
+                Os.lstat(target)
+                true
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.ENOENT) return@synchronized false
+                false
+            }
+            if (targetExists) return@synchronized false
+            Os.rename(source, target)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun deletePathStrictInternal(path: String): Boolean {
+        if (!isValidAbsolutePath(path)) return false
+        val file = File(path)
+        if (file.path == "/") return false
+        val stat = try {
+            Os.lstat(file.path)
+        } catch (e: ErrnoException) {
+            return e.errno == OsConstants.ENOENT
+        } catch (_: Throwable) {
+            return false
+        }
+        return try {
+            if (OsConstants.S_ISDIR(stat.st_mode)) {
+                val children = file.listFiles() ?: return false
+                children.forEach { child ->
+                    if (!deletePathStrictInternal(child.absolutePath)) return false
+                }
+            }
+            Os.remove(file.path)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override fun deletePathStrict(path: String): Boolean = synchronized(lock) {
+        deletePathStrictInternal(path)
+    }
+
+    private fun validStage(stage: File): Boolean =
+        stage.name.matches(Regex("[.]databackup-[a-f0-9-]{36}")) && stage.canonicalFile == File(stage.parentFile!!.canonicalFile, stage.name) &&
+            stage.isAbsolute && stage.isDirectory && Os.lstat(stage.path).st_uid == 0
+
+    override fun createSnapshotStage(stage: String): Boolean = synchronized(lock) {
+        runCatching {
+            val dir = File(stage)
+            require(dir.name.matches(Regex("[.]databackup-[a-f0-9-]{36}")) && dir.isAbsolute)
+            require(dir.canonicalFile == File(dir.parentFile!!.canonicalFile, dir.name))
+            Os.mkdir(stage, 0x1c0)
+            Os.mkdir("$stage/new", 0x1c0)
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun extractSnapshotStream(
+        input: ParcelFileDescriptor, plan: ParcelFileDescriptor, stage: String, compressionType: String,
+    ): Boolean = synchronized(lock) {
+        ParcelFileDescriptor.AutoCloseInputStream(input).use { source ->
+            ParcelFileDescriptor.AutoCloseInputStream(plan).use { expected ->
+                // Empty stage is read-only verification before upload. The decoder forbids writes in that mode.
+                val tree = if (stage.isEmpty()) null else {
+                    require(validStage(File(stage)))
+                    File(File(stage).canonicalFile, "new").also {
+                        require(it.isDirectory && it.absoluteFile == it.canonicalFile)
+                    }
+                }
+                when (compressionType) {
+                    "TAR" -> SnapshotTar.extract(source, expected, tree)
+                    "ZSTD", "LZ4" -> SnapshotDecompressor.decompress(File(context.filesDir, "bin/zstd"), source) { SnapshotTar.extract(it, expected, tree) }
+                    else -> error("Unsupported snapshot compression")
+                }
+                true
+            }
+        }
+    }
+
+    private val pendingInstalls = mutableMapOf<String, SnapshotInstaller.Pending>()
+
+    override fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean = synchronized(lock) {
+        val pending = pendingInstalls.remove(stage) ?: return@synchronized false
+        if (!commit) pending.rollback()
+        true
+    }
+
+    override fun installSnapshotTree(
+        stage: String, dst: String, manifest: ParcelFileDescriptor, clean: Boolean,
+        protectedNames: Array<String>, uid: Int, gid: Int,
+    ): Boolean = synchronized(lock) {
+        // This local descriptor is written by the app. Inspect its schema with a bounded-memory
+        // stream, then rewind for the strict parser. A v2 representation is never made into v1.
+        val schema = ParcelFileDescriptor.dup(manifest.fileDescriptor).use { copy ->
+            ParcelFileDescriptor.AutoCloseInputStream(copy).bufferedReader().use { reader ->
+                JsonReader(reader).apply { isLenient = false }.use { json ->
+                    json.beginObject()
+                    var version: Int? = null
+                    while (json.hasNext() && version == null) {
+                        if (json.nextName() == "schemaVersion") version = json.nextInt() else json.skipValue()
+                    }
+                    requireNotNull(version) { "Missing install manifest schema" }
+                }
+            }
+        }
+        Os.lseek(manifest.fileDescriptor, 0, OsConstants.SEEK_SET)
+        val (archivePrefix, entries) = ParcelFileDescriptor.AutoCloseInputStream(manifest).bufferedReader().use {
+            when (schema) {
+                FileSnapshotChainUtil.SCHEMA_VERSION -> requireNotNull(FileSnapshotChainUtil.readManifest(it)).let { snapshot ->
+                    snapshot.archivePrefix to snapshot.entries
+                }
+                PackageLogicalSnapshot.SCHEMA_VERSION -> requireNotNull(PackageLogicalSnapshot.readManifest(it)).let { snapshot ->
+                    snapshot.archivePrefix to snapshot.entries
+                }
+                else -> error("Unsupported install manifest schema: $schema")
+            }
+        }
+        val dir = File(stage)
+        val target = File(dst)
+        require(validStage(dir) && dir.parentFile == target.parentFile && target.name == archivePrefix)
+        require(target.canonicalFile == File(target.parentFile!!.canonicalFile, target.name) && uid > 0 && gid >= 0)
+        val tree = File(dir, "new")
+        // This is a root-private tree of verified regular files. Create directories before links.
+        entries.filter { it.type == FileSnapshotChainUtil.EntryType.DIR }.forEach {
+            val path = File(tree, it.path)
+            check(path.isDirectory || path.mkdirs())
+        }
+        entries.filter { it.type == FileSnapshotChainUtil.EntryType.SYMLINK }.forEach {
+            Os.symlink(requireNotNull(it.symlinkTarget), File(tree, it.path).path)
+        }
+        // Files first, then deepest directories, so child creation cannot disturb restored mtimes.
+        val ordered = entries.sortedByDescending { it.path.count { c -> c == '/' } }
+        ordered.asSequence().map {
+            val type = when (it.type) {
+                FileSnapshotChainUtil.EntryType.FILE -> SnapshotEntryParcelable.TYPE_FILE
+                FileSnapshotChainUtil.EntryType.DIR -> SnapshotEntryParcelable.TYPE_DIR
+                FileSnapshotChainUtil.EntryType.SYMLINK -> SnapshotEntryParcelable.TYPE_SYMLINK
+            }
+            SnapshotEntryParcelable(File(tree, it.path).path, type, it.size, it.mtime, it.mode and 0xfff, uid, gid)
+        }.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) { "Metadata restore failed" } }
+
+        if (!target.exists()) {
+            Os.mkdir(dst, 0x1c0)
+            Os.chown(dst, uid, gid)
+        }
+        require(target.isDirectory)
+        val old = File(dir, "old")
+        check(old.mkdir())
+        pendingInstalls[stage] = SnapshotInstaller.publish(tree, target, old, clean, protectedNames.toSet(),
+            isDirectory = { OsConstants.S_ISDIR(Os.lstat(it.path).st_mode) },
+            rename = { from, to -> Os.rename(from.path, to.path) },
+        )
+        true
+    }
+
+    private fun applyFileMtime(path: String, epochSeconds: Long, symlink: Boolean) {
+        val command = if (symlink) {
+            listOf("/system/bin/touch", "-h", "-d", "@$epochSeconds", path)
+        } else {
+            listOf("/system/bin/touch", "-d", "@$epochSeconds", path)
+        }
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        val exitCode = process.waitFor()
+        if (exitCode != 0) {
+            throw IOException("Failed to restore mtime for $path (exit=$exitCode): ${output.take(200)}")
+        }
+    }
     override fun getPackageArchiveInfo(path: String): PackageInfo? = synchronized(lock) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             systemContext.packageManager.getPackageArchiveInfo(path, PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong()))?.apply {

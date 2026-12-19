@@ -17,8 +17,27 @@ object SplitUtil {
     const val PART_INFIX = ".part."
     private const val SUFFIX_LEN = 3
 
-    fun isPartOf(fileName: String, archiveName: String) =
-        fileName.startsWith("$archiveName$PART_INFIX")
+    data class ValidatedArchivePlan(
+        val archive: File,
+        val archiveName: String,
+        val partFiles: List<File>,
+        val parts: List<FileSnapshotChainUtil.ObjectPart>,
+        val totalSize: Long,
+        val md5: String,
+        val sidecarText: String,
+    )
+
+    /** 仅严格匹配 `<archiveName>.part.[a-z]{3}`，不接受额外尾缀或大小写变体。 */
+    fun isPartOf(fileName: String, archiveName: String): Boolean {
+        val prefix = "$archiveName$PART_INFIX"
+        if (!fileName.startsWith(prefix)) return false
+        val suffix = fileName.substring(prefix.length)
+        return suffix.length == SUFFIX_LEN && suffix.all { it in 'a'..'z' }
+    }
+
+    /** 严格大于阈值才分卷；等于阈值或关闭分卷时保持完整归档。 */
+    fun shouldSplit(archiveBytes: Long, thresholdBytes: Long): Boolean =
+        thresholdBytes > 0L && archiveBytes > thresholdBytes
 
     /** 按 [bytes] 字节/卷切分 [src]，分卷落在同目录（名前缀 `<src>.part.`） */
     suspend fun split(src: String, bytes: Long): ShellResult = BaseUtil.execute(
@@ -40,6 +59,64 @@ object SplitUtil {
             ?.sorted()
             ?.map { File(dir, it).path }
             .orEmpty()
+    }
+
+    /**
+     * 严格核对一次打包/分卷产物，供快照对象构造和上传前校验共用。
+     *
+     * - 未超阈值：只允许完整归档本身作为一个对象分卷。
+     * - 超阈值：只允许严格命名、升序、无重复、非空的 `.part.aaa/.aab/...` 分卷。
+     * - 所有分卷大小之和必须等于完整归档，且按序拼接后的 MD5 必须等于完整归档的整体 MD5。
+     */
+    fun validateArchivePlan(
+        archive: File,
+        partPaths: List<String>,
+        thresholdBytes: Long,
+    ): ValidatedArchivePlan {
+        require(archive.isFile) { "Archive is missing or not a file: ${archive.path}" }
+        val archiveSize = archive.length()
+        require(archiveSize > 0L) { "Archive is empty: ${archive.path}" }
+        val expectSplit = shouldSplit(archiveSize, thresholdBytes)
+        val archiveName = archive.name
+        val partFiles = partPaths.map { File(it) }
+
+        if (expectSplit) {
+            require(partFiles.size >= 2) { "Split archive has no parts: ${archive.path}" }
+            val names = partFiles.map { it.name }
+            require(names.size == names.toSet().size) { "Duplicate split part name" }
+            require(names == names.sorted()) { "Split parts are not in strict lexical order" }
+            require(names.all { isPartOf(it, archiveName) }) { "Invalid split part name" }
+            names.forEachIndexed { index, name ->
+                val ordinal = name.takeLast(SUFFIX_LEN).fold(0) { value, c -> value * 26 + (c - 'a') }
+                require(index == ordinal) { "Missing split part before $name" }
+            }
+        } else {
+            require(partFiles.size == 1 && partFiles.single().absoluteFile == archive.absoluteFile) {
+                "Unsplit archive must contain exactly the full archive"
+            }
+        }
+
+        partFiles.forEach { part ->
+            require(part.isFile) { "Missing archive part: ${part.path}" }
+            require(part.length() > 0L) { "Archive part is empty: ${part.path}" }
+        }
+        val totalSize = partFiles.sumOf { it.length() }
+        require(totalSize == archiveSize) {
+            "Archive part total size mismatch: expected=$archiveSize actual=$totalSize"
+        }
+        val md5 = SnapshotCommitCoordinator.combinedMd5(partFiles)
+        val fullMd5 = if (expectSplit) SnapshotCommitCoordinator.combinedMd5(listOf(archive)) else md5
+        require(md5 == fullMd5) { "Archive part content md5 mismatch" }
+
+        return ValidatedArchivePlan(
+            archive = archive,
+            archiveName = archiveName,
+            partFiles = partFiles,
+            parts = partFiles.map { FileSnapshotChainUtil.ObjectPart(name = it.name, size = it.length()) },
+            totalSize = totalSize,
+            md5 = md5,
+            sidecarText = "$md5  $archiveName",
+        )
     }
 
     /**

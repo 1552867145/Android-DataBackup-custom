@@ -8,6 +8,7 @@ import android.os.IBinder
 import android.os.RemoteException
 import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.withMainContext
+import com.xayah.core.util.withLog
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
@@ -63,13 +64,15 @@ abstract class AbstractProcessingServiceProxy {
      * Destroy the service.
      */
     fun destroyService(clearNotification: Boolean = false) {
-        if (clearNotification) NotificationUtil.cancel(context)
-        if (mConnection != null)
-            context.unbindService(mConnection!!)
-        mService?.stopSelf()
+        val connection = mConnection
+        val service = mService
         mBinder = null
         mService = null
         mConnection = null
+        if (clearNotification) runCatching { NotificationUtil.cancel(context) }.withLog()
+        if (connection != null) runCatching { context.unbindService(connection) }.withLog()
+        // A stale/unbound connection must not prevent stopSelf and the service's lease cleanup.
+        runCatching { service?.stopSelf() }.withLog()
     }
 
     private suspend fun getService(): AbstractProcessingService = withMainContext {

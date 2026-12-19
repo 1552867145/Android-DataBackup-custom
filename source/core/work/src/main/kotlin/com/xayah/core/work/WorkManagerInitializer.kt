@@ -3,6 +3,9 @@ package com.xayah.core.work
 import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import com.xayah.core.work.workers.SnapshotCheckWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
@@ -28,6 +31,22 @@ import com.xayah.core.work.workers.ScheduledBackupWorker
 import java.util.concurrent.TimeUnit
 
 object WorkManagerInitializer {
+    fun scheduleSnapshotCheck(context: Context, enabled: Boolean) {
+        val name = "webdav_snapshot_weekly"
+        val manager = WorkManager.getInstance(context)
+        if (!enabled) {
+            manager.cancelUniqueWork(name)
+            return
+        }
+        val request = PeriodicWorkRequestBuilder<SnapshotCheckWorker>(7, TimeUnit.DAYS)
+            .setConstraints(Constraints.Builder()
+                .setRequiresCharging(true)
+                .setRequiredNetworkType(NetworkType.UNMETERED)
+                .build())
+            .build()
+        manager.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP, request)
+    }
+
     /**
      * Fully initialize at app startup
      */

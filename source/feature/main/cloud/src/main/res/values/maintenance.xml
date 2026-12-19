@@ -1,0 +1,20 @@
+<resources>
+    <string name="maintenance_preview_title">实验维护预览</string>
+    <string name="maintenance_preview_entry_desc">OpenList WebDAV · packages · 仅生成只读计划</string>
+    <string name="maintenance_preview_result">维护预览结果</string>
+    <string name="maintenance_preview_warning">实验功能：rebase、GC 和自动触发均未启用。本次仅读取清单与目录元数据，不上传、移动或删除云端对象，不下载备份分卷。真实云端删除仍锁定，预览结果不代表执行授权。</string>
+    <string name="maintenance_preview_account">账号：%1$s\n远端目录：%2$s</string>
+    <string name="maintenance_preview_package">应用包名</string>
+    <string name="maintenance_preview_package_hint">例如 com.example.app；只预览该应用的 packages 备份。</string>
+    <string name="maintenance_preview_user">Android 用户 ID</string>
+    <string name="maintenance_preview_user_hint">输入非负整数；主用户通常为 0。</string>
+    <string name="maintenance_preview_keep">保留最近 N 个逻辑快照</string>
+    <string name="maintenance_preview_keep_hint">可留空，表示尚未配置、保留全部。填写正整数时仍保留全部保护版本。</string>
+    <string name="maintenance_preview_running">正在读取引用图和生成计划。计划只保存在本机。</string>
+    <string name="maintenance_preview_generate">生成只读计划</string>
+    <string name="maintenance_preview_again">重新预览</string>
+    <string name="maintenance_preview_close">关闭</string>
+    <string name="maintenance_preview_saved">本机计划文件：%1$s</string>
+    <string name="maintenance_preview_failed">触发原因：手动维护预览\n结果：预览中止，零云端修改\n阻断原因：%1$s</string>
+    <string name="maintenance_preview_cancelled">触发原因：手动维护预览\n结果：预览已取消，零云端修改</string>
+</resources>

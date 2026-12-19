@@ -223,13 +223,19 @@
     <string name="recommend">推荐</string>
     <string name="limited_4gb">4GB限制</string>
     <string name="outdated_fs_warning">此设备的文件系统不支持创建超过4GB的单文件。</string>
+    <string name="snapshot_strict">WebDAV 严格扫描</string>
+    <string name="snapshot_strict_desc">每次扫描都重算所有文件的 SHA-256，能发现大小和修改时间均未变的内容改动，耗时更长。</string>
+    <string name="snapshot_weekly">每周全量校验 WebDAV 快照</string>
+    <string name="snapshot_weekly_desc">在充电且网络不计流量时首次执行，此后每周执行。将下载当前 WebDAV 账户保留的所有应用快照分卷校验 MD5，流量可能很大。</string>
+    <string name="snapshot_ok">校验通过，已核对 %1$s 字节</string>
+    <string name="snapshot_failed">校验失败，请检查当前 WebDAV 账户及快照完整性。</string>
     <string name="cloud_split_size">云端分卷大小</string>
     <string name="cloud_split_size_desc">超过该大小的备份会分卷上传到云端</string>
     <string name="cloud_split_size_help">只影响云端上传：归档超过该大小时，上传前会切成多个分卷，用于绕开部分网盘（WebDAV 等）的单文件大小限制。
 
 本机备份不受影响，本地始终是一个完整文件；恢复时会按顺序下载各分卷并自动合并，数据与不分卷时完全一致。
 
-默认关闭。网盘单文件限制为 4G 时，选 2G 比较稳妥；1G 留给限制更严的网盘，4G 用于没有限制但想减小单次请求体积的场景。</string>
+默认关闭。WebDAV 连接不稳定时，建议选 256 MB 或 512 MB。分卷越小，单卷失败后需要重传的数据量越少。</string>
     <string name="cloud_split_size_1g">1 GB</string>
     <string name="cloud_split_size_2g">2 GB</string>
     <string name="cloud_split_size_4g">4 GB</string>

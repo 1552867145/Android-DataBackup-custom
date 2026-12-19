@@ -2,6 +2,7 @@ package com.xayah.core.rootservice;
 
 import com.xayah.core.rootservice.parcelables.StatFsParcelable;
 import com.xayah.core.rootservice.parcelables.StorageStatsParcelable;
+import com.xayah.core.rootservice.parcelables.SnapshotEntryParcelable;
 import com.xayah.core.model.database.PackagePermission;
 
 interface IRemoteRootService {
@@ -34,6 +35,16 @@ interface IRemoteRootService {
     StorageStatsParcelable queryStatsForPackage(in PackageInfo packageInfo, in UserHandle user);
     List<UserInfo> getUsers();
     ParcelFileDescriptor walkFileTree(String path);
+    ParcelFileDescriptor scanFileTreeStrict(String path);
+    ParcelFileDescriptor scanFileTreeStrictWithFilters(String path, in String[] prunedRelativeDirs, in String[] excludedPatterns, in ParcelFileDescriptor previous);
+    boolean applySnapshotMetadata(in SnapshotEntryParcelable[] entries);
+    boolean movePathStrict(String src, String dst);
+    boolean deletePathStrict(String path);
+    boolean mkdirsStrict(String path);
+    boolean createSnapshotStage(String stage);
+    boolean extractSnapshotStream(in ParcelFileDescriptor input, in ParcelFileDescriptor plan, String stage, String compressionType);
+    boolean installSnapshotTree(String stage, String dst, in ParcelFileDescriptor manifest, boolean clean, in String[] protectedNames, int uid, int gid);
+    boolean finishSnapshotInstall(String stage, boolean commit);
     PackageInfo getPackageArchiveInfo(String path);
     String getPackageSsaidAsUser(String packageName, int uid, int userId);
     void setPackageSsaidAsUser(String packageName, int uid, int userId, String ssaid);

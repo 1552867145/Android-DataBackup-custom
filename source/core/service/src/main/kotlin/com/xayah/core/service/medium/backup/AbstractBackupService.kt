@@ -224,8 +224,8 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
     }
 
     override suspend fun onProcessing() {
-        // createTargetDirs() before readStatFs().
-        mTaskEntity.update(rawBytes = mTaskRepo.getRawBytes(TaskType.MEDIA), availableBytes = mTaskRepo.getAvailableBytes(OpType.BACKUP), totalBytes = mTaskRepo.getTotalBytes(OpType.BACKUP), totalCount = mMediaEntities.size)
+        // Preprocessing creates the actual archive directory: local destination or cloud staging.
+        mTaskEntity.update(rawBytes = mTaskRepo.getRawBytes(TaskType.MEDIA), availableBytes = mTaskRepo.getAvailableBytes(OpType.BACKUP, mRootDir), totalBytes = mTaskRepo.getTotalBytes(OpType.BACKUP, mRootDir), totalCount = mMediaEntities.size)
         log { "Task count: ${mMediaEntities.size}." }
         mStrategy = mContext.readMediaBackupStrategy().first()
         val strategy = mStrategy
@@ -300,7 +300,12 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
                 } else {
                     media.update(state = OperationState.ERROR)
                 }
-                media.update(state = if (media.isSuccess) OperationState.DONE else OperationState.ERROR)
+                val finalState = when {
+                    media.mediaInfo.state == OperationState.SKIP -> OperationState.SKIP
+                    media.isSuccess -> OperationState.DONE
+                    else -> OperationState.ERROR
+                }
+                media.update(state = finalState)
             }
             mTaskEntity.update(processingIndex = mTaskEntity.processingIndex + 1)
         }

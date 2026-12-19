@@ -9,9 +9,11 @@ import com.xayah.core.data.repository.FilesRepo
 import com.xayah.core.data.repository.ScheduleRepository
 import com.xayah.core.data.repository.TaskRepository
 import com.xayah.core.model.ScheduleScope
+import com.xayah.core.model.OperationState
 import com.xayah.core.model.database.ScheduleEntity
 import com.xayah.core.model.includeApps
 import com.xayah.core.model.includeFiles
+import com.xayah.core.service.AbstractProcessingServiceProxy
 import com.xayah.core.service.medium.backup.ProcessingServiceProxyLocalImpl as MediumBackupProxy
 import com.xayah.core.service.packages.backup.ProcessingServiceProxyLocalImpl as PackagesBackupProxy
 import com.xayah.core.util.NotificationUtil
@@ -21,6 +23,11 @@ import com.xayah.core.work.R
 import com.xayah.core.work.WorkManagerInitializer
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import java.io.IOException
 
 /**
  * 定时备份执行器。两种模式：
@@ -68,20 +75,12 @@ internal class ScheduledBackupWorker @AssistedInject constructor(
             if (scope.includeFiles) filesRepo.activateAllForBackup()
 
             if (scope.includeApps) {
-                packagesBackupProxy.initialize()
-                packagesBackupProxy.preprocessing()
-                packagesBackupProxy.processing()
-                packagesBackupProxy.postProcessing()
-                packagesBackupProxy.destroyService(true)
+                executeBackup(packagesBackupProxy, "应用")
             }
             if (scope.includeFiles) {
-                mediumBackupProxy.initialize()
-                mediumBackupProxy.preprocessing()
-                mediumBackupProxy.processing()
-                mediumBackupProxy.postProcessing()
-                mediumBackupProxy.destroyService(true)
+                executeBackup(mediumBackupProxy, "文件")
             }
-        }.withLog()
+        }.onFailure { if (it is CancellationException) throw it }.withLog()
 
         // 计划模式：无条件重排下一次（schedule.nextTriggerAt 已被 markTriggered 刷新）
         if (oneShot.not()) {
@@ -90,7 +89,10 @@ internal class ScheduledBackupWorker @AssistedInject constructor(
         }
 
         val title = if (result.isSuccess) appContext.getString(R.string.schedule_done) else appContext.getString(R.string.schedule_failed)
-        val content = schedule?.name ?: appContext.getString(R.string.one_click_backup)
+        val content = buildString {
+            append(schedule?.name ?: appContext.getString(R.string.one_click_backup))
+            result.exceptionOrNull()?.message?.let { append("\n").append(it.take(400)) }
+        }
         val builder = NotificationUtil.getProgressNotificationBuilder(appContext)
         NotificationUtil.notify(
             context = appContext,
@@ -101,6 +103,24 @@ internal class ScheduledBackupWorker @AssistedInject constructor(
         )
 
         return if (result.isSuccess) Result.success() else Result.failure()
+    }
+
+    private suspend fun executeBackup(proxy: AbstractProcessingServiceProxy, label: String) {
+        try {
+            val taskId = proxy.initialize()
+            proxy.preprocessing()
+            proxy.processing()
+            proxy.postProcessing()
+            val task = taskRepo.queryTaskFlow(taskId).first()
+                ?: throw IOException("${label}备份任务 $taskId 缺失，不能确认成功")
+            val failedPhases = taskRepo.queryProcessingInfoFlow(taskId).first().filter { it.state == OperationState.ERROR }
+            if (task.isProcessing || task.failureCount > 0 || task.successCount != task.totalCount || failedPhases.isNotEmpty()) {
+                val reasons = failedPhases.joinToString("；") { "${it.title}: ${it.log.take(300)}" }
+                throw IOException("${label}备份任务 $taskId 未完整完成：成功 ${task.successCount}/${task.totalCount}，失败 ${task.failureCount}，失败阶段 ${failedPhases.size}。$reasons")
+            }
+        } finally {
+            withContext(NonCancellable) { proxy.destroyService(true) }
+        }
     }
 
     companion object {

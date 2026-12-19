@@ -1,0 +1,66 @@
+package com.xayah.core.util
+
+import com.xayah.core.util.FileSnapshotChainUtil as Chain
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+
+/** Short-lived, per-tree index. No persistent state to invalidate after a failed publish. */
+class SnapshotHashIndex private constructor(
+    private val byPath: Map<String, Fingerprint>,
+    private val byIdentity: Map<Pair<Long, Long>, Fingerprint?>,
+) {
+    private data class Fingerprint(
+        val size: Long, val mtime: Long, val dev: Long, val inode: Long, val nanos: Long, val hash: String,
+    )
+
+    fun lookup(path: String, size: Long, mtime: Long, dev: Long, inode: Long, nanos: Long = -1L): String? {
+        // A unique identity permits a rename without rereading a large file. Never guess
+        // among hard links or when the same path now points at a different inode.
+        val old = byPath[path] ?: byIdentity[dev to inode] ?: return null
+        return old.hash.takeIf { dev >= 0 && inode > 0 && old.dev == dev && old.inode == inode &&
+            old.size == size && old.mtime == mtime && (old.nanos < 0 || old.nanos == nanos) }
+    }
+
+    companion object {
+        val EMPTY = SnapshotHashIndex(emptyMap(), emptyMap())
+        private val validHash = Regex("[0-9a-f]{64}")
+
+        // Never pass a large manifest as a Binder argument. Send only reusable regular file records.
+        fun write(output: OutputStream, previous: List<Chain.SnapshotEntry>) {
+            DataOutputStream(output.buffered()).use { out ->
+                for (entry in previous) {
+                    val hash = entry.contentSha256 ?: continue
+                    if (entry.type != Chain.EntryType.FILE || entry.dev < 0 || entry.inode <= 0 ||
+                        !validHash.matches(hash)) continue
+                    out.writeUTF(entry.path)
+                    out.writeLong(entry.size)
+                    out.writeLong(entry.mtime)
+                    out.writeLong(entry.dev)
+                    out.writeLong(entry.inode)
+                    out.writeLong(entry.mtimeNanos)
+                    out.writeUTF(hash)
+                }
+                out.writeUTF("")
+            }
+        }
+
+        fun read(input: InputStream): SnapshotHashIndex {
+            val index = HashMap<String, Fingerprint>()
+            val identities = HashMap<Pair<Long, Long>, Fingerprint?>()
+            DataInputStream(input.buffered()).use { data ->
+                while (true) {
+                    val path = data.readUTF()
+                    if (path.isEmpty()) break
+                    val record = Fingerprint(data.readLong(), data.readLong(), data.readLong(), data.readLong(), data.readLong(), data.readUTF())
+                    require(validHash.matches(record.hash) && index.put(path, record) == null)
+                    val identity = record.dev to record.inode
+                    identities[identity] = if (identity in identities) null else record
+                }
+                require(data.read() == -1)
+            }
+            return SnapshotHashIndex(index, identities)
+        }
+    }
+}

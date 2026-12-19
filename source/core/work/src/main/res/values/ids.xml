@@ -7,4 +7,7 @@
     <item name="schedule_done" type="string" />
     <item name="schedule_failed" type="string" />
     <item name="one_click_backup" type="string" />
+    <item name="snapshot_weekly" type="string" />
+    <item name="snapshot_ok" type="string" />
+    <item name="snapshot_failed" type="string" />
 </resources>

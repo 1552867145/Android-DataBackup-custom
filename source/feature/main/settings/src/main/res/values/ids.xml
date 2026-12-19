@@ -183,4 +183,8 @@
     <item name="cloud_split_size_options" type="array" />
 
     <item name="kill_app_options" type="array" />
+    <item name="snapshot_strict" type="string" />
+    <item name="snapshot_strict_desc" type="string" />
+    <item name="snapshot_weekly" type="string" />
+    <item name="snapshot_weekly_desc" type="string" />
 </resources>

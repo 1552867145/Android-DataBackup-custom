@@ -52,11 +52,11 @@ class TaskRepository @Inject constructor(
         total
     }
 
-    suspend fun getAvailableBytes(opType: OpType): Double = run {
+    suspend fun getAvailableBytes(opType: OpType, backupPath: String? = null): Double = run {
         var total = 0.0
         total += when (opType) {
             OpType.BACKUP -> {
-                rootService.readStatFs(context.localBackupSaveDir()).availableBytes.toDouble()
+                rootService.readStatFs(backupPath ?: context.localBackupSaveDir()).availableBytes.toDouble()
             }
 
             OpType.RESTORE -> {
@@ -66,11 +66,11 @@ class TaskRepository @Inject constructor(
         total
     }
 
-    suspend fun getTotalBytes(opType: OpType): Double = run {
+    suspend fun getTotalBytes(opType: OpType, backupPath: String? = null): Double = run {
         var total = 0.0
         total += when (opType) {
             OpType.BACKUP -> {
-                rootService.readStatFs(context.localBackupSaveDir()).totalBytes.toDouble()
+                rootService.readStatFs(backupPath ?: context.localBackupSaveDir()).totalBytes.toDouble()
             }
 
             OpType.RESTORE -> {

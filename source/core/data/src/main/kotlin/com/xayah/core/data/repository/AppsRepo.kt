@@ -48,12 +48,14 @@ import com.xayah.core.model.database.PackageUpdateEntity
 import com.xayah.core.model.database.asExternalModel
 import com.xayah.core.rootservice.parcelables.PathParcelable
 import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.WebDAVClientImpl
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.ConfigsPackageRestoreName
 import com.xayah.core.util.DateUtil
 import com.xayah.core.util.IconRelativeDir
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
+import com.xayah.core.util.PackageGcRestoreGuard
 import com.xayah.core.util.command.BaseUtil
 import com.xayah.core.util.command.PackageUtil
 import com.xayah.core.util.command.Tar
@@ -64,6 +66,7 @@ import com.xayah.core.util.withLog
 import com.xayah.core.util.withMainContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -718,6 +721,8 @@ class AppsRepo @Inject constructor(
     private suspend fun loadCloudApps(cloudName: String, onLoad: suspend (cur: Int, max: Int, content: String) -> Unit) = runCatching {
         cloudRepo.withClient(cloudName) { client, entity ->
             val remote = entity.remote
+            // Restore scans alone read retirement state; daily backup GET behavior is unchanged.
+            val gcRestore = (client as? WebDAVClientImpl)?.let { PackageGcRestoreGuard(it.maintenanceReader(remote), remote) }
             val path = pathUtil.getCloudRemoteAppsDir(remote)
             if (client.exists(path)) {
                 val paths = client.walkFileTree(path)
@@ -742,6 +747,28 @@ class AppsRepo @Inject constructor(
                                     parsePreserveAndUserId(pathParcelable)?.let { (pId, uId) ->
                                         p.indexInfo.preserveId = pId
                                         p.indexInfo.userId = uId
+                                    }
+                                    if (gcRestore != null) {
+                                        val versionDir = pathParcelable.pathString.substringBeforeLast('/')
+                                        val retired = try {
+                                            gcRestore.isRetiredVersion(p.packageName, p.userId, versionDir)
+                                        } catch (error: CancellationException) {
+                                            throw error
+                                        } catch (error: Exception) {
+                                            // Do not leave selectable cached versions when retirement evidence is unreadable.
+                                            appsDao.queryPackages(OpType.RESTORE, entity.name, remote)
+                                                .filter { (it.packageName == p.packageName || it.packageName == dirName) && it.userId == p.userId }
+                                                .forEach { appsDao.delete(it.id) }
+                                            LogUtil.log { "PackagesGC" to "恢复列表已阻止 ${p.packageName}/${p.userId}：${error.message}" }
+                                            throw error
+                                        }
+                                        if (retired) {
+                                            appsDao.queryPackages(OpType.RESTORE, entity.name, remote)
+                                                .filter { (it.packageName == p.packageName || it.packageName == dirName) && it.userId == p.userId && it.preserveId == p.preserveId }
+                                                .forEach { appsDao.delete(it.id) }
+                                            LogUtil.log { "PackagesGC" to "恢复列表跳过已退役版本：$versionDir" }
+                                            return@download
+                                        }
                                     }
                                     // 删之前继承勾选状态：刷新清单不该清空用户已做的选择
                                     if (dirName != null) {

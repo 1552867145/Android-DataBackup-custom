@@ -28,7 +28,6 @@ import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.SymbolUtil
-import com.xayah.core.util.TrashedFilePatterns
 import com.xayah.core.util.command.Appops
 import com.xayah.core.util.command.Pm
 import com.xayah.core.util.command.SELinux
@@ -73,7 +72,7 @@ class PackagesRestoreUtil @Inject constructor(
         msg
     }
 
-    private suspend fun PackageEntity.getDataSelected(dataType: DataType) = when (context.readSelectionType().first()) {
+    internal suspend fun PackageEntity.getDataSelected(dataType: DataType) = when (context.readSelectionType().first()) {
         SelectionType.DEFAULT -> {
             when (dataType) {
                 DataType.PACKAGE_APK -> apkSelected
@@ -99,7 +98,7 @@ class PackagesRestoreUtil @Inject constructor(
         }
     }
 
-    private suspend fun TaskDetailPackageEntity.updateInfo(
+    internal suspend fun TaskDetailPackageEntity.updateInfo(
         dataType: DataType,
         state: OperationState? = null,
         bytes: Long? = null,
@@ -287,6 +286,24 @@ class PackagesRestoreUtil @Inject constructor(
     /**
      * Package data: USER, USER_DE, DATA, OBB, MEDIA
      */
+    internal suspend fun restoreExclusions(dataType: DataType, packageName: String): List<String> {
+        val exclusionList = PackagesSnapshotRules.forType(dataType).exclusions(packageName).toMutableList()
+        if (dataType == DataType.PACKAGE_DATA && packageName == CLEAR_FINGERPRINT_TARGET_PACKAGE && context.readClearDeviceFingerprint().first()) {
+            val fingerprintExclusions = listOf(
+                "TGPA",                // 腾讯游戏性能助手�?tgpacloud 设备数据�?
+                "g6_player_prefs.ini", // G6 引擎玩家偏好（加密配置）
+                "pixui",               // PixUI 界面引擎缓存
+                "AppVersionCache.txt", // 版本缓存
+                "program_version.txt", // 版本�?
+            )
+            exclusionList.addAll(fingerprintExclusions.map { "$packageName/files/$it" })
+            // UE4 崩溃上报目录（目录名�?DeviceId），basename 匹配任意层级
+            exclusionList.add("CrashReportClient")
+            log { "Clear device fingerprint: excluded fingerprint files for $packageName." }
+        }
+        return exclusionList
+    }
+
     suspend fun restoreData(userId: Int, p: PackageEntity, t: TaskDetailPackageEntity, dataType: DataType, srcDir: String): ShellResult = run {
         log { "Restoring ${dataType.type}..." }
 
@@ -337,39 +354,7 @@ class PackagesRestoreUtil @Inject constructor(
                             return@run ShellResult(code = -1, input = listOf(), out = out)
                         }
                     }
-                    // Generate exclusion items.
-                    val exclusionList = mutableListOf<String>()
-                    when (dataType) {
-                        DataType.PACKAGE_USER, DataType.PACKAGE_USER_DE, DataType.PACKAGE_DATA, DataType.PACKAGE_OBB, DataType.PACKAGE_MEDIA -> {
-                            // Exclude cache
-                            val folders = listOf(".ota", "cache", "lib", "code_cache", "no_backup")
-                            exclusionList.addAll(folders.map { "$packageName/$it" })
-                            if (dataType == DataType.PACKAGE_DATA || dataType == DataType.PACKAGE_OBB || dataType == DataType.PACKAGE_MEDIA) {
-                                // Exclude Backup_*
-                                exclusionList.add("Backup_*")
-                                // 媒体库回收站/写入中的文件（与备份侧同源）
-                                exclusionList.addAll(TrashedFilePatterns)
-                                // 清除设备指纹：仅对暗区突围（com.tencent.mf.uam）生效，
-                                // 剔除其设备指纹文件，让游戏重新生成全新标识（用于换号防偏框）�?
-                                if (dataType == DataType.PACKAGE_DATA && packageName == CLEAR_FINGERPRINT_TARGET_PACKAGE && context.readClearDeviceFingerprint().first()) {
-                                    val fingerprintExclusions = listOf(
-                                        "TGPA",                // 腾讯游戏性能助手�?tgpacloud 设备数据�?
-                                        "g6_player_prefs.ini", // G6 引擎玩家偏好（加密配置）
-                                        "pixui",               // PixUI 界面引擎缓存
-                                        "AppVersionCache.txt", // 版本缓存
-                                        "program_version.txt", // 版本�?
-                                    )
-                                    exclusionList.addAll(fingerprintExclusions.map { "$packageName/files/$it" })
-                                    // UE4 崩溃上报目录（目录名�?DeviceId），basename 匹配任意层级
-                                    exclusionList.add("CrashReportClient")
-                                    log { "Clear device fingerprint: excluded fingerprint files for $packageName." }
-                                }
-                            }
-
-                        }
-
-                        else -> {}
-                    }
+                    val exclusionList = restoreExclusions(dataType, packageName)
                     log { "ExclusionList: $exclusionList." }
 
                     // Get the SELinux context of the path.
@@ -403,69 +388,9 @@ class PackagesRestoreUtil @Inject constructor(
                         out.addAll(result.out)
                     }
 
-                    // Restore SELinux context.
-                    var gid: UInt = uid.toUInt()
-                    if (dataType == DataType.PACKAGE_DATA || dataType == DataType.PACKAGE_OBB || dataType == DataType.PACKAGE_MEDIA) {
-                        val (_, pathGid) = rootService.getUidGid(dataType.srcDir(userId))
-                        gid = pathGid
-                    }
-                    SELinux.chown(uid = uid.toUInt(), gid = gid, path = dst).also { result ->
-                        isSuccess = isSuccess && result.isNonFatalCleanup()
+                    finishOwnership(dataType, userId, uid, dstDir, dst, pathContext).also { result ->
+                        isSuccess = isSuccess && result.isSuccess
                         out.addAll(result.out)
-                    }
-                    if (dataType == DataType.PACKAGE_DATA || dataType == DataType.PACKAGE_OBB || dataType == DataType.PACKAGE_MEDIA) {
-                        // 外部存储（Android/{data,obb,media}）：恢复前目录的现有 label 一律不可信——
-                        // MediaProvider 可能已提前创建出无 category 的 media_rw_data_file:s0 目录，
-                        // 照着快照 chcon 会把整树打成错误标签。无条件走 restorecon，让系统按
-                        // file_contexts 规则自动重打正确 context；修复游戏重装后更新资源报
-                        // 「保存路径不可用/磁盘只读」（错误码 556793857）的问题。
-                        SELinux.restorecon(dst).also { result ->
-                            isSuccess = isSuccess && result.isSuccess
-                            out.addAll(result.out)
-                        }
-                    } else if (pathContext.isNotEmpty()) {
-                        // 内部存储（/data/user/0、/data/user_de/0）：目录由 installd 按当前 uid 创建，
-                        // 快照 label 即正确 label（含 MCS category），chcon 整树恢复。
-                        SELinux.chcon(context = pathContext, path = dst).also { result ->
-                            isSuccess = isSuccess && result.isSuccess
-                            out.addAll(result.out)
-                        }
-                    } else {
-                        val parentContext: String
-                        SELinux.getContext(dstDir).also { result ->
-                            parentContext = if (result.isSuccess) result.outString.replace("system_data_file", "app_data_file") else ""
-                        }
-                        if (parentContext.isNotEmpty()) {
-                            SELinux.chcon(context = parentContext, path = dst).also { result ->
-                                isSuccess = isSuccess && result.isSuccess
-                                out.addAll(result.out)
-                            }
-                        } else {
-                            isSuccess = false
-                            out.add(log { "Failed to restore context: $dst" })
-                        }
-                    }
-
-                    // ����У���޸���Ŀ��Ŀ¼���ܻ���ж����װ������ľ������ļ���FUSE ��ͼ/�ļ�ռ��
-                    // Ҳ���ܵ������� chown ����ڵ�δ��Ч���������������������ֲ�һ���Զ����� chown��
-                    // ��ֹ��Ϸ��Ŀ¼����д������ʧ�ܣ��� UE4 �� 556793857����
-                    if (context.readFixDataOwnership().first()) {
-                        SELinux.countNotOwnedBy(path = dst, uid = uid.toUInt()).also { result ->
-                            val mismatched = result.outString.trim().toIntOrNull() ?: 0
-                            if (mismatched > 0) {
-                                out.add(log { "Ownership mismatch: $mismatched entries not owned by $uid, re-fixing..." })
-                                SELinux.chown(uid = uid.toUInt(), gid = gid, path = dst).also { r ->
-                                    isSuccess = isSuccess && r.isNonFatalCleanup()
-                                    out.addAll(r.out)
-                                }
-                                SELinux.countNotOwnedBy(path = dst, uid = uid.toUInt()).also { r ->
-                                    val left = r.outString.trim().toIntOrNull() ?: 0
-                                    if (left > 0) {
-                                        out.add(log { "Ownership still mismatched after fix: $left entries (files may be occupied)." })
-                                    }
-                                }
-                            }
-                        }
                     }
 
                 } else {
@@ -485,6 +410,78 @@ class PackagesRestoreUtil @Inject constructor(
         }
 
         ShellResult(code = if (isSuccess) 0 else -1, input = listOf(), out = out)
+    }
+
+    internal suspend fun finishOwnership(
+        dataType: DataType, userId: Int, uid: Int, dstDir: String, dst: String, pathContext: String,
+    ): ShellResult {
+        var isSuccess = true
+        val out = mutableListOf<String>()
+        // Restore SELinux context.
+        var gid: UInt = uid.toUInt()
+        if (dataType == DataType.PACKAGE_DATA || dataType == DataType.PACKAGE_OBB || dataType == DataType.PACKAGE_MEDIA) {
+            val (_, pathGid) = rootService.getUidGid(dataType.srcDir(userId))
+            gid = pathGid
+        }
+        SELinux.chown(uid = uid.toUInt(), gid = gid, path = dst).also { result ->
+            isSuccess = isSuccess && result.isNonFatalCleanup()
+            out.addAll(result.out)
+        }
+        if (dataType == DataType.PACKAGE_DATA || dataType == DataType.PACKAGE_OBB || dataType == DataType.PACKAGE_MEDIA) {
+            // 外部存储（Android/{data,obb,media}）：恢复前目录的现有 label 一律不可信——
+            // MediaProvider 可能已提前创建出无 category 的 media_rw_data_file:s0 目录，
+            // 照着快照 chcon 会把整树打成错误标签。无条件走 restorecon，让系统按
+            // file_contexts 规则自动重打正确 context；修复游戏重装后更新资源报
+            // 「保存路径不可用/磁盘只读」（错误码 556793857）的问题。
+            SELinux.restorecon(dst).also { result ->
+                isSuccess = isSuccess && result.isSuccess
+                out.addAll(result.out)
+            }
+        } else if (pathContext.isNotEmpty()) {
+            // 内部存储（/data/user/0、/data/user_de/0）：目录由 installd 按当前 uid 创建，
+            // 快照 label 即正确 label（含 MCS category），chcon 整树恢复。
+            SELinux.chcon(context = pathContext, path = dst).also { result ->
+                isSuccess = isSuccess && result.isSuccess
+                out.addAll(result.out)
+            }
+        } else {
+            val parentContext: String
+            SELinux.getContext(dstDir).also { result ->
+                parentContext = if (result.isSuccess) result.outString.replace("system_data_file", "app_data_file") else ""
+            }
+            if (parentContext.isNotEmpty()) {
+                SELinux.chcon(context = parentContext, path = dst).also { result ->
+                    isSuccess = isSuccess && result.isSuccess
+                    out.addAll(result.out)
+                }
+            } else {
+                isSuccess = false
+                out.add(log { "Failed to restore context: $dst" })
+            }
+        }
+
+        // ����У���޸���Ŀ��Ŀ¼���ܻ���ж����װ������ľ������ļ���FUSE ��ͼ/�ļ�ռ��
+        // Ҳ���ܵ������� chown ����ڵ�δ��Ч���������������������ֲ�һ���Զ����� chown��
+        // ��ֹ��Ϸ��Ŀ¼����д������ʧ�ܣ��� UE4 �� 556793857����
+        if (context.readFixDataOwnership().first()) {
+            SELinux.countNotOwnedBy(path = dst, uid = uid.toUInt()).also { result ->
+                val mismatched = result.outString.trim().toIntOrNull() ?: 0
+                if (mismatched > 0) {
+                    out.add(log { "Ownership mismatch: $mismatched entries not owned by $uid, re-fixing..." })
+                    SELinux.chown(uid = uid.toUInt(), gid = gid, path = dst).also { r ->
+                        isSuccess = isSuccess && r.isNonFatalCleanup()
+                        out.addAll(r.out)
+                    }
+                    SELinux.countNotOwnedBy(path = dst, uid = uid.toUInt()).also { r ->
+                        val left = r.outString.trim().toIntOrNull() ?: 0
+                        if (left > 0) {
+                            out.add(log { "Ownership still mismatched after fix: $left entries (files may be occupied)." })
+                        }
+                    }
+                }
+            }
+        }
+        return ShellResult(code = if (isSuccess) 0 else -1, input = emptyList(), out = out)
     }
 
     suspend fun restorePermissions(userId: Int, p: PackageEntity) = run {
@@ -577,6 +574,7 @@ class PackagesRestoreUtil @Inject constructor(
         dataType: DataType,
         srcDir: String,
         dstDir: String,
+        cacheNamespace: String? = null,
         onDownloaded: suspend (p: PackageEntity, t: TaskDetailPackageEntity, dataType: DataType, path: String) -> Unit
     ) = run {
         // 与 restoreData 一致：按记录类型优先、其余类型兜底探测，兼容云端混合归档（user.tar / user.tar.zst）。
@@ -607,6 +605,7 @@ class PackagesRestoreUtil @Inject constructor(
                     src = src,
                     dstDir = dstDir,
                     onDownloading = { written, _ -> progress = written.toDouble() },
+                    cacheNamespace = cacheNamespace,
                     onDownloaded = {
                         onDownloaded(p, t, dataType, dstDir)
                     }

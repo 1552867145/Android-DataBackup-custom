@@ -31,6 +31,8 @@ import com.xayah.core.ui.viewmodel.UiIntent
 import com.xayah.core.ui.viewmodel.UiState
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -91,23 +93,25 @@ abstract class AbstractProcessingViewModel(
         when (intent) {
             is ProcessingUiIntent.Initialize -> {
                 ensureStorageSource()
-                _taskId.value = if (uiState.value.storageType == StorageMode.Cloud) mCloudService.initialize() else mLocalService.initialize()
+                val service = if (uiState.value.storageType == StorageMode.Cloud) mCloudService else mLocalService
+                try {
+                    _taskId.value = service.initialize()
+                } catch (e: Throwable) {
+                    withContext(NonCancellable) { service.destroyService() }
+                    throw e
+                }
             }
 
             is ProcessingUiIntent.Process -> {
                 emitState(state.copy(state = OperationState.PROCESSING))
-                if (state.storageType == StorageMode.Cloud) {
-                    // Cloud
-                    mCloudService.preprocessing()
-                    mCloudService.processing()
-                    mCloudService.postProcessing()
-                    mCloudService.destroyService()
-                } else {
-                    // Local
-                    mLocalService.preprocessing()
-                    mLocalService.processing()
-                    mLocalService.postProcessing()
-                    mLocalService.destroyService()
+                val service = if (state.storageType == StorageMode.Cloud) mCloudService else mLocalService
+                try {
+                    service.preprocessing()
+                    service.processing()
+                    service.postProcessing()
+                } finally {
+                    // Cover failures/cancellation in the base service between its cloud callbacks.
+                    withContext(NonCancellable) { service.destroyService() }
                 }
                 emitState(state.copy(state = OperationState.DONE))
             }

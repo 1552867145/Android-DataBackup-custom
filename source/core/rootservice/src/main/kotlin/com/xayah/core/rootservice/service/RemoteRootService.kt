@@ -19,21 +19,26 @@ import com.xayah.core.model.database.PackagePermission
 import com.xayah.core.rootservice.IRemoteRootService
 import com.xayah.core.rootservice.impl.RemoteRootServiceImpl
 import com.xayah.core.rootservice.parcelables.PathParcelable
+import com.xayah.core.rootservice.parcelables.SnapshotEntryParcelable
 import com.xayah.core.rootservice.parcelables.StatFsParcelable
 import com.xayah.core.rootservice.parcelables.StorageStatsParcelable
 import com.xayah.core.rootservice.util.ExceptionUtil.tryOnScope
 import com.xayah.core.rootservice.util.withMainContext
+import com.xayah.core.util.FileSnapshotChainUtil
+import com.xayah.core.util.SnapshotHashIndex
 import com.xayah.core.util.GsonUtil
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.decodeFromByteArray
@@ -42,6 +47,14 @@ import kotlinx.serialization.protobuf.ProtoBuf
 import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+data class StrictFileTreeScanResult(
+    val ok: Boolean,
+    val entries: List<SnapshotEntryParcelable>,
+    val error: String? = null,
+    val hashedBytes: Long = 0,
+    val reusedFiles: Int = 0,
+)
 
 class RemoteRootService(private val context: Context) {
     private var mService: IRemoteRootService? = null
@@ -219,13 +232,15 @@ class RemoteRootService(private val context: Context) {
         runCatching { getService().listFilePaths(path, listFiles, listDirs) }.onFailure(onFailure).getOrElse { listOf() }
 
     private fun readFromParcel(pfd: ParcelFileDescriptor, block: (Parcel) -> Unit) = run {
-        val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
-        val bytes = stream.readBytes()
+        val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
         val parcel = Parcel.obtain()
-        parcel.unmarshall(bytes, 0, bytes.size)
-        parcel.setDataPosition(0)
-        block(parcel)
-        parcel.recycle()
+        try {
+            parcel.unmarshall(bytes, 0, bytes.size)
+            parcel.setDataPosition(0)
+            block(parcel)
+        } finally {
+            parcel.recycle()
+        }
     }
 
     suspend fun readText(path: String): String = runCatching {
@@ -309,6 +324,103 @@ class RemoteRootService(private val context: Context) {
         }
         list
     }.onFailure(onFailure).getOrElse { listOf() }
+
+    /**
+     * 严格扫描文件树；任何异常都会返回 ok=false，而不是空列表。
+     * 调用方必须把失败视为不可增量，保守回退全量。
+     */
+    private fun readStrictFileTreeScanResult(pfd: ParcelFileDescriptor): StrictFileTreeScanResult {
+        var ok = false
+        var error: String? = null
+        var hashedBytes = 0L
+        var reusedFiles = 0
+        val entries = mutableListOf<SnapshotEntryParcelable>()
+        readFromParcel(pfd) {
+            ok = it.readInt() == 1
+            error = it.readString()
+            hashedBytes = it.readLong()
+            reusedFiles = it.readInt()
+            it.readTypedList(entries, SnapshotEntryParcelable.CREATOR)
+        }
+        return StrictFileTreeScanResult(ok = ok, entries = entries, error = error, hashedBytes = hashedBytes, reusedFiles = reusedFiles)
+    }
+
+    suspend fun scanFileTreeStrict(path: String): StrictFileTreeScanResult = runCatching {
+        readStrictFileTreeScanResult(getService().scanFileTreeStrict(path))
+    }.onFailure(onFailure).getOrElse {
+        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.message ?: it.javaClass.simpleName)
+    }
+
+    suspend fun scanFileTreeStrictWithFilters(
+        path: String,
+        prunedRelativeDirs: List<String>,
+        excludedPatterns: List<String>,
+        previous: List<FileSnapshotChainUtil.SnapshotEntry> = emptyList(),
+    ): StrictFileTreeScanResult = runCatching {
+        val service = getService()
+        val indexFile = if (previous.isEmpty()) null else File.createTempFile("scan-", ".idx", context.cacheDir)
+        try {
+            if (indexFile != null) SnapshotHashIndex.write(indexFile.outputStream(), previous)
+            indexFile?.let { ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) }.use { fd ->
+                readStrictFileTreeScanResult(service.scanFileTreeStrictWithFilters(
+                    path, prunedRelativeDirs.toTypedArray(), excludedPatterns.toTypedArray(), fd,
+                ))
+            }
+        } finally {
+            indexFile?.delete()
+        }
+    }.onFailure(onFailure).getOrElse {
+        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.message ?: it.javaClass.simpleName)
+    }
+
+    /**
+     * 批量恢复权限/属主/mtime。按文件与软链接优先、目录由深到浅排序，再分块跨 Binder，
+     * 避免单次 Binder 事务超限，也避免先收紧父目录权限导致子项无法恢复。
+     */
+    suspend fun applySnapshotMetadata(entries: List<SnapshotEntryParcelable>): Boolean {
+        if (entries.isEmpty()) return true
+        val ordered = entries.sortedWith(
+            compareBy<SnapshotEntryParcelable> { if (it.type == SnapshotEntryParcelable.TYPE_DIR) 1 else 0 }
+                .thenByDescending { it.path.count { c -> c == '/' } }
+                .thenBy { it.path }
+        )
+        return runCatching {
+            ordered.chunked(64).all { chunk ->
+                getService().applySnapshotMetadata(chunk.toTypedArray())
+            }
+        }.onFailure(onFailure).getOrElse { false }
+    }
+    suspend fun movePathStrict(src: String, dst: String): Boolean =
+        runCatching { getService().movePathStrict(src, dst) }.onFailure(onFailure).getOrElse { false }
+
+    suspend fun mkdirsStrict(path: String): Boolean =
+        runCatching { getService().mkdirsStrict(path) }.onFailure(onFailure).getOrElse { false }
+
+    suspend fun deletePathStrict(path: String): Boolean {
+        val service = runCatching { getService() }.onFailure(onFailure).getOrNull() ?: return false
+        return withContext(Dispatchers.IO) {
+            runCatching { service.deletePathStrict(path) }.onFailure(onFailure).getOrElse { false }
+        }
+    }
+
+    suspend fun createSnapshotStage(stage: String): Boolean =
+        getService().createSnapshotStage(stage)
+
+    suspend fun extractSnapshotStream(
+        input: ParcelFileDescriptor, plan: ParcelFileDescriptor, stage: String, compressionType: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        getService().extractSnapshotStream(input, plan, stage, compressionType)
+    }
+
+    suspend fun installSnapshotTree(
+        stage: String, dst: String, manifest: ParcelFileDescriptor, clean: Boolean,
+        protectedNames: List<String>, uid: Int, gid: Int,
+    ): Boolean = withContext(Dispatchers.IO) {
+        getService().installSnapshotTree(stage, dst, manifest, clean, protectedNames.toTypedArray(), uid, gid)
+    }
+
+    suspend fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean =
+        getService().finishSnapshotInstall(stage, commit)
 
     suspend fun getPackageArchiveInfo(path: String): PackageInfo? = runCatching { getService().getPackageArchiveInfo(path) }.onFailure(onFailure).getOrNull()
 

@@ -14,12 +14,17 @@ import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.WebDAVClientImpl
+import com.xayah.core.service.util.PackagesSnapshotRestoreUtil
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.service.util.CommonBackupUtil
 import com.xayah.core.service.util.PackagesRestoreUtil
 import com.xayah.core.util.PathUtil
+import com.xayah.core.util.PackageGcRestoreGuard
+import com.xayah.core.util.PackageMaintenanceGate
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -54,36 +59,93 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
     }
 
     override suspend fun getPackages(): List<PackageEntity> {
-        mCloudRepo.getClient().also { (c, e) ->
-            mCloudEntity = e
-            mClient = c
+        try {
+            mCloudRepo.getClient().also { (c, e) ->
+                mCloudEntity = e
+                mClient = c
+            }
+            (mClient as? WebDAVClientImpl)?.let { dav ->
+                val lease = PackageMaintenanceGate.acquire(mContext.cacheDir, "WebDAV packages restore task ${mTaskEntity.id}")
+                try {
+                    synchronized(restoreStateLock) {
+                        check(!restoreDestroyRequested && restoreLease == null) { "云端恢复已停止，拒绝重新启动" }
+                        restoreLease = lease
+                    }
+                } catch (error: Throwable) {
+                    lease.close()
+                    throw error
+                }
+                gcRestore = PackageGcRestoreGuard(dav.maintenanceReader(mCloudEntity.remote), mCloudEntity.remote)
+            }
+
+            mRemotePath = mCloudEntity.remote
+            mPkgOnlyDir = mContext.readCloudPkgOnlyDir().first()
+            mRemoteAppsDir = mPathUtil.getCloudRemoteAppsDir(mRemotePath)
+            mRemoteConfigsDir = mPathUtil.getCloudRemoteConfigsDir(mRemotePath)
+            mTaskEntity.update(cloud = mCloudEntity.name, backupDir = mRemotePath)
+
+            return mPackageRepo.queryActivated(OpType.RESTORE, mCloudEntity.name, mCloudEntity.remote)
+        } catch (error: Throwable) {
+            releaseRestoreLease()
+            if (::mClient.isInitialized) runCatching { mClient.disconnect() }
+            throw error
         }
-
-        mRemotePath = mCloudEntity.remote
-        mPkgOnlyDir = mContext.readCloudPkgOnlyDir().first()
-        mRemoteAppsDir = mPathUtil.getCloudRemoteAppsDir(mRemotePath)
-        mRemoteConfigsDir = mPathUtil.getCloudRemoteConfigsDir(mRemotePath)
-        mTaskEntity.update(cloud = mCloudEntity.name, backupDir = mRemotePath)
-
-        return mPackageRepo.queryActivated(OpType.RESTORE, mCloudEntity.name, mCloudEntity.remote)
     }
 
     // 「云端目录名不含中文」开关：与备份侧 BackupServiceCloudImpl 同一数据源（getPackages 时读取），
     // 开启后按 legacyArchivesRelativeDir（纯包名）拼远端目录，与上传目录名保持一致。
     private fun getRemoteAppDir(p: PackageEntity) = "${mRemoteAppsDir}/${if (mPkgOnlyDir) p.legacyArchivesRelativeDir else p.archivesRelativeDir}"
 
-    override suspend fun restore(type: DataType, userId: Int, p: PackageEntity, t: TaskDetailPackageEntity, srcDir: String) {
-        val remoteAppDir = getRemoteAppDir(p)
-        mPackagesRestoreUtil.download(client = mClient, p = p, t = t, dataType = type, srcDir = remoteAppDir, dstDir = srcDir) { mP, mT, _, mPath ->
-            if (type == DataType.PACKAGE_APK) {
-                mPackagesRestoreUtil.restoreApk(userId = userId, p = mP, t = mT, srcDir = mPath)
-            } else {
-                mPackagesRestoreUtil.restoreData(userId = userId, p = mP, t = mT, dataType = type, srcDir = mPath)
-            }
-        }
+    @Inject
+    lateinit var snapshots: PackagesSnapshotRestoreUtil
 
-        t.update(dataType = type, progress = 1f)
-        t.update(processingIndex = t.processingIndex + 1)
+    override suspend fun restore(type: DataType, userId: Int, p: PackageEntity, t: TaskDetailPackageEntity, srcDir: String) {
+        val phase = try { beginRestorePhase() } catch (error: Exception) {
+            t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = error.message)
+            t.update(processingIndex = t.processingIndex + 1)
+            return
+        }
+        try {
+            val preferred = getRemoteAppDir(p)
+            val dav = mClient as? WebDAVClientImpl
+            val remoteAppDir = try {
+                if (dav != null && !dav.existsStrict(preferred)) {
+                    val alternate = if (mPkgOnlyDir) p.archivesRelativeDir else p.legacyArchivesRelativeDir
+                    "$mRemoteAppsDir/$alternate"
+                } else preferred
+            } catch (e: java.io.IOException) {
+                t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = e.message)
+                t.update(processingIndex = t.processingIndex + 1)
+                return
+            }
+            try {
+                // Recheck stale UI selections before APK/archive GET or any snapshot staging.
+                gcRestore?.requireActiveVersion(p.packageName, p.userId, remoteAppDir)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = error.message)
+                t.update(processingIndex = t.processingIndex + 1)
+                return
+            }
+            if (dav != null && type != DataType.PACKAGE_APK &&
+                snapshots.tryRestore(dav, mRemotePath, remoteAppDir, userId, p, type, t)
+            ) {
+                t.update(dataType = type, progress = 1f)
+                t.update(processingIndex = t.processingIndex + 1)
+                return
+            }
+            mPackagesRestoreUtil.download(client = mClient, p = p, t = t, dataType = type, srcDir = remoteAppDir, dstDir = srcDir, cacheNamespace = "${mCloudEntity.name}|$remoteAppDir") { mP, mT, _, mPath ->
+                if (type == DataType.PACKAGE_APK) {
+                    mPackagesRestoreUtil.restoreApk(userId = userId, p = mP, t = mT, srcDir = mPath)
+                } else {
+                    mPackagesRestoreUtil.restoreData(userId = userId, p = mP, t = mT, dataType = type, srcDir = mPath)
+                }
+            }
+
+            t.update(dataType = type, progress = 1f)
+            t.update(processingIndex = t.processingIndex + 1)
+        } finally { if (phase) endRestorePhase() }
     }
 
     @Inject
@@ -102,14 +164,59 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
     // 云端恢复完成后清理下载的临时文件（与备份侧对齐）。
     // 此前未实现 clear()，下载的归档会永久残留在 DataBackupTmpDir 占用空间。
     override suspend fun clear() {
-        mRootService.deleteRecursively(mRootDir)
-        mClient.disconnect()
+        try { mRootService.deleteRecursively(mRootDir) }
+        finally {
+            try { if (::mClient.isInitialized) mClient.disconnect() }
+            finally { releaseRestoreLease() }
+        }
+    }
+
+    // stopSelf does not cancel an in-flight caller: keep its gate until archive/staging work exits.
+    override fun onDestroy() {
+        try {
+            synchronized(restoreStateLock) { restoreDestroyRequested = true }
+            releaseRestoreLease()
+        } finally { super.onDestroy() }
+    }
+
+    private fun beginRestorePhase(): Boolean {
+        if (mClient !is WebDAVClientImpl) return false
+        synchronized(restoreStateLock) {
+            check(!restoreDestroyRequested && !restoreReleaseRequested && restoreLease != null) {
+                "云端恢复操作已停止，拒绝读取或安装备份对象"
+            }
+            restoreActiveCalls++
+        }
+        return true
+    }
+
+    private fun endRestorePhase() {
+        val lease = synchronized(restoreStateLock) {
+            check(restoreActiveCalls > 0)
+            restoreActiveCalls--
+            if (restoreActiveCalls == 0 && restoreReleaseRequested) restoreLease.also { restoreLease = null } else null
+        }
+        lease?.close()
+    }
+
+    private fun releaseRestoreLease() {
+        val lease = synchronized(restoreStateLock) {
+            restoreReleaseRequested = true
+            if (restoreActiveCalls == 0) restoreLease.also { restoreLease = null } else null
+        }
+        lease?.close()
     }
 
     @Inject
     lateinit var mCloudRepo: CloudRepository
 
     private var mPkgOnlyDir = false
+    private var gcRestore: PackageGcRestoreGuard? = null
+    private val restoreStateLock = Any()
+    private var restoreLease: AutoCloseable? = null
+    private var restoreActiveCalls = 0
+    private var restoreDestroyRequested = false
+    private var restoreReleaseRequested = false
 
     private lateinit var mCloudEntity: CloudEntity
     private lateinit var mClient: CloudClient

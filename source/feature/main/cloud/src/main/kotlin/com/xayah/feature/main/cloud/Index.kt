@@ -118,6 +118,22 @@ fun PageCloud() {
                             viewModel.emitIntentOnIO(IndexUiIntent.TestConnection(it))
                         }
                     )
+                    if (it.type == CloudType.WEBDAV) {
+                        Clickable(
+                            enabled = uiState.isProcessing.not(),
+                            title = stringResource(R.string.maintenance_preview_title),
+                            value = stringResource(R.string.maintenance_preview_entry_desc),
+                        ) {
+                            viewModel.emitIntentOnIO(IndexUiIntent.OpenMaintenancePreview(it))
+                        }
+                        Clickable(
+                            enabled = uiState.isProcessing.not(),
+                            title = "GC 预览与维护（实验）",
+                            value = "原地隔离与宽限期；真实目录只读，执行锁定",
+                        ) {
+                            viewModel.emitIntentOnIO(IndexUiIntent.OpenGcPreview(it))
+                        }
+                    }
                 }
 
                 Clickable(
@@ -128,5 +144,32 @@ fun PageCloud() {
                 }
             }
         }
+    }
+
+    uiState.maintenanceAccount?.let { account ->
+        MaintenancePreviewDialog(
+            accountName = account.name,
+            remote = account.remote,
+            isProcessing = uiState.isProcessing,
+            report = uiState.maintenanceReport,
+            savedPath = uiState.maintenanceSavedPath,
+            rebasePlanId = uiState.maintenanceRebasePlanId,
+            onRebase = { viewModel.emitIntentOnIO(IndexUiIntent.ExecuteLogicalRebase(account, it)) },
+            onDismiss = { viewModel.emitIntentOnIO(IndexUiIntent.CloseMaintenancePreview) },
+            onReset = { viewModel.emitIntentOnIO(IndexUiIntent.ResetMaintenancePreview) },
+            onPreview = { packageName, userId, keepLatest ->
+                viewModel.emitIntentOnIO(IndexUiIntent.PreviewMaintenance(account, packageName, userId, keepLatest))
+            },
+        )
+    }
+    uiState.gcAccount?.let { account ->
+        GcMaintenanceDialog(accountName = account.name, remote = account.remote, isProcessing = uiState.isProcessing,
+            report = uiState.gcReport, savedPath = uiState.gcSavedPath, planId = uiState.gcPlanId, planAction = uiState.gcPlanAction,
+            onExecute = { viewModel.emitIntentOnIO(IndexUiIntent.ExecuteGc(account, it)) },
+            onDismiss = { viewModel.emitIntentOnIO(IndexUiIntent.CloseGcPreview) },
+            onReset = { viewModel.emitIntentOnIO(IndexUiIntent.ResetGcPreview) },
+            onPreview = { packageName, userId, keepLatest, graceMillis, protectedIds, protectedVersions, action ->
+                viewModel.emitIntentOnIO(IndexUiIntent.PreviewGc(account, packageName, userId, keepLatest, graceMillis, protectedIds, protectedVersions, action))
+            })
     }
 }

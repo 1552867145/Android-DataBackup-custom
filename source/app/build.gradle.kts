@@ -121,6 +121,8 @@ fun generateSupportedLocales(): String {
 }
 
 dependencies {
+    "debugImplementation"(project(":core:service"))
+    "debugImplementation"(project(":core:network"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.lifecycle.runtime.ktx)
