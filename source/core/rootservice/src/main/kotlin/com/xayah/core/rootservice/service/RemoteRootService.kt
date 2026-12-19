@@ -30,12 +30,18 @@ import com.xayah.core.util.FileSnapshotChainUtil
 import com.xayah.core.util.PackageBackupQuiescenceReport
 import com.xayah.core.util.SnapshotTar
 import com.xayah.core.util.SnapshotHashIndex
+import com.xayah.core.util.SnapshotScanDiskList
+import com.xayah.core.util.SnapshotScanDiagnostics
 import com.xayah.core.util.GsonUtil
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.TimeoutCancellationException
@@ -50,6 +56,8 @@ import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.encodeToByteArray
 import kotlinx.serialization.protobuf.ProtoBuf
 import java.io.File
+import java.io.Closeable
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -62,7 +70,10 @@ data class StrictFileTreeScanResult(
     val reusedFiles: Int = 0,
     val skippedSpecialFiles: Int = 0,
     val skippedSpecialExamples: List<String> = emptyList(),
-)
+    val snapshotEntries: List<FileSnapshotChainUtil.SnapshotEntry>? = null,
+) : Closeable {
+    override fun close() { (snapshotEntries as? Closeable)?.close() }
+}
 
 class RemoteRootService(private val context: Context) {
     private var mService: IRemoteRootService? = null
@@ -79,6 +90,24 @@ class RemoteRootService(private val context: Context) {
         val owner: IBinder, val service: IRemoteRootService, val report: PackageBackupQuiescenceReport,
     )
     private val quiescenceSessions = ConcurrentHashMap<String, ClientQuiescence>()
+    private val openSnapshotScans = IdentityHashMap<SnapshotScanDiskList, Boolean>()
+    @Volatile private var lastScanDiagnostics: SnapshotScanDiagnostics? = null
+
+    /** Package/preflight owners release the disk result after their final plan/manifest use. */
+    fun releaseSnapshotScan(entries: List<FileSnapshotChainUtil.SnapshotEntry>?) {
+        val disk = entries as? SnapshotScanDiskList ?: return
+        synchronized(openSnapshotScans) { openSnapshotScans.remove(disk) }
+        disk.close()
+    }
+
+    fun closeSnapshotScans() {
+        val scans = synchronized(openSnapshotScans) {
+            openSnapshotScans.keys.toList().also { openSnapshotScans.clear() }
+        }
+        scans.forEach { runCatching { it.close() }.onFailure { error -> log { "Snapshot scan cache close failed: ${error.stackTraceToString()}" } } }
+    }
+
+    private fun scanStatus(): String = lastScanDiagnostics?.let { " lastSnapshotScan=${Gson().toJson(it)}" }.orEmpty()
 
     private fun <T> readJsonResult(pfd: ParcelFileDescriptor, type: Class<T>): T =
         ParcelFileDescriptor.AutoCloseInputStream(pfd).bufferedReader(Charsets.UTF_8).use {
@@ -125,7 +154,7 @@ class RemoteRootService(private val context: Context) {
                         override fun onServiceDisconnected(name: ComponentName) {
                             mService = null
                             mConnection = null
-                            val msg = "Service disconnected."
+                            val msg = "Service disconnected.${scanStatus()}"
                             log { msg }
                             if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
                         }
@@ -133,7 +162,7 @@ class RemoteRootService(private val context: Context) {
                         override fun onBindingDied(name: ComponentName) {
                             mService = null
                             mConnection = null
-                            val msg = "Binding died."
+                            val msg = "Binding died.${scanStatus()}"
                             log { msg }
                             if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
                         }
@@ -347,36 +376,62 @@ class RemoteRootService(private val context: Context) {
      * 调用方必须把失败视为不可增量，保守回退全量。
      */
     private fun readStrictFileTreeScanResult(pfd: ParcelFileDescriptor): StrictFileTreeScanResult {
-        var ok = false
-        var error: String? = null
-        var hashedBytes = 0L
-        var reusedFiles = 0
-        var skippedSpecialFiles = 0
-        val skippedSpecialExamples = mutableListOf<String>()
-        val entries = mutableListOf<SnapshotEntryParcelable>()
-        readFromParcel(pfd) {
-            ok = it.readInt() == 1
-            error = it.readString()
-            hashedBytes = it.readLong()
-            reusedFiles = it.readInt()
-            it.readTypedList(entries, SnapshotEntryParcelable.CREATOR)
-            // Older Root result parcels do not contain these append-only diagnostics.
-            if (it.dataAvail() > 0) {
-                skippedSpecialFiles = it.readInt()
-                it.readStringList(skippedSpecialExamples)
+        val result = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            SnapshotScanDiskList.read(input, context.cacheDir, SnapshotScanSqliteIndex(context.cacheDir))
+        }
+        val summary = result.summary
+        val disk = result.entries
+        if (disk != null) synchronized(openSnapshotScans) { openSnapshotScans[disk] = true }
+        val entries = if (disk == null) emptyList() else object : AbstractList<SnapshotEntryParcelable>() {
+            override val size: Int get() = disk.size
+            override fun get(index: Int): SnapshotEntryParcelable = disk[index].let {
+                SnapshotEntryParcelable(it.path, it.type.ordinal, it.size, it.mtime, it.mode, it.uid, it.gid,
+                    it.symlinkTarget, it.contentSha256, it.dev, it.inode, it.mtimeNanos)
             }
         }
-        if (skippedSpecialFiles > 0) log {
-            "Snapshot special files skipped: count=$skippedSpecialFiles examples=${skippedSpecialExamples.joinToString("; ")}"
-        }
-        return StrictFileTreeScanResult(ok = ok, entries = entries, error = error, hashedBytes = hashedBytes, reusedFiles = reusedFiles,
-            skippedSpecialFiles = skippedSpecialFiles, skippedSpecialExamples = skippedSpecialExamples)
+        log { "Snapshot scan result ok=${summary.ok} entries=${summary.entryCount} diskBytes=${disk?.diskBytes ?: 0} " +
+            "hashedBytes=${summary.hashedBytes} reusedFiles=${summary.reusedFiles} clientCacheEncodedBytes<=${SnapshotScanDiskList.CACHE_BYTES} cacheEntries<=${SnapshotScanDiskList.CACHE_ENTRIES} " +
+            "skippedSpecialFiles=${summary.skippedSpecialFiles} skippedSpecialExamples=${summary.skippedSpecialExamples} error=${summary.error}" }
+        return StrictFileTreeScanResult(summary.ok, entries, summary.error, summary.hashedBytes, summary.reusedFiles,
+            summary.skippedSpecialFiles, summary.skippedSpecialExamples, disk)
     }
 
-    suspend fun scanFileTreeStrict(path: String): StrictFileTreeScanResult = runCatching {
-        readStrictFileTreeScanResult(getService().scanFileTreeStrict(path))
-    }.onFailure(onFailure).getOrElse {
-        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.stackTraceToString())
+    suspend fun getSnapshotScanDiagnostics(): SnapshotScanDiagnostics = withContext(Dispatchers.IO) {
+        readJsonResult(getService().snapshotScanDiagnostics, SnapshotScanDiagnostics::class.java)
+    }
+
+    private suspend fun withScanDiagnostics(path: String, scan: (IRemoteRootService) -> StrictFileTreeScanResult): StrictFileTreeScanResult =
+        withContext(Dispatchers.IO) {
+            try {
+                coroutineScope {
+                    val service = getService()
+                    lastScanDiagnostics = null
+                    val monitor = launch(Dispatchers.IO) {
+                        while (isActive) {
+                            try {
+                                val status = readJsonResult(service.snapshotScanDiagnostics, SnapshotScanDiagnostics::class.java)
+                                lastScanDiagnostics = status
+                                log { "Snapshot scan progress ${Gson().toJson(status)}" }
+                            } catch (failure: CancellationException) { throw failure }
+                            catch (failure: Exception) {
+                                log { "Snapshot scan diagnostics unavailable source=$path reason=${failure.message}${scanStatus()}" }
+                            }
+                            delay(2000)
+                        }
+                    }
+                    try { scan(service) } finally { monitor.cancelAndJoin() }
+                }
+            } catch (failure: CancellationException) { throw failure }
+            catch (failure: Exception) {
+                onFailure(failure)
+                val error = "Snapshot scan transport failed source=$path${scanStatus()}\n${failure.stackTraceToString()}"
+                log { error }
+                StrictFileTreeScanResult(ok = false, entries = emptyList(), error = error)
+            }
+        }
+
+    suspend fun scanFileTreeStrict(path: String): StrictFileTreeScanResult = withScanDiagnostics(path) {
+        readStrictFileTreeScanResult(it.scanFileTreeStrict(path))
     }
 
     suspend fun scanFileTreeStrictWithFilters(
@@ -385,11 +440,10 @@ class RemoteRootService(private val context: Context) {
         excludedPatterns: List<String>,
         previous: List<FileSnapshotChainUtil.SnapshotEntry> = emptyList(),
         forceHashPaths: Set<String> = emptySet(),
-    ): StrictFileTreeScanResult = runCatching {
-        val service = getService()
+    ): StrictFileTreeScanResult = withScanDiagnostics(path) { service ->
         val indexFile = if (previous.isEmpty()) null else File.createTempFile("scan-", ".idx", context.cacheDir)
         try {
-            if (indexFile != null) SnapshotHashIndex.write(indexFile.outputStream(), SnapshotHashIndex.reusableEntries(previous, forceHashPaths))
+            if (indexFile != null) SnapshotHashIndex.write(indexFile.outputStream(), previous, forceHashPaths)
             indexFile?.let { ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) }.use { fd ->
                 readStrictFileTreeScanResult(service.scanFileTreeStrictWithFilters(
                     path, prunedRelativeDirs.toTypedArray(), excludedPatterns.toTypedArray(), fd,
@@ -398,8 +452,6 @@ class RemoteRootService(private val context: Context) {
         } finally {
             indexFile?.delete()
         }
-    }.onFailure(onFailure).getOrElse {
-        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.stackTraceToString())
     }
 
     /**

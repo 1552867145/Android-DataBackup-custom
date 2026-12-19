@@ -4,15 +4,40 @@ import android.os.Build
 import android.system.StructStat
 import android.system.Os
 import com.xayah.core.util.SnapshotHashIndex
+import com.xayah.core.util.SnapshotHashLookup
 import android.system.OsConstants
 import com.xayah.core.rootservice.parcelables.SnapshotEntryParcelable
 import com.xayah.core.util.FileSnapshotChainUtil
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 
 /** Per-scan buffer, shared by files in a serial traversal. */
-internal class SnapshotFileScanner(private val previous: SnapshotHashIndex = SnapshotHashIndex.EMPTY) {
+internal class SnapshotFileScanner(
+    private val previous: SnapshotHashLookup = SnapshotHashIndex.EMPTY,
+    private val workDirectory: File = File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp"),
+    private val onProgress: (Progress) -> Unit = {},
+) {
+    data class Progress(val phase: String, val lastPath: String, val visitedEntries: Long,
+        val emittedEntries: Long, val hashedBytes: Long, val reusedFiles: Int, val skippedSpecialFiles: Int)
+    var visitedEntries = 0L
+        private set
+    var emittedEntries = 0L
+        private set
+    private var phase = "idle"
+    private var lastPath = ""
+    private var nextProgressNanos = 0L
+    private fun progress(force: Boolean = false) {
+        val now = System.nanoTime()
+        if (force || now >= nextProgressNanos) {
+            nextProgressNanos = now + 1_000_000_000L
+            onProgress(Progress(phase, lastPath, visitedEntries, emittedEntries, hashedBytes, reusedFiles, skippedSpecialFiles))
+        }
+    }
+
     var hashedBytes = 0L
         private set
     var reusedFiles = 0
@@ -101,129 +126,187 @@ internal class SnapshotFileScanner(private val previous: SnapshotHashIndex = Sna
             glob.regex.matches(relative) || (glob.basenameOnly && glob.regex.matches(basename))
         }
 
-    fun scan(
-        path: String,
-        prunedRelativeDirs: List<String> = emptyList(),
-        excludedPatterns: List<String> = emptyList(),
-    ): List<SnapshotEntryParcelable> {
-        hashedBytes = 0L
-        reusedFiles = 0
-        skippedSpecialFiles = 0
-        specialExamples.clear()
-        if (path.isBlank()) throw IOException("Empty scan root")
-        val root = File(path)
-        val rootStat = Os.lstat(root.absolutePath)
-        if (!OsConstants.S_ISDIR(rootStat.st_mode)) {
-            throw IOException("Scan root is not a directory: ${root.absolutePath}")
-        }
-        val pruned = prunedRelativeDirs.mapNotNull(::normalizeRelativeFilter).toSet()
-        val globs = excludedPatterns.mapNotNull(::compileSnapshotGlob)
+    /** Compatibility collector for small callers; the production Root endpoint uses scanTo. */
+    fun scan(path: String, prunedRelativeDirs: List<String> = emptyList(),
+        excludedPatterns: List<String> = emptyList()): List<SnapshotEntryParcelable> {
         val result = mutableListOf<SnapshotEntryParcelable>()
-        scanDirectoryStrict(root, prefix = "", result = result, prunedRelativeDirs = pruned, excludedGlobs = globs)
+        scanTo(path, prunedRelativeDirs, excludedPatterns) { result += it }
         return result.sortedBy { it.path }
     }
 
-    private fun scanDirectoryStrict(
-        dir: File,
-        prefix: String,
-        result: MutableList<SnapshotEntryParcelable>,
-        prunedRelativeDirs: Set<String>,
-        excludedGlobs: List<CompiledGlob>,
-    ) {
-        val children = dir.listFiles() ?: throw IOException("Failed to list directory: ${dir.absolutePath}")
-        children.sortedBy { it.name }.forEach { child ->
-            val relative = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
-            if (!FileSnapshotChainUtil.isSafeRelativePath(relative)) {
-                throw IOException("Unsupported file name for snapshot: ${child.absolutePath}")
-            }
-            val absPath = child.absolutePath
-            val stat = Os.lstat(absPath)
-            val isDirectory = OsConstants.S_ISDIR(stat.st_mode)
-            if (isPrunedDirectory(relative, prunedRelativeDirs)) return@forEach
-            if (isExcludedByGlob(relative, child.name, excludedGlobs)) return@forEach
-            val mode = stat.st_mode and 0xFFF
-            when {
-                OsConstants.S_ISLNK(stat.st_mode) -> {
-                    val target = Os.readlink(absPath) ?: throw IOException("readlink returned null: $absPath")
-                    result += SnapshotEntryParcelable(
-                        path = relative,
-                        type = SnapshotEntryParcelable.TYPE_SYMLINK,
-                        size = stat.st_size,
-                        mtime = stat.st_mtime,
-                        mode = mode,
-                        uid = stat.st_uid,
-                        gid = stat.st_gid,
-                        symlinkTarget = target,
-                        dev = stat.st_dev,
-                        inode = stat.st_ino,
-                    )
+    /** One directory iterator and one entry at a time; the pending-directory queue is on disk. */
+    fun scanTo(path: String, prunedRelativeDirs: List<String> = emptyList(),
+        excludedPatterns: List<String> = emptyList(), emit: (SnapshotEntryParcelable) -> Unit) {
+        hashedBytes = 0L
+        reusedFiles = 0
+        skippedSpecialFiles = 0
+        visitedEntries = 0L
+        emittedEntries = 0L
+        phase = "begin"
+        lastPath = ""
+        nextProgressNanos = 0L
+        specialExamples.clear()
+        if (path.isBlank()) throw IOException("Empty scan root")
+        val root = File(path).absoluteFile
+        val rootStat = Os.lstat(root.path)
+        if (!OsConstants.S_ISDIR(rootStat.st_mode)) throw IOException("Scan root is not a directory: ${root.path}")
+        val pruned = prunedRelativeDirs.mapNotNull(::normalizeRelativeFilter).toSet()
+        val globs = excludedPatterns.mapNotNull(::compileSnapshotGlob)
+        DirectoryQueue(workDirectory).use { queue ->
+            queue.add("")
+            while (true) {
+                val prefix = queue.next() ?: break
+                val dir = if (prefix.isEmpty()) root else File(root, prefix)
+                val currentRoot = Os.lstat(root.path)
+                if (!OsConstants.S_ISDIR(currentRoot.st_mode) || currentRoot.st_dev != rootStat.st_dev || currentRoot.st_ino != rootStat.st_ino) {
+                    throw IOException("Scan root replaced: path=${root.path}")
                 }
-
-                isDirectory -> {
-                    result += SnapshotEntryParcelable(
-                        path = relative,
-                        type = SnapshotEntryParcelable.TYPE_DIR,
-                        size = stat.st_size,
-                        mtime = stat.st_mtime,
-                        mode = mode,
-                        uid = stat.st_uid,
-                        gid = stat.st_gid,
-                        dev = stat.st_dev,
-                        inode = stat.st_ino,
-                    )
-                    scanDirectoryStrict(
-                        dir = child,
-                        prefix = relative,
-                        result = result,
-                        prunedRelativeDirs = prunedRelativeDirs,
-                        excludedGlobs = excludedGlobs,
-                    )
-                }
-
-                OsConstants.S_ISREG(stat.st_mode) -> {
-                    val nanos = nanos(stat)
-                    val saved = previous.lookup(relative, stat.st_size, stat.st_mtime, stat.st_dev, stat.st_ino, nanos)
-                    if (saved != null) reusedFiles++
-                    val sha256 = saved ?: sha256FileStrict(
-                        expectedNanos = nanos,
-                        file = child,
-                        expectedSize = stat.st_size,
-                        expectedMtime = stat.st_mtime,
-                        expectedDev = stat.st_dev,
-                        expectedInode = stat.st_ino,
-                    )
-                    result += SnapshotEntryParcelable(
-                        path = relative,
-                        type = SnapshotEntryParcelable.TYPE_FILE,
-                        size = stat.st_size,
-                        mtime = stat.st_mtime,
-                        mode = mode,
-                        uid = stat.st_uid,
-                        gid = stat.st_gid,
-                        contentSha256 = sha256,
-                        mtimeNanos = nanos,
-                        dev = stat.st_dev,
-                        inode = stat.st_ino,
-                    )
-                }
-
-                // FIFOs, sockets and device nodes are runtime resources, not restorable app data.
-                // Never open them (which could block or access a device) or fail the whole snapshot.
-                else -> {
-                    skippedSpecialFiles++
-                    if (specialExamples.size < 5) {
-                        val type = when {
-                            OsConstants.S_ISFIFO(stat.st_mode) -> "FIFO"
-                            OsConstants.S_ISSOCK(stat.st_mode) -> "SOCKET"
-                            OsConstants.S_ISCHR(stat.st_mode) -> "CHAR_DEVICE"
-                            OsConstants.S_ISBLK(stat.st_mode) -> "BLOCK_DEVICE"
-                            else -> "SPECIAL"
-                        }
-                        specialExamples += "path=${relative.take(256)} type=$type mode=${stat.st_mode}"
+                var parent = root
+                for (component in prefix.split('/').filter { it.isNotEmpty() }) {
+                    parent = File(parent, component)
+                    if (!OsConstants.S_ISDIR(Os.lstat(parent.path).st_mode)) {
+                        throw IOException("Scan directory parent became a symlink/non-directory: path=${parent.path}")
                     }
+                }
+                phase = "list-directory"
+                lastPath = prefix
+                progress()
+                val before = Os.lstat(dir.path)
+                if (!OsConstants.S_ISDIR(before.st_mode)) throw IOException("Directory changed before scan: path=${dir.path}")
+                children(dir) { child ->
+                    val relative = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+                    lastPath = relative
+                    phase = "stat-entry"
+                    visitedEntries++
+                    progress()
+                    if (!FileSnapshotChainUtil.isSafeRelativePath(relative)) {
+                        throw IOException("Unsupported file name for snapshot: ${child.absolutePath}")
+                    }
+                    val stat = Os.lstat(child.absolutePath)
+                    if (isPrunedDirectory(relative, pruned) || isExcludedByGlob(relative, child.name, globs)) return@children
+                    val mode = stat.st_mode and 0xFFF
+                    val entry = when {
+                        OsConstants.S_ISLNK(stat.st_mode) -> SnapshotEntryParcelable(relative,
+                            SnapshotEntryParcelable.TYPE_SYMLINK, stat.st_size, stat.st_mtime, mode,
+                            stat.st_uid, stat.st_gid, Os.readlink(child.path)
+                                ?: throw IOException("readlink returned null: ${child.path}"),
+                            dev = stat.st_dev, inode = stat.st_ino)
+                        OsConstants.S_ISDIR(stat.st_mode) -> {
+                            queue.add(relative)
+                            SnapshotEntryParcelable(relative, SnapshotEntryParcelable.TYPE_DIR,
+                                stat.st_size, stat.st_mtime, mode, stat.st_uid, stat.st_gid,
+                                dev = stat.st_dev, inode = stat.st_ino)
+                        }
+                        OsConstants.S_ISREG(stat.st_mode) -> {
+                            val nanos = nanos(stat)
+                            val saved = previous.lookup(relative, stat.st_size, stat.st_mtime, stat.st_dev, stat.st_ino, nanos)
+                            if (saved != null) reusedFiles++
+                            phase = "hash-file"
+                            val sha256 = saved ?: sha256FileStrict(child, nanos, stat.st_size,
+                                stat.st_mtime, stat.st_dev, stat.st_ino)
+                            SnapshotEntryParcelable(relative, SnapshotEntryParcelable.TYPE_FILE,
+                                stat.st_size, stat.st_mtime, mode, stat.st_uid, stat.st_gid,
+                                contentSha256 = sha256, dev = stat.st_dev, inode = stat.st_ino, mtimeNanos = nanos)
+                        }
+                        else -> {
+                            skippedSpecialFiles++
+                            if (specialExamples.size < 5) {
+                                val type = when {
+                                    OsConstants.S_ISFIFO(stat.st_mode) -> "FIFO"
+                                    OsConstants.S_ISSOCK(stat.st_mode) -> "SOCKET"
+                                    OsConstants.S_ISCHR(stat.st_mode) -> "CHAR_DEVICE"
+                                    OsConstants.S_ISBLK(stat.st_mode) -> "BLOCK_DEVICE"
+                                    else -> "SPECIAL"
+                                }
+                                specialExamples += "path=${relative.take(256)} type=$type mode=${stat.st_mode}"
+                            }
+                            null
+                        }
+                    }
+                    if (entry != null) {
+                        phase = "write-entry"
+                        emit(entry)
+                        emittedEntries++
+                    }
+                }
+                val after = Os.lstat(dir.path)
+                if (!OsConstants.S_ISDIR(after.st_mode) || after.st_dev != before.st_dev || after.st_ino != before.st_ino) {
+                    throw IOException("Directory replaced during scan: path=${dir.path}")
                 }
             }
         }
+        phase = "scan-complete"
+        progress(force = true)
+    }
+
+    private fun children(dir: File, consume: (File) -> Unit) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            Files.newDirectoryStream(dir.toPath()).use { stream -> stream.forEach { consume(it.toFile()) } }
+            return
+        }
+        // API 24/25 has no java.nio.file directory stream. Toybox find writes NUL names;
+        // consume its pipe without keeping a directory-sized array or interpreting a shell.
+        val errors = File.createTempFile("databackup-scan-find-", ".tmp", workDirectory)
+        val process = ProcessBuilder("/system/bin/find", dir.path, "-mindepth", "1", "-maxdepth", "1", "-print0")
+            .redirectError(errors).start()
+        try {
+            process.inputStream.buffered(64 * 1024).use { input ->
+                val bytes = java.io.ByteArrayOutputStream(256)
+                while (true) {
+                    val byte = input.read()
+                    if (byte < 0) {
+                        if (bytes.size() != 0) throw IOException("Truncated directory name: ${dir.path}")
+                        break
+                    }
+                    if (byte == 0) {
+                        val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        consume(File(decoder.decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString()))
+                        bytes.reset()
+                    } else {
+                        if (bytes.size() >= 16 * 1024) throw IOException("Directory name exceeds scan limit: ${dir.path}")
+                        bytes.write(byte)
+                    }
+                }
+            }
+            val exit = process.waitFor()
+            if (exit != 0) throw IOException("Directory listing failed: path=${dir.path} exit=$exit error=" +
+                errors.inputStream().use { val bytes = ByteArray(2048); val read = it.read(bytes); if (read <= 0) "" else String(bytes, 0, read, Charsets.UTF_8) })
+        } finally {
+            process.destroy()
+            errors.delete()
+        }
+    }
+
+    /** Unlinked random-access queue: no backlog or directory depth is retained on the heap. */
+    private class DirectoryQueue(workDirectory: File) : java.io.Closeable {
+        private val file = File.createTempFile("databackup-scan-dirs-", ".tmp", workDirectory)
+        private val data = RandomAccessFile(file, "rw")
+        private var readOffset = 0L
+        private var writeOffset = 0L
+        init {
+            if (!file.delete()) {
+                data.close()
+                throw IOException("Cannot unlink scan directory queue: $file")
+            }
+        }
+        fun add(relative: String) {
+            val bytes = relative.toByteArray(Charsets.UTF_8)
+            require(bytes.size <= 16 * 1024) { "Scan directory path is too long: $relative" }
+            data.seek(writeOffset)
+            data.writeInt(bytes.size)
+            data.write(bytes)
+            writeOffset = data.filePointer
+        }
+        fun next(): String? {
+            if (readOffset == writeOffset) return null
+            data.seek(readOffset)
+            val bytes = ByteArray(data.readInt())
+            data.readFully(bytes)
+            readOffset = data.filePointer
+            return bytes.toString(Charsets.UTF_8)
+        }
+        override fun close() { data.close(); file.delete() }
     }
 
     /**
@@ -260,6 +343,7 @@ internal class SnapshotFileScanner(private val previous: SnapshotHashIndex = Sna
                 digest.update(buffer, 0, read)
                 total += read
                 hashedBytes += read
+                progress()
             }
             val after = Os.fstat(fd)
             if (total != expectedSize ||

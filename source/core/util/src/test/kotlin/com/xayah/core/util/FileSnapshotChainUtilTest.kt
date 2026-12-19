@@ -1,11 +1,13 @@
 package com.xayah.core.util
 
+import com.google.gson.GsonBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class FileSnapshotChainUtilTest {
     private fun file(
@@ -212,6 +214,28 @@ class FileSnapshotChainUtilTest {
         assertNull(FileSnapshotChainUtil.parseManifest(json.replace("\"md5\":\"${"a".repeat(32)}\"", "\"md5\":\"bad\"")))
         assertNull(FileSnapshotChainUtil.parseManifest(json.replace("\"path\":\"pkg/a\"", "\"path\":\"../escape\"")))
         assertNull(FileSnapshotChainUtil.parseManifest(json.replace("\"totalSize\":100", "\"totalSize\":101")))
+    }
+
+    @Test
+    fun `file writer preserves the existing v1 JSON format and unordered legacy entries`() {
+        val entries = (0 until 8000).map { index ->
+            file("pkg/目录-${index.toString().padStart(6, '0')}<name>&", inode = index.toLong())
+        }.reversed() + FileSnapshotChainUtil.SnapshotEntry(
+            path = "pkg/link", type = FileSnapshotChainUtil.EntryType.SYMLINK,
+            symlinkTarget = "/data/app/微信/lib", mtime = -1234,
+        )
+        val original = manifest(entries = entries)
+        val path = Files.createTempFile("snapshot-manifest-stream", ".json").toFile()
+        try {
+            path.bufferedWriter(Charsets.UTF_8).use { FileSnapshotChainUtil.writeManifest(original, it) }
+            assertEquals(GsonBuilder().disableHtmlEscaping().create().toJson(FileSnapshotChainUtil.canonical(original)),
+                path.readText(Charsets.UTF_8))
+            val restored = path.bufferedReader(Charsets.UTF_8).use(FileSnapshotChainUtil::readManifest)
+            assertEquals(FileSnapshotChainUtil.canonical(original), restored)
+            assertTrue(path.length() > 1024 * 1024)
+        } finally {
+            path.delete()
+        }
     }
 
     @Test

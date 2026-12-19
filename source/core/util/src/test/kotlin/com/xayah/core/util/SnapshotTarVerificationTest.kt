@@ -108,4 +108,18 @@ class SnapshotTarVerificationTest {
         assertTrue(noMembers.matches)
         assertEquals(0L, noMembers.verifiedBytes)
     }
+
+    @Test fun boundedFreshPlanVerificationRequiresCanonicalUniqueOrder() {
+        val members = listOf(member("a", "abc"), member("b", "def"))
+        val result = SnapshotTar.verifySortedPlan(archive("a" to "abc", "b" to "def").inputStream(),
+            plan(members).inputStream())
+        assertTrue(result.matches)
+        assertEquals(2, result.verifiedMembers)
+        for (names in listOf(listOf("b", "a"), listOf("a", "a"))) {
+            assertTrue(runCatching {
+                SnapshotTar.verifySortedPlan(archive(*names.map { it to "abc" }.toTypedArray()).inputStream(),
+                    plan(names.map { member(it, "abc") }).inputStream())
+            }.isFailure)
+        }
+    }
 }

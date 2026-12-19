@@ -50,7 +50,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
         val stats: Stats,
     )
     private val preflight = mutableMapOf<DataType, Prepared>()
-    fun clearPreflight() = preflight.clear()
+    fun clearPreflight() {
+        try { preflight.values.forEach { root.releaseSnapshotScan(it.entries) } }
+        finally { preflight.clear() }
+    }
 
     private suspend fun scan(
         src: String, type: DataType, prior: List<Chain.SnapshotEntry>?, strict: Boolean, stats: Stats,
@@ -64,10 +67,13 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
         // Preflight and the verification scan inspect the same tree; do not count each skip twice.
         stats.skippedSpecial = maxOf(stats.skippedSpecial, scan.skippedSpecialFiles)
         for (example in scan.skippedSpecialExamples) if (stats.skippedExamples.size < 5) stats.skippedExamples.add(example)
-        coroutineContext.ensureActive()
+        try { coroutineContext.ensureActive() } catch (failure: CancellationException) {
+            root.releaseSnapshotScan(scan.snapshotEntries)
+            throw failure
+        }
         if (!scan.ok && scan.error == "SNAPSHOT_ROOT_MISSING" && type != DataType.PACKAGE_USER) return null
         check(scan.ok) { "Snapshot scan failed source=$src type=${type.type} entries=${scan.entries.size} hashedBytes=${scan.hashedBytes} reusedFiles=${scan.reusedFiles} error=${scan.error}" }
-        return toSnapshotEntries(scan.entries)
+        return scan.snapshotEntries ?: toSnapshotEntries(scan.entries)
     }
 
     // Only used by the preserve guard. A failed scan must not rotate the last good version.
@@ -156,6 +162,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
             var stage = "selection"
             var source = ""
             var stats = Stats()
+            val ownedScans = mutableListOf<List<Chain.SnapshotEntry>>()
             try {
                 if (!p.getDataSelected(type)) {
                     task.updateInfo(type, OperationState.SKIP)
@@ -166,6 +173,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 val coordinator = SnapshotCommitCoordinator(store, rootDir)
                 val logicalStore = PackageLogicalSnapshotStore(store, rootDir)
                 val cached = preflight.remove(type)
+                cached?.entries?.let { ownedScans.add(it) }
                 stage = "read-head"
                 val head = coordinator.readHead()
                 val headId = head?.snapshots?.get(type.type)
@@ -192,6 +200,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 source = src
                 stage = "scan-source"
                 val entries = scan(src, type, cached?.entries ?: logical?.entries ?: previous?.entries, strict, stats)
+                entries?.let { ownedScans.add(it) }
                 if (entries == null) {
                     logical?.let { logicalStore.verifyBackupMetadata(it) }
                     previous?.let {
@@ -238,7 +247,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         // when the initial strict scan option was enabled; archive verification remains strict.
                         requireNotNull(scan(src, type, current, false, stats, forced)) {
                             "Snapshot source disappeared during retry: source=$src type=${type.type} forcedPaths=$forced"
-                        }.also { PackageSnapshotPlan.validateTree(it, PackagesSnapshotRules.forType(type)) }
+                        }.also { ownedScans.add(it); PackageSnapshotPlan.validateTree(it, PackagesSnapshotRules.forType(type)) }
                     },
                     onRetry = { event ->
                         val text = "Snapshot retry package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id " +
@@ -311,7 +320,8 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 LogUtil.log { "PackagesSnapshotBackupUtil" to failure }
                 task.updateInfo(type, OperationState.ERROR, log = failure, content = "")
             } finally {
-                if (staging.exists()) staging.deleteRecursively()
+                try { if (staging.exists()) staging.deleteRecursively() }
+                finally { ownedScans.forEach { root.releaseSnapshotScan(it) } }
             }
         }
     }

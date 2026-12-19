@@ -39,11 +39,15 @@ object PackageSnapshotPacking {
             "Snapshot tar failed $description object=$objectId source=$source archive=${archive.path} " +
                 "exit=${result.code} output=${result.outString.take(2000)}"))
 
-        SnapshotTar.writePlan(list.outputStream(), files.map {
-            SnapshotTar.Member(it.path, it.size, requireNotNull(it.contentSha256) {
-                "Snapshot payload SHA256 missing path=${it.path} type=${it.type} size=${it.size} object=$objectId source=$source"
-            }, null)
-        })
+        val members = object : AbstractList<SnapshotTar.Member>() {
+            override val size: Int get() = files.size
+            override fun get(index: Int): SnapshotTar.Member = files[index].let {
+                SnapshotTar.Member(it.path, it.size, requireNotNull(it.contentSha256) {
+                    "Snapshot payload SHA256 missing path=${it.path} type=${it.type} size=${it.size} object=$objectId source=$source"
+                }, null)
+            }
+        }
+        SnapshotTar.writePlan(list.outputStream(), members)
         val verified = ParcelFileDescriptor.open(archive, ParcelFileDescriptor.MODE_READ_ONLY).use { input ->
             ParcelFileDescriptor.open(list, ParcelFileDescriptor.MODE_READ_ONLY).use { expected ->
                 root.verifySnapshotArchive(input, expected, compressionType)

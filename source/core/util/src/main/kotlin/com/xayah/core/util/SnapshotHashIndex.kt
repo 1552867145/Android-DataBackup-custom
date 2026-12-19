@@ -6,16 +6,22 @@ import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
+interface SnapshotHashLookup {
+    fun lookup(path: String, size: Long, mtime: Long, dev: Long, inode: Long, nanos: Long = -1L): String?
+}
+
 /** Short-lived, per-tree index. No persistent state to invalidate after a failed publish. */
 class SnapshotHashIndex private constructor(
     private val byPath: Map<String, Fingerprint>,
     private val byIdentity: Map<Pair<Long, Long>, Fingerprint?>,
-) {
+) : SnapshotHashLookup {
+    data class Record(val path: String, val size: Long, val mtime: Long, val dev: Long,
+        val inode: Long, val nanos: Long, val hash: String)
     private data class Fingerprint(
         val size: Long, val mtime: Long, val dev: Long, val inode: Long, val nanos: Long, val hash: String,
     )
 
-    fun lookup(path: String, size: Long, mtime: Long, dev: Long, inode: Long, nanos: Long = -1L): String? {
+    override fun lookup(path: String, size: Long, mtime: Long, dev: Long, inode: Long, nanos: Long): String? {
         // A unique identity permits a rename without rereading a large file. Never guess
         // among hard links or when the same path now points at a different inode.
         val old = byPath[path] ?: byIdentity[dev to inode] ?: return null
@@ -36,9 +42,13 @@ class SnapshotHashIndex private constructor(
         }
 
         // Never pass a large manifest as a Binder argument. Send only reusable regular file records.
-        fun write(output: OutputStream, previous: List<Chain.SnapshotEntry>) {
+        fun write(output: OutputStream, previous: List<Chain.SnapshotEntry>, forcedPaths: Set<String> = emptySet()) {
+            val forcedIdentities = if (forcedPaths.isEmpty()) emptySet() else previous.asSequence()
+                .filter { it.path in forcedPaths && it.dev >= 0 && it.inode > 0 }
+                .map { it.dev to it.inode }.toSet()
             DataOutputStream(output.buffered()).use { out ->
                 for (entry in previous) {
+                    if (entry.path in forcedPaths || (entry.dev to entry.inode) in forcedIdentities) continue
                     val hash = entry.contentSha256 ?: continue
                     if (entry.type != Chain.EntryType.FILE || entry.dev < 0 || entry.inode <= 0 ||
                         !validHash.matches(hash)) continue
@@ -54,19 +64,29 @@ class SnapshotHashIndex private constructor(
             }
         }
 
-        fun read(input: InputStream): SnapshotHashIndex {
-            val index = HashMap<String, Fingerprint>()
-            val identities = HashMap<Pair<Long, Long>, Fingerprint?>()
+        /** Disk-backed consumers insert one record at a time; this parser retains no maps. */
+        fun readRecords(input: InputStream, onRecord: (Record) -> Unit) {
             DataInputStream(input.buffered()).use { data ->
                 while (true) {
                     val path = data.readUTF()
                     if (path.isEmpty()) break
-                    val record = Fingerprint(data.readLong(), data.readLong(), data.readLong(), data.readLong(), data.readLong(), data.readUTF())
-                    require(validHash.matches(record.hash) && index.put(path, record) == null)
-                    val identity = record.dev to record.inode
-                    identities[identity] = if (identity in identities) null else record
+                    val record = Record(path, data.readLong(), data.readLong(), data.readLong(),
+                        data.readLong(), data.readLong(), data.readUTF())
+                    require(validHash.matches(record.hash)) { "Invalid snapshot hash index: path=$path hash=${record.hash}" }
+                    onRecord(record)
                 }
-                require(data.read() == -1)
+                require(data.read() == -1) { "Trailing snapshot hash index content" }
+            }
+        }
+
+        fun read(input: InputStream): SnapshotHashIndex {
+            val index = HashMap<String, Fingerprint>()
+            val identities = HashMap<Pair<Long, Long>, Fingerprint?>()
+            readRecords(input) { value ->
+                val record = Fingerprint(value.size, value.mtime, value.dev, value.inode, value.nanos, value.hash)
+                require(index.put(value.path, record) == null) { "Duplicate snapshot hash index path: ${value.path}" }
+                val identity = record.dev to record.inode
+                identities[identity] = if (identity in identities) null else record
             }
             return SnapshotHashIndex(index, identities)
         }

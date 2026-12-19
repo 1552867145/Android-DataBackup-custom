@@ -44,6 +44,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.StringReader
+import java.io.Writer
 import java.util.concurrent.TimeUnit
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -726,6 +727,31 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         val normalized = normalizedRemotePath(path)
         mkdirsStrict(parentRemotePath(normalized))
         putNewBytes(normalized, text.toByteArray(Charsets.UTF_8), "application/json; charset=utf-8")
+    }
+
+    override fun writeNewTextStreamStrict(path: String, producer: (Writer) -> Unit) {
+        // Android configures java.io.tmpdir to the app's private cache directory.
+        // Finish local serialization first: a producer failure publishes no remote bytes.
+        val spool = File.createTempFile("snapshot-manifest-", ".json")
+        try {
+            spool.bufferedWriter(Charsets.UTF_8, 64 * 1024).use(producer)
+            val normalized = normalizedRemotePath(path)
+            mkdirsStrict(parentRemotePath(normalized))
+            if (existsStrict(normalized)) throw IOException("Remote file already exists: $normalized")
+            val request = davRequest(
+                path = normalized,
+                method = "PUT",
+                body = CountingFileRequestBody(spool, "application/json; charset=utf-8".toMediaType()) { _, _ -> },
+                headers = mapOf("If-None-Match" to "*"),
+            )
+            // An ambiguous PUT result never authorizes deleting the immutable target.
+            requireHttpClient(upload = true).newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
+            }
+            requireRemoteSize(normalized, spool.length())
+        } finally {
+            spool.delete()
+        }
     }
 
     override fun uploadNewFileStrict(

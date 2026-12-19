@@ -74,4 +74,14 @@ class PackageSnapshotTreeValidationTest {
         }
         assertTrue(failure(listOf(file("f"), file("f"))).contains("Duplicate snapshot entry: path=f"))
     }
+
+    @Test fun unorderedLegacyTreesKeepParentAndSegmentChecksWithoutAFileMap() {
+        val entries = listOf(file("a/file"), file("a-sibling"), dir("a"), dir("a/deep"), file("a/deep/file"))
+        val originalOrder = entries.map { it.path }
+        PackageSnapshotTreeValidation.validate(entries)
+        assertEquals(originalOrder, entries.map { it.path })
+        assertTrue(failure(listOf(file("missing/file"))).contains("parent=missing actualType=null"))
+        assertTrue(failure(listOf(file("a"), file("a/file"))).contains("parent=a actualType=FILE"))
+        assertTrue(failure(listOf(file("a/file"), dir("a"), file("a/file"))).contains("Duplicate snapshot entry"))
+    }
 }

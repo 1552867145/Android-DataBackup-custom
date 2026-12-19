@@ -352,7 +352,6 @@ class SnapshotCommitCoordinator(
     ): FileSnapshotChainUtil.SnapshotHead = synchronized(SNAPSHOT_STORE_LOCK) {
         val validation = FileSnapshotChainUtil.validateManifest(manifest)
         if (!validation.ok) throw SnapshotStoreException("Invalid manifest: ${validation.errors.joinToString("; ")}")
-        val canonicalManifest = FileSnapshotChainUtil.canonical(manifest)
 
         val objects = buildList {
             add(manifest.base)
@@ -410,9 +409,8 @@ class SnapshotCommitCoordinator(
         if (store.existsStrict(manifestRemotePath)) {
             throw SnapshotStoreException("Snapshot manifest already exists: $manifestRemotePath")
         }
-        val manifestText = FileSnapshotChainUtil.serializeManifest(canonicalManifest)
-        store.writeNewTextStrict(manifestRemotePath, manifestText)
-        // WebDAV writeNewTextStrict verifies Content-Length with PROPFIND/HEAD. Check publication
+        store.writeNewTextStreamStrict(manifestRemotePath) { FileSnapshotChainUtil.writeManifest(manifest, it) }
+        // WebDAV writeNewTextStreamStrict verifies Content-Length with PROPFIND/HEAD. Check publication
         // without downloading a second, potentially very large, copy of the new manifest.
         if (!store.existsStrict(manifestRemotePath)) throw SnapshotStoreException("Missing new manifest")
         onProgress("Committed manifest ${manifest.snapshotId}")

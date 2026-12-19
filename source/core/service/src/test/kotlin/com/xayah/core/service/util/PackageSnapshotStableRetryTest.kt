@@ -1,6 +1,7 @@
 package com.xayah.core.service.util
 
 import com.xayah.core.util.FileSnapshotChainUtil as Chain
+import com.xayah.core.util.PathSortedSnapshotEntries
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -197,5 +198,21 @@ class PackageSnapshotStableRetryTest {
         assertTrue(forcedRounds.none { "large-unrelated" in it })
         assertEquals(live.map { it.path }, stable.value)
         assertEquals(live, stable.entries)
+    }
+
+    @Test fun sortedLargeTreesCompareSequentiallyWithoutRandomReadsOrRetainedEntries() {
+        fun generated(change: Boolean): List<Chain.SnapshotEntry> = object : AbstractList<Chain.SnapshotEntry>(), PathSortedSnapshotEntries {
+            override val size = 50000
+            override fun get(index: Int): Chain.SnapshotEntry = error("random tree read: index=$index")
+            override fun iterator(): Iterator<Chain.SnapshotEntry> = (0 until size).asSequence().map { index ->
+                Chain.SnapshotEntry("file-${index.toString().padStart(6, '0')}", Chain.EntryType.FILE,
+                    size = if (change && index == 32123) 2 else 1, contentSha256 = "a".repeat(64))
+            }.iterator()
+        }
+        assertTrue(PackageSnapshotStableRetry.changedPaths(generated(false), generated(false)).isEmpty())
+        assertEquals(setOf("file-032123"), PackageSnapshotStableRetry.changedPaths(generated(false), generated(true)))
+        val before = listOf(file("c", "old".toByteArray()), file("a", "same".toByteArray()), file("deleted", "gone".toByteArray()))
+        val after = listOf(file("added", "new".toByteArray()), before[1], file("c", "new".toByteArray()))
+        assertEquals(setOf("added", "c", "deleted"), PackageSnapshotStableRetry.changedPaths(before, after))
     }
 }

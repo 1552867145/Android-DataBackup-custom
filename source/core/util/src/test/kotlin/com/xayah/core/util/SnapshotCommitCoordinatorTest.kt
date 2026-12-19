@@ -11,6 +11,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.Writer
 import java.nio.file.Files
 import java.security.MessageDigest
 
@@ -103,6 +104,46 @@ class SnapshotCommitCoordinatorTest {
         assertNotNull(coordinator.readManifest("s1"))
         assertEquals(file.length(), coordinator.verifyHistory())
         assertTrue(store.ops.none { it.startsWith("delete") })
+    }
+
+    @Test fun interruptedManifestWriterCannotPublishHeadAndOldChainRemainsReadable() {
+        val backing = FakeStore()
+        var interruptWriter = false
+        val streamPaths = mutableListOf<String>()
+        val store = object : SnapshotRemoteStore by backing {
+            override fun writeNewTextStreamStrict(path: String, producer: (Writer) -> Unit) {
+                streamPaths += path
+                if (!interruptWriter) return backing.writeNewTextStreamStrict(path, producer)
+                producer(object : Writer() {
+                    private var written = 0
+                    override fun write(buffer: CharArray, offset: Int, count: Int) {
+                        written += count
+                        if (written >= 800) throw IOException("injected manifest file write failure")
+                    }
+                    override fun flush() = Unit
+                    override fun close() = Unit
+                })
+                fail("expected the producer to exceed the failure threshold")
+            }
+        }
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val file = tempFile("base.tar", "old")
+        val base = obj("base", file.name, file.name to file)
+        val previous = manifest("s0", base)
+        coordinator.commit(previous, mapOf(base.objectId to SnapshotCommitCoordinator.UploadObject(base, mapOf(file.name to file), base.md5)))
+        val oldHead = coordinator.readHead()
+        val next = manifest("s1", base, listOf(FileSnapshotChainUtil.DeltaStep(1)), "s0",
+            (0 until 30).map { entry("pkg/file-$it") }).copy(ancestorIds = listOf("s0"))
+        interruptWriter = true
+        val failure = runCatching { coordinator.commit(next, emptyMap(), previous = previous) }.exceptionOrNull()
+        // Gson wraps a Writer IOException in JsonIOException; the injected cause must survive.
+        val writerFailure = generateSequence(failure) { it.cause }.filterIsInstance<IOException>().firstOrNull()
+        assertEquals("injected manifest file write failure", writerFailure?.message)
+        assertEquals(oldHead, coordinator.readHead())
+        assertEquals(previous, coordinator.readManifest("s0"))
+        assertNull(coordinator.readManifest("s1"))
+        coordinator.verifyObjectRemote(base, "TAR")
+        assertEquals(listOf("/remote/snapshots/s0.json", "/remote/snapshots/s1.json"), streamPaths)
     }
 
     @Test fun compensationNeverOverwritesAnUnrelatedValidHead() {

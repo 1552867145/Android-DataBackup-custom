@@ -9,27 +9,36 @@ object PackageSnapshotTreeValidation {
     private val contentHash = Regex("[a-f0-9]{64}")
 
     fun validate(entries: List<Chain.SnapshotEntry>, excludes: (String) -> Boolean = { false }) {
-        val byPath = HashMap<String, Chain.SnapshotEntry>(entries.size)
-        for (entry in entries) {
+        // Ordered disk scans need a single sequential pass. Old unordered lists only copy references.
+        val ordered = Chain.sortedEntriesByPath(entries)
+        val pending = ArrayDeque<Chain.SnapshotEntry>()
+        var previousPath: String? = null
+        for (entry in ordered) {
             val path = entry.path
             require(Chain.isSafeRelativePath(path)) { "Invalid snapshot relative path: path=$path" }
             require(!excludes(path)) { "Excluded snapshot entry: path=$path type=${entry.type}" }
-            require(byPath.put(path, entry) == null) { "Duplicate snapshot entry: path=$path type=${entry.type}" }
-        }
-        for (entry in entries) {
-            val path = entry.path
-            var parent = path.substringBeforeLast('/', "")
-            while (parent.isNotEmpty()) {
-                val ancestor = byPath[parent]
-                require(ancestor?.type != Chain.EntryType.SYMLINK) {
-                    "Snapshot entry is below a symlink: path=$path ancestor=$parent target=${ancestor?.symlinkTarget}"
-                }
-                parent = parent.substringBeforeLast('/', "")
+            require(previousPath != path) { "Duplicate snapshot entry: path=$path type=${entry.type}" }
+            previousPath = path
+
+            // Plain lexical order can put a-sibling between a and a/file. Keep a pending until
+            // its entire a/ interval ends (a0), rather than discarding it at the first sibling.
+            // Pending names form nested lexical prefix intervals, bounded by path length.
+            while (pending.isNotEmpty()) {
+                val prior = pending.last().path
+                if (path.length > prior.length && path.startsWith(prior) && path[prior.length] <= '/') break
+                pending.removeLast()
             }
-            if ('/' in path) {
-                val parentPath = path.substringBeforeLast('/')
-                require(byPath[parentPath]?.type == Chain.EntryType.DIR) {
-                    "Missing snapshot parent directory: path=$path parent=$parentPath actualType=${byPath[parentPath]?.type}"
+            val candidate = pending.lastOrNull()
+            val ancestor = candidate?.takeIf {
+                path.length > it.path.length && path.startsWith(it.path) && path[it.path.length] == '/'
+            }
+            require(ancestor?.type != Chain.EntryType.SYMLINK) {
+                "Snapshot entry is below a symlink: path=$path ancestor=${ancestor?.path} target=${ancestor?.symlinkTarget}"
+            }
+            val separator = path.lastIndexOf('/')
+            if (separator >= 0) {
+                require(ancestor?.type == Chain.EntryType.DIR && ancestor.path.length == separator) {
+                    "Missing snapshot parent directory: path=$path parent=${path.substringBeforeLast('/')} actualType=${ancestor?.type}"
                 }
             }
             require(entry.mode in 0..0xfff) { "Invalid snapshot mode: path=$path actual=${entry.mode} expected=0..4095" }
@@ -79,6 +88,7 @@ object PackageSnapshotTreeValidation {
                     }
                 }
             }
+            pending.addLast(entry)
         }
     }
 }

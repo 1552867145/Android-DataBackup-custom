@@ -49,6 +49,8 @@ import com.xayah.core.util.PackageBackupQuiescenceReport
 import com.xayah.core.util.PackageLogicalSnapshot
 import com.xayah.core.util.PackageSnapshotTreeValidation
 import com.xayah.core.util.SnapshotTar
+import com.xayah.core.util.SnapshotHashIndex
+import com.xayah.core.util.SnapshotScanStream
 import com.xayah.core.util.SnapshotInstaller
 import com.xayah.core.util.FileUtil
 import com.xayah.core.util.HashUtil
@@ -57,6 +59,8 @@ import com.xayah.core.util.command.BaseUtil.setAllPermissions
 import com.xayah.libnative.NativeLib
 import java.io.File
 import java.io.IOException
+import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
@@ -67,6 +71,7 @@ import kotlin.io.path.pathString
 
 internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRootService.Stub() {
     private val lock = Any()
+    private val snapshotScanDiagnostics by lazy { SnapshotScanDiagnostics(context.cacheDir) }
     private var systemContext: Context
     private var packageManager: PackageManager
     private var packageManagerHidden: PackageManagerHidden
@@ -484,63 +489,112 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         )
     }
 
-    /**
-     * 严格扫描：任何目录读取、lstat 或 readlink 失败都会使整次扫描失败；
-     * FIFO/socket/device 等特殊文件跳过并返回统计，绝不尝试读取其内容。
-     * 返回 Parcel 中先写成功标志和错误信息，再写条目列表。不会把异常伪装成空目录。
-     */
+    /** All scan records are streamed to one unlinked file; Binder transports only its descriptor. */
     override fun scanFileTreeStrict(path: String): ParcelFileDescriptor =
         scanFileTreeStrictWithFilters(path, emptyArray(), emptyArray(), null)
 
+    // This method deliberately avoids the scan lock so the application can poll during a long scan.
+    override fun getSnapshotScanDiagnostics(): ParcelFileDescriptor = writeJsonResult(snapshotScanDiagnostics.snapshot())
+
     override fun scanFileTreeStrictWithFilters(
-        path: String,
-        prunedRelativeDirs: Array<String>?,
-        excludedPatterns: Array<String>?,
+        path: String, prunedRelativeDirs: Array<String>?, excludedPatterns: Array<String>?,
         previous: ParcelFileDescriptor?,
     ): ParcelFileDescriptor = synchronized(lock) {
+        snapshotScanDiagnostics.begin(path)
+        val file = try {
+            DiskSnapshotHashLookup.cleanAbandoned(context.cacheDir)
+            context.cacheDir.listFiles { _, name -> name.startsWith("databackup-scan-result-") ||
+                name.startsWith("databackup-scan-dirs-") || name.startsWith("databackup-scan-find-") }
+                ?.forEach { it.delete() }
+            File.createTempFile("databackup-scan-result-", ".tmp", context.cacheDir)
+        } catch (failure: Throwable) {
+            runCatching { previous?.close() }
+            snapshotScanDiagnostics.finish(false, 0L, failure.stackTraceToString())
+            throw failure
+        }
+        var descriptor: ParcelFileDescriptor? = null
+        var output: CountingScanOutput? = null
+        var index: DiskSnapshotHashLookup? = null
+        var scanner: SnapshotFileScanner? = null
         var ok = true
         var error: String? = null
-        var entries: List<SnapshotEntryParcelable> = emptyList()
-        var scanner: SnapshotFileScanner? = null
         try {
-            packageQuiescence.assertAll()
-            val index = previous?.let {
-                com.xayah.core.util.SnapshotHashIndex.read(ParcelFileDescriptor.AutoCloseInputStream(it))
-            } ?: com.xayah.core.util.SnapshotHashIndex.EMPTY
-            scanner = SnapshotFileScanner(index)
-            val present = try {
-                Os.lstat(path)
-                true
-            } catch (e: ErrnoException) {
-                if (e.errno != OsConstants.ENOENT) throw e
-                false
+            val activeOutput = CountingScanOutput(FileOutputStream(file))
+            output = activeOutput
+            descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            // The file remains accessible through these two FDs, including after Root death.
+            // No result file is left behind if the caller dies, cancels, or closes its descriptor.
+            check(file.delete()) { "Cannot unlink snapshot result: $file" }
+            SnapshotScanStream.Writer(activeOutput).use { writer ->
+                try {
+                    packageQuiescence.assertAll()
+                    index = previous?.let { incoming ->
+                        snapshotScanDiagnostics.update("read-prior-index", force = true)
+                        DiskSnapshotHashLookup.read(context.cacheDir,
+                            ParcelFileDescriptor.AutoCloseInputStream(incoming)) { snapshotScanDiagnostics.index(it) }
+                    }
+                    val activeScanner = SnapshotFileScanner(index ?: SnapshotHashIndex.EMPTY, context.cacheDir) {
+                        snapshotScanDiagnostics.progress(it, activeOutput.count)
+                    }
+                    scanner = activeScanner
+                    val present = try {
+                        Os.lstat(path)
+                        true
+                    } catch (failure: ErrnoException) {
+                        if (failure.errno != OsConstants.ENOENT) throw failure
+                        false
+                    }
+                    if (!present) {
+                        ok = false
+                        error = "SNAPSHOT_ROOT_MISSING"
+                    } else activeScanner.scanTo(path, prunedRelativeDirs?.toList().orEmpty(), excludedPatterns?.toList().orEmpty()) { entry ->
+                        val type = when (entry.type) {
+                            SnapshotEntryParcelable.TYPE_FILE -> FileSnapshotChainUtil.EntryType.FILE
+                            SnapshotEntryParcelable.TYPE_DIR -> FileSnapshotChainUtil.EntryType.DIR
+                            SnapshotEntryParcelable.TYPE_SYMLINK -> FileSnapshotChainUtil.EntryType.SYMLINK
+                            else -> kotlin.error("Unknown snapshot scan entry type: path=${entry.path} type=${entry.type}")
+                        }
+                        writer.entry(FileSnapshotChainUtil.SnapshotEntry(entry.path, type, entry.size, entry.mtime,
+                            entry.mode, entry.uid, entry.gid, entry.symlinkTarget, entry.contentSha256,
+                            entry.dev, entry.inode, entry.mtimeNanos))
+                    }
+                    packageQuiescence.assertAll()
+                } catch (failure: Throwable) {
+                    ok = false
+                    error = failure.stackTraceToString()
+                    Log.e("SnapshotRoot", "Snapshot scan failed: root=$path", failure)
+                } finally {
+                    runCatching { index?.close() }
+                    runCatching { previous?.close() }
+                }
+                snapshotScanDiagnostics.update("write-summary", visitedEntries = scanner?.visitedEntries ?: 0L,
+                    emittedEntries = writer.entryCount, hashedBytes = scanner?.hashedBytes ?: 0L,
+                    reusedFiles = scanner?.reusedFiles ?: 0, skippedSpecialFiles = scanner?.skippedSpecialFiles ?: 0,
+                    outputBytes = activeOutput.count, error = error?.take(12 * 1024), force = true)
+                writer.finish(ok, error, scanner?.hashedBytes ?: 0L, scanner?.reusedFiles ?: 0,
+                    scanner?.skippedSpecialFiles ?: 0, scanner?.skippedSpecialExamples.orEmpty())
             }
-            if (!present) {
-                ok = false
-                error = "SNAPSHOT_ROOT_MISSING"
-            } else entries = scanner.scan(
-                path = path,
-                prunedRelativeDirs = prunedRelativeDirs?.toList().orEmpty(),
-                excludedPatterns = excludedPatterns?.toList().orEmpty(),
-            )
-            packageQuiescence.assertAll()
-        } catch (t: Throwable) {
-            ok = false
-            error = t.stackTraceToString()
-            Log.e("SnapshotRoot", "Snapshot scan failed: root=$path", t)
+            snapshotScanDiagnostics.finish(ok, activeOutput.count, error)
+            requireNotNull(descriptor).also { descriptor = null }
+        } catch (failure: Throwable) {
+            snapshotScanDiagnostics.finish(false, output?.count ?: 0L, failure.stackTraceToString())
+            throw failure
         } finally {
-            runCatching { previous?.close() } // Guard failure before index decoding must still release the received descriptor.
+            runCatching { index?.close() }
+            runCatching { output?.close() }
+            runCatching { descriptor?.close() }
+            runCatching { previous?.close() }
+            file.delete()
         }
-        writeToParcel { parcel ->
-            parcel.writeInt(if (ok) 1 else 0)
-            parcel.writeString(error)
-            parcel.writeLong(scanner?.hashedBytes ?: 0L)
-            parcel.writeInt(scanner?.reusedFiles ?: 0)
-            parcel.writeTypedList(entries)
-            // Append-only: old readers still understand the original scan result fields.
-            parcel.writeInt(scanner?.skippedSpecialFiles ?: 0)
-            parcel.writeStringList(scanner?.skippedSpecialExamples.orEmpty())
-        }
+    }
+
+    private class CountingScanOutput(private val output: OutputStream) : OutputStream() {
+        var count = 0L
+            private set
+        override fun write(value: Int) { output.write(value); count++ }
+        override fun write(bytes: ByteArray, offset: Int, length: Int) { output.write(bytes, offset, length); count += length }
+        override fun flush() = output.flush()
+        override fun close() = output.close()
     }
 
     /**
@@ -765,11 +819,11 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                 ParcelFileDescriptor.AutoCloseInputStream(plan).use { expected ->
                     packageQuiescence.assertAll()
                     when (compressionType) {
-                        "TAR" -> SnapshotTar.verify(source, expected)
+                        "TAR" -> SnapshotTar.verifySortedPlan(source, expected)
                         "ZSTD", "LZ4" -> {
                             var verified: SnapshotTar.VerificationResult? = null
                             SnapshotDecompressor.decompress(File(context.filesDir, "bin/zstd"), source) {
-                                verified = SnapshotTar.verify(it, expected)
+                                verified = SnapshotTar.verifySortedPlan(it, expected)
                             }
                             // Only publish after complete decompression and a successful process exit.
                             checkNotNull(verified) { "Snapshot verification produced no result: compression=$compressionType" }

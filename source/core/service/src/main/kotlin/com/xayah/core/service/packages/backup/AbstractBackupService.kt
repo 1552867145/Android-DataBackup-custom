@@ -421,6 +421,9 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
                 } finally {
                     withContext(NonCancellable) {
+                        // Backup and maintenance are serialized in this process. Release any
+                        // partial/preflight disk scans even when cancellation skips type cleanup.
+                        mRootService.closeSnapshotScans()
                         quiescenceToken?.let { token ->
                             try {
                                 val stopped = mRootService.finishPackageQuiescence(token)

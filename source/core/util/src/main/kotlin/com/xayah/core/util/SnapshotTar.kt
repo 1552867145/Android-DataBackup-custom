@@ -57,7 +57,12 @@ object SnapshotTar {
     fun verify(stream: InputStream, plan: InputStream): VerificationResult =
         process(stream, plan, null, collectChanges = true)
 
-    private fun process(stream: InputStream, plan: InputStream, stage: File?, collectChanges: Boolean): VerificationResult {
+    /** Fresh package plans have canonical path order; one previous path replaces a full name set. */
+    fun verifySortedPlan(stream: InputStream, plan: InputStream): VerificationResult =
+        process(stream, plan, null, collectChanges = true, requireSortedMembers = true)
+
+    private fun process(stream: InputStream, plan: InputStream, stage: File?, collectChanges: Boolean,
+                        requireSortedMembers: Boolean = false): VerificationResult {
         val input = DataInputStream(stream.buffered(65536))
         val expected = DataInputStream(plan.buffered())
         val count = expected.readInt()
@@ -66,14 +71,20 @@ object SnapshotTar {
         val buffer = ByteArray(65536)
         val sha = MessageDigest.getInstance("SHA-256")
         val changes = mutableListOf<MemberChange>()
-        val seenPaths = HashSet<String>()
+        val seenPaths = if (requireSortedMembers) null else HashSet<String>()
+        var previousPath: String? = null
         var verifiedBytes = 0L
         repeat(count) { index ->
             val member = Member(expected.readUTF(), expected.readLong(), expected.readUTF(), expected.readUTF().ifEmpty { null })
             require(safe(member.path) && member.size >= 0 && hashPattern.matches(member.sha256)) {
                 "Invalid tar replay member: index=$index path=${member.path} size=${member.size} sha256=${member.sha256}"
             }
-            require(seenPaths.add(member.path)) { "Duplicate tar replay member: index=$index path=${member.path}" }
+            if (requireSortedMembers) {
+                require(previousPath == null || previousPath!! < member.path) {
+                    "Unsorted or duplicate tar replay member: index=$index path=${member.path} previous=$previousPath"
+                }
+                previousPath = member.path
+            } else require(seenPaths!!.add(member.path)) { "Duplicate tar replay member: index=$index path=${member.path}" }
             try {
                 input.readFully(block)
                 verifyHeader(block)

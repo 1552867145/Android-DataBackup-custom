@@ -31,7 +31,7 @@ object PackageSnapshotStableRetry {
         var entries = initial
         for (round in 0..maxRetries) {
             val packed = attempt(entries, round)
-            val forced = SnapshotRetryRules.expandChangedPaths(packed.changedPaths, entries.map { it.path })
+            val forced = SnapshotRetryRules.expandChangedPaths(packed.changedPaths, paths(entries))
             // All names and metadata are listed again; only changed files (and database siblings)
             // lose their prior hash index. A 60 GB unchanged tree is never rehashed for a small retry.
             var refreshed = rescan(entries, forced)
@@ -39,7 +39,7 @@ object PackageSnapshotStableRetry {
                 addAll(packed.changedPaths)
                 addAll(changedPaths(entries, refreshed))
             }
-            val related = SnapshotRetryRules.expandChangedPaths(changed, entries.map { it.path } + refreshed.map { it.path })
+            val related = SnapshotRetryRules.expandChangedPaths(changed, paths(entries, refreshed))
             if (related.any { it !in forced }) {
                 // Metadata changes discovered after tar may belong to a DB/wal/shm family too.
                 // Rehash that family together before selecting the next immutable archive state.
@@ -52,7 +52,12 @@ object PackageSnapshotStableRetry {
                     "Snapshot attempt produced no archive/plan without reporting changed paths: round=$round"
                 }, round)
             }
-            val filePaths = (entries + refreshed).filter { it.type == Chain.EntryType.FILE }.mapTo(hashSetOf()) { it.path }
+            val filePaths = hashSetOf<String>()
+            for (tree in arrayOf(entries, refreshed)) {
+                for (entry in tree) {
+                    if (entry.type == Chain.EntryType.FILE && entry.path in changed) filePaths += entry.path
+                }
+            }
             onRetry(RetryEvent(minOf(round + 1, maxRetries), maxRetries, changed, related,
                 if (packed.changedPaths.isNotEmpty()) "archive-content-changed" else "source-metadata-changed",
                 round + 1, round == maxRetries, changed.filterTo(linkedSetOf()) { it in filePaths }))
@@ -67,8 +72,30 @@ object PackageSnapshotStableRetry {
     }
 
     fun changedPaths(before: List<Chain.SnapshotEntry>, after: List<Chain.SnapshotEntry>): Set<String> {
-        val old = before.associateBy { it.path }
-        val current = after.associateBy { it.path }
-        return (old.keys + current.keys).filterTo(linkedSetOf()) { old[it] != current[it] }
+        val old = Chain.sortedEntriesByPath(before).iterator()
+        val current = Chain.sortedEntriesByPath(after).iterator()
+        var a = old.nextOrNull()
+        var b = current.nextOrNull()
+        val changed = linkedSetOf<String>()
+        while (a != null || b != null) {
+            when {
+                a == null -> { changed += requireNotNull(b).path; b = current.nextOrNull() }
+                b == null -> { changed += a.path; a = old.nextOrNull() }
+                a.path < b.path -> { changed += a.path; a = old.nextOrNull() }
+                a.path > b.path -> { changed += b.path; b = current.nextOrNull() }
+                else -> {
+                    if (a != b) changed += a.path
+                    a = old.nextOrNull()
+                    b = current.nextOrNull()
+                }
+            }
+        }
+        return changed
     }
+
+    private fun paths(vararg trees: List<Chain.SnapshotEntry>): Iterable<String> = sequence {
+        for (tree in trees) for (entry in tree) yield(entry.path)
+    }.asIterable()
+
+    private fun Iterator<Chain.SnapshotEntry>.nextOrNull(): Chain.SnapshotEntry? = if (hasNext()) next() else null
 }

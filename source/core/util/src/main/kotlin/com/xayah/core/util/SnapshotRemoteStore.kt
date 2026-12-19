@@ -2,6 +2,8 @@ package com.xayah.core.util
 
 import java.io.File
 import java.io.InputStream
+import java.io.StringWriter
+import java.io.Writer
 
 /**
  * 文件级增量快照的严格远端存储抽象。
@@ -40,6 +42,16 @@ interface SnapshotRemoteStore {
 
     /** 写入一个尚不存在的文本文件；目标已存在时必须失败，绝不覆盖。 */
     fun writeNewTextStrict(path: String, text: String)
+
+    /** Produce immutable UTF-8 text without materializing the whole manifest in memory.
+     * Production WebDAV spools to a local file and streams the PUT. The default retains
+     * compatibility with small in-memory test stores; large stores must override it.
+     */
+    fun writeNewTextStreamStrict(path: String, producer: (Writer) -> Unit) {
+        val writer = StringWriter()
+        producer(writer)
+        writeNewTextStrict(path, writer.toString())
+    }
 
     /** 将本地文件上传到 remoteDir（远端文件名取 localFile.name）；目标已存在时必须失败。 */
     fun uploadNewFileStrict(localFile: File, remoteDir: String, onUploading: (Long, Long) -> Unit = { _, _ -> })

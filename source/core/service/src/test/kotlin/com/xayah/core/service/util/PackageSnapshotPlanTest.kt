@@ -68,6 +68,25 @@ class PackageSnapshotPlanTest {
         assertEquals(entries, plan.files)
     }
 
+    @Test fun firstBaseFileSelectionKeepsLazySourceRecordsAndMetadataOrder() {
+        var decoded = 0
+        val source = object : AbstractList<Chain.SnapshotEntry>() {
+            override val size = 30
+            override fun get(index: Int): Chain.SnapshotEntry {
+                decoded++
+                val name = "entry-${index.toString().padStart(4, '0')}"
+                return if (index % 3 == 0) dir(name, index.toLong()) else file(name, index.toLong())
+            }
+        }
+        val plan = PackageSnapshotPlan.create(null, source, type, pkg, "TAR")
+        assertEquals(20, plan.files.size)
+        val beforeRead = decoded
+        assertEquals("entry-0001", plan.files[0].path)
+        assertEquals(beforeRead + 1, decoded)
+        assertEquals(source.filter { it.type == Chain.EntryType.FILE }, plan.files.toList())
+        assertSame(source, plan.manifest("one", type, pkg, "TAR", source, base).entries)
+    }
+
     @Test fun absoluteSymlinksPassV1BackupAndLogicalConversionWithOriginalTargets() {
         val entries = listOf(file("f", 1).copy(mtime = -123456789), dir("empty", 2).copy(mtime = -1),
             Chain.SnapshotEntry("absolute", Chain.EntryType.SYMLINK, mode = 511,

@@ -26,6 +26,30 @@ internal data class PackagesSnapshotRules(val roots: List<String>, val patterns:
 
 /** Paths in manifests and tar are relative to the package itself, never to /data/user/N. */
 internal object PackageSnapshotPlan {
+    /** Keep at most four index bytes per scanned entry, rather than every decoded file record. */
+    private class FileEntries(private val source: List<Chain.SnapshotEntry>) : AbstractList<Chain.SnapshotEntry>() {
+        private val indices = IntArray(source.size)
+        override val size: Int
+
+        init {
+            var sourceIndex = 0
+            var count = 0
+            for (entry in source) {
+                if (entry.type == Chain.EntryType.FILE) indices[count++] = sourceIndex
+                sourceIndex++
+            }
+            size = count
+        }
+
+        override fun get(index: Int): Chain.SnapshotEntry {
+            if (index !in 0 until size) throw IndexOutOfBoundsException("index=$index size=$size")
+            return source[indices[index]]
+        }
+
+        override fun iterator(): Iterator<Chain.SnapshotEntry> =
+            source.asSequence().filter { it.type == Chain.EntryType.FILE }.iterator()
+    }
+
     fun validateTree(entries: List<Chain.SnapshotEntry>, rules: PackagesSnapshotRules) {
         PackageSnapshotTreeValidation.validate(entries, rules::excludes)
     }
@@ -116,7 +140,7 @@ internal object PackageSnapshotPlan {
         validateTree(current, PackagesSnapshotRules.forType(type))
         if (previous != null) validate(previous, type, packageName)
         if (previous == null || previous.compressionType != compression) {
-            return Plan(null, current.filter { it.type == Chain.EntryType.FILE }, emptyList(), emptyList(), false)
+            return Plan(null, FileEntries(current), emptyList(), emptyList(), false)
         }
         val diff = Chain.diff(previous.entries, current)
         val old = previous.entries.associateBy { it.path }

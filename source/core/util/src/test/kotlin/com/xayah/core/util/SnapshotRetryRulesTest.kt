@@ -30,4 +30,18 @@ class SnapshotRetryRulesTest {
             SnapshotRetryRules.expandChangedPaths(listOf("removed.db"), listOf("removed.db-wal")))
         assertTrue(runCatching { SnapshotRetryRules.expandChangedPaths(listOf("../outside"), emptyList()) }.isFailure)
     }
+
+    @Test fun largeKnownTreeIsConsumedOnceAndNoChangesDoNotReadIt() {
+        var visits = 0
+        val known = sequence {
+            repeat(50000) { visits++; yield("unrelated/file-$it") }
+            visits++; yield("db/main.db")
+            visits++; yield("db/main.db-wal")
+        }.asIterable()
+        assertTrue(SnapshotRetryRules.expandChangedPaths(emptyList(), known).isEmpty())
+        assertEquals(0, visits)
+        assertEquals(setOf("db/main.db", "db/main.db-wal"),
+            SnapshotRetryRules.expandChangedPaths(listOf("db/main.db-wal"), known))
+        assertEquals(50002, visits)
+    }
 }

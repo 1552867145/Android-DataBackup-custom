@@ -9,6 +9,11 @@ import com.google.gson.JsonParser
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import java.io.Reader
+import java.io.StringWriter
+import java.io.Writer
+
+/** The provider has already validated ascending path order; avoids rereading a disk-backed list to sort it. */
+interface PathSortedSnapshotEntries
 
 /**
  * 文件级增量备份的纯逻辑核心。
@@ -261,7 +266,24 @@ object FileSnapshotChainUtil {
         return token.takeIf { MD5_REGEX.matches(it) }
     }
 
-    fun serializeManifest(manifest: SnapshotManifest): String = gson.toJson(canonical(manifest))
+    /** Small callers can still request a String; production publication writes to a file-backed Writer. */
+    fun serializeManifest(manifest: SnapshotManifest): String = StringWriter().also { writeManifest(manifest, it) }.toString()
+
+    /** Gson's adapter emits one entry at a time, without a complete JSON String or UTF-8 byte array. */
+    fun writeManifest(manifest: SnapshotManifest, writer: Writer) {
+        val json = gson.newJsonWriter(writer)
+        gson.toJson(canonical(manifest), SnapshotManifest::class.java, json)
+        json.flush()
+    }
+
+    // Scanner results are already ordered. Legacy manifests may be unordered; sort references only in that case.
+    fun sortedEntriesByPath(entries: List<SnapshotEntry>): List<SnapshotEntry> {
+        if (entries is PathSortedSnapshotEntries) return entries
+        for (index in 1 until entries.size) {
+            if (entries[index - 1].path > entries[index].path) return entries.sortedBy { it.path }
+        }
+        return entries
+    }
 
     fun canonical(manifest: SnapshotManifest): SnapshotManifest =
         manifest.copy(
@@ -271,7 +293,7 @@ object FileSnapshotChainUtil {
                     moves = step.moves.sortedWith(compareBy({ it.from }, { it.to })),
                 )
             },
-            entries = manifest.entries.sortedBy { it.path },
+            entries = sortedEntriesByPath(manifest.entries),
         )
 
     fun parseManifest(text: String?): SnapshotManifest? = text?.reader()?.use(::readManifest)
@@ -400,8 +422,15 @@ object FileSnapshotChainUtil {
         if (objectIds.size != objectIds.toSet().size) errors += "duplicate object reference in chain"
         allObjects.forEach { validateObject(it, manifest.compressionType, errors) }
 
-        val entryPaths = manifest.entries.map { it.path }
-        if (entryPaths.size != entryPaths.toSet().size) errors += "duplicate entry path"
+        val orderedEntries = sortedEntriesByPath(manifest.entries)
+        var previousPath: String? = null
+        for (entry in orderedEntries) {
+            if (entry.path == previousPath) {
+                errors += "duplicate entry path"
+                break
+            }
+            previousPath = entry.path
+        }
         manifest.entries.forEach { entry ->
             if (!isSafeRelativePath(entry.path)) errors += "invalid entry path=${entry.path}"
             if (entry.type == EntryType.SYMLINK && entry.symlinkTarget.isNullOrEmpty()) errors += "symlink missing target=${entry.path}"
