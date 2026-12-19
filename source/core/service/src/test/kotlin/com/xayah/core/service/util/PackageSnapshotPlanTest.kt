@@ -68,6 +68,31 @@ class PackageSnapshotPlanTest {
         assertEquals(entries, plan.files)
     }
 
+    @Test fun absoluteSymlinksPassV1BackupAndLogicalConversionWithOriginalTargets() {
+        val entries = listOf(file("f", 1).copy(mtime = -123456789), dir("empty", 2).copy(mtime = -1),
+            Chain.SnapshotEntry("absolute", Chain.EntryType.SYMLINK, mode = 511,
+                symlinkTarget = "/data/app/com.tencent.mm/base.apk"),
+            Chain.SnapshotEntry("dangling", Chain.EntryType.SYMLINK, mode = 511, symlinkTarget = "/does/not/exist"))
+        val first = start(entries)
+        PackageSnapshotPlan.validate(first, type, pkg)
+        assertEquals(first.copy(entries = entries.sortedBy { it.path }), Chain.parseManifest(Chain.serializeManifest(first)))
+        val built = Logical.flatten(first, "absolute-links") { null }
+        PackageSnapshotPlan.validate(built.manifest, type, pkg)
+        assertEquals(entries.sortedBy { it.path }, built.manifest.entries)
+        assertEquals(built.manifest, Logical.parseManifest(Logical.serializeManifest(built.manifest)))
+        assertTrue(PackageSnapshotPlan.createLogical(built.manifest, entries, type, pkg).unchanged)
+    }
+
+    @Test fun v1AndV2RejectSymlinkDescendantsWithSameDiagnostic() {
+        val entries = listOf(Chain.SnapshotEntry("jump", Chain.EntryType.SYMLINK, symlinkTarget = "/outside"),
+            dir("jump/dir", 1), file("jump/dir/f", 2))
+        val v1Error = runCatching { start(entries) }.exceptionOrNull()!!
+        val valid = Logical.flatten(start(listOf(file("safe", 1))), "safe") { null }
+        val v2Error = runCatching { PackageSnapshotPlan.createLogical(valid.manifest, entries, type, pkg) }.exceptionOrNull()!!
+        assertEquals(v1Error.message, v2Error.message)
+        assertTrue(v1Error.message.orEmpty().contains("ancestor=jump"))
+    }
+
     @Test fun unsafeOrUnrelatedTreesFailClosed() {
         val link = Chain.SnapshotEntry("link", Chain.EntryType.SYMLINK, symlinkTarget = "data")
         for (bad in listOf(listOf(file("../outside", 1)), listOf(file("cache", 1)),

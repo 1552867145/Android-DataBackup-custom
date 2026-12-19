@@ -25,6 +25,7 @@ import android.os.UserManagerHidden
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.util.Log
 import android.view.SurfaceControlHidden
 import androidx.core.content.pm.PermissionInfoCompat
 import com.android.server.display.DisplayControl
@@ -43,6 +44,7 @@ import com.xayah.core.rootservice.util.ExceptionUtil.tryWithBoolean
 import com.xayah.core.rootservice.util.SsaidUtil
 import com.xayah.core.util.FileSnapshotChainUtil
 import com.xayah.core.util.PackageLogicalSnapshot
+import com.xayah.core.util.PackageSnapshotTreeValidation
 import com.xayah.core.util.SnapshotTar
 import com.xayah.core.util.SnapshotInstaller
 import com.xayah.core.util.FileUtil
@@ -460,7 +462,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     }
 
     /**
-     * 严格扫描：任何目录读取、lstat、readlink 或非法条目类型都会使整次扫描失败，
+     * 严格扫描：任何目录读取、lstat 或 readlink 失败都会使整次扫描失败；
+     * FIFO/socket/device 等特殊文件跳过并返回统计，绝不尝试读取其内容。
      * 返回 Parcel 中先写成功标志和错误信息，再写条目列表。不会把异常伪装成空目录。
      */
     override fun scanFileTreeStrict(path: String): ParcelFileDescriptor =
@@ -498,7 +501,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             )
         } catch (t: Throwable) {
             ok = false
-            error = t.message ?: t.javaClass.simpleName
+            error = t.stackTraceToString()
+            Log.e("SnapshotRoot", "Snapshot scan failed: root=$path", t)
         }
         writeToParcel { parcel ->
             parcel.writeInt(if (ok) 1 else 0)
@@ -506,6 +510,9 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             parcel.writeLong(scanner?.hashedBytes ?: 0L)
             parcel.writeInt(scanner?.reusedFiles ?: 0)
             parcel.writeTypedList(entries)
+            // Append-only: old readers still understand the original scan result fields.
+            parcel.writeInt(scanner?.skippedSpecialFiles ?: 0)
+            parcel.writeStringList(scanner?.skippedSpecialExamples.orEmpty())
         }
     }
 
@@ -517,33 +524,68 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         if (entries == null) return@synchronized false
         try {
             entries.forEach { entry ->
-                if (entry.path.isBlank() || !File(entry.path).isAbsolute) {
+                if (!isValidAbsolutePath(entry.path) || normalizeAbsolutePath(entry.path) != File(entry.path).path) {
                     throw IOException("Invalid metadata path: ${entry.path}")
                 }
+                requireNoSymlinkParents(File(entry.path))
                 val mode = Os.lstat(entry.path).st_mode
                 require(when (entry.type) {
                     SnapshotEntryParcelable.TYPE_DIR -> OsConstants.S_ISDIR(mode)
                     SnapshotEntryParcelable.TYPE_FILE -> OsConstants.S_ISREG(mode)
                     SnapshotEntryParcelable.TYPE_SYMLINK -> OsConstants.S_ISLNK(mode)
                     else -> false
-                })
+                }) { "Snapshot metadata type mismatch: path=${entry.path} expectedType=${entry.type} actualMode=$mode target=${entry.symlinkTarget}" }
+                require(entry.mode in 0..0xfff) { "Invalid metadata mode: path=${entry.path} actual=${entry.mode} expected=0..4095" }
+                require(entry.mtime in PackageSnapshotTreeValidation.MIN_MTIME_SECONDS..PackageSnapshotTreeValidation.MAX_MTIME_SECONDS) {
+                    "Invalid metadata mtime seconds: path=${entry.path} actual=${entry.mtime} expected=${PackageSnapshotTreeValidation.MIN_MTIME_SECONDS}..${PackageSnapshotTreeValidation.MAX_MTIME_SECONDS}"
+                }
+                if (entry.type == SnapshotEntryParcelable.TYPE_SYMLINK && entry.symlinkTarget != null) {
+                    val actualTarget = Os.readlink(entry.path)
+                    require(actualTarget == entry.symlinkTarget) {
+                        "Snapshot metadata link mismatch: path=${entry.path} expectedTarget=${entry.symlinkTarget} actualTarget=$actualTarget"
+                    }
+                }
                 if (entry.uid >= 0 && entry.gid >= 0) {
                     Os.lchown(entry.path, entry.uid, entry.gid)
                 }
                 if (entry.type != SnapshotEntryParcelable.TYPE_SYMLINK && entry.mode >= 0) {
                     Os.chmod(entry.path, entry.mode and 0xFFF)
                 }
-                if (entry.mtime > 0L) {
-                    val link = entry.type == SnapshotEntryParcelable.TYPE_SYMLINK
-                    if (link || !File(entry.path).setLastModified(entry.mtime * 1000L)) {
-                        applyFileMtime(entry.path, entry.mtime, symlink = link)
-                    }
+                val link = entry.type == SnapshotEntryParcelable.TYPE_SYMLINK
+                // File.setLastModified rejects negative values; touch accepts POSIX pre-epoch seconds.
+                // touch -h changes the link itself without following an absolute or dangling target.
+                if (link || entry.mtime < 0L || !File(entry.path).setLastModified(entry.mtime * 1000L)) {
+                    applyFileMtime(entry.path, entry.mtime, symlink = link)
                 }
             }
             true
-        } catch (_: Throwable) {
+        } catch (failure: Throwable) {
+            Log.e("SnapshotRoot", "Snapshot metadata restore failed", failure)
             false
         }
+    }
+
+    /** Inspect parents from root to leaf using lstat, so no restored link can redirect a write. */
+    private fun requireNoSymlinkParents(path: File) {
+        val parent = path.absoluteFile.parentFile ?: throw IOException("Snapshot path has no parent: ${path.path}")
+        var current = File("/")
+        parent.path.split('/').filter { it.isNotEmpty() }.forEach { component ->
+            require(component != "." && component != "..") { "Invalid snapshot parent component: path=${path.path} component=$component" }
+            current = File(current, component)
+            val mode = Os.lstat(current.path).st_mode
+            require(OsConstants.S_ISDIR(mode)) {
+                "Snapshot write parent is not a directory: path=${path.path} parent=${current.path} actualMode=$mode symlink=${OsConstants.S_ISLNK(mode)}"
+            }
+        }
+    }
+
+    private fun snapshotStagePath(tree: File, relative: String): File {
+        require(FileSnapshotChainUtil.isSafeRelativePath(relative)) { "Invalid snapshot stage path: path=$relative" }
+        val root = tree.absoluteFile
+        require(root == root.canonicalFile && OsConstants.S_ISDIR(Os.lstat(root.path).st_mode)) {
+            "Invalid snapshot stage tree: path=${root.path} canonical=${root.canonicalPath}"
+        }
+        return File(root, relative).also { requireNoSymlinkParents(it) }
     }
 
     private fun isValidAbsolutePath(path: String): Boolean =
@@ -662,30 +704,52 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     override fun extractSnapshotStream(
         input: ParcelFileDescriptor, plan: ParcelFileDescriptor, stage: String, compressionType: String,
     ): Boolean = synchronized(lock) {
+        try {
         ParcelFileDescriptor.AutoCloseInputStream(input).use { source ->
             ParcelFileDescriptor.AutoCloseInputStream(plan).use { expected ->
                 // Empty stage is read-only verification before upload. The decoder forbids writes in that mode.
                 val tree = if (stage.isEmpty()) null else {
-                    require(validStage(File(stage)))
+                    require(validStage(File(stage))) { "Invalid snapshot extraction stage: path=$stage" }
                     File(File(stage).canonicalFile, "new").also {
-                        require(it.isDirectory && it.absoluteFile == it.canonicalFile)
+                        require(it.isDirectory && it.absoluteFile == it.canonicalFile) {
+                            "Invalid snapshot extraction tree: path=${it.path} canonical=${it.canonicalPath}"
+                        }
                     }
                 }
                 when (compressionType) {
                     "TAR" -> SnapshotTar.extract(source, expected, tree)
                     "ZSTD", "LZ4" -> SnapshotDecompressor.decompress(File(context.filesDir, "bin/zstd"), source) { SnapshotTar.extract(it, expected, tree) }
-                    else -> error("Unsupported snapshot compression")
+                    else -> error("Unsupported snapshot compression: actual=$compressionType")
                 }
                 true
             }
         }
+        } catch (failure: Throwable) {
+            Log.e("SnapshotRoot", "Snapshot extraction failed: stage=$stage compression=$compressionType", failure)
+            throw failure
+        }
     }
 
-    private val pendingInstalls = mutableMapOf<String, SnapshotInstaller.Pending>()
+    private data class PendingSnapshotInstall(
+        val publication: SnapshotInstaller.Pending,
+        val previousDirectories: List<SnapshotEntryParcelable>,
+    )
+    private val pendingInstalls = mutableMapOf<String, PendingSnapshotInstall>()
 
     override fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean = synchronized(lock) {
-        val pending = pendingInstalls.remove(stage) ?: return@synchronized false
-        if (!commit) pending.rollback()
+        val pending = pendingInstalls[stage] ?: return@synchronized false
+        if (!commit) {
+            try {
+                pending.publication.rollback()
+                pending.previousDirectories.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
+                    "Original directory metadata rollback failed: stage=$stage"
+                } }
+            } catch (failure: Throwable) {
+                Log.e("SnapshotRoot", "Snapshot rollback incomplete; originals retained: stage=$stage", failure)
+                throw IOException("Snapshot rollback incomplete; originals retained: stage=$stage", failure)
+            }
+        }
+        pendingInstalls.remove(stage)
         true
     }
 
@@ -693,6 +757,18 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         stage: String, dst: String, manifest: ParcelFileDescriptor, clean: Boolean,
         protectedNames: Array<String>, uid: Int, gid: Int,
     ): Boolean = synchronized(lock) {
+        try {
+            installSnapshotTreeInternal(stage, dst, manifest, clean, protectedNames, uid, gid)
+        } catch (failure: Throwable) {
+            Log.e("SnapshotRoot", "Snapshot install failed: stage=$stage destination=$dst", failure)
+            throw failure
+        }
+    }
+
+    private fun installSnapshotTreeInternal(
+        stage: String, dst: String, manifest: ParcelFileDescriptor, clean: Boolean,
+        protectedNames: Array<String>, uid: Int, gid: Int,
+    ): Boolean {
         // This local descriptor is written by the app. Inspect its schema with a bounded-memory
         // stream, then rewind for the strict parser. A v2 representation is never made into v1.
         val schema = ParcelFileDescriptor.dup(manifest.fileDescriptor).use { copy ->
@@ -710,27 +786,40 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         Os.lseek(manifest.fileDescriptor, 0, OsConstants.SEEK_SET)
         val (archivePrefix, entries) = ParcelFileDescriptor.AutoCloseInputStream(manifest).bufferedReader().use {
             when (schema) {
-                FileSnapshotChainUtil.SCHEMA_VERSION -> requireNotNull(FileSnapshotChainUtil.readManifest(it)).let { snapshot ->
+                FileSnapshotChainUtil.SCHEMA_VERSION -> requireNotNull(FileSnapshotChainUtil.readManifest(it)) { "Invalid v1 install manifest: stage=$stage" }.let { snapshot ->
                     snapshot.archivePrefix to snapshot.entries
                 }
-                PackageLogicalSnapshot.SCHEMA_VERSION -> requireNotNull(PackageLogicalSnapshot.readManifest(it)).let { snapshot ->
+                PackageLogicalSnapshot.SCHEMA_VERSION -> requireNotNull(PackageLogicalSnapshot.readManifest(it)) { "Invalid v2 install manifest: stage=$stage" }.let { snapshot ->
                     snapshot.archivePrefix to snapshot.entries
                 }
                 else -> error("Unsupported install manifest schema: $schema")
             }
         }
+        // Validate before any filesystem write, including legacy v1 manifests with absolute links.
+        PackageSnapshotTreeValidation.validate(entries)
         val dir = File(stage)
         val target = File(dst)
-        require(validStage(dir) && dir.parentFile == target.parentFile && target.name == archivePrefix)
-        require(target.canonicalFile == File(target.parentFile!!.canonicalFile, target.name) && uid > 0 && gid >= 0)
-        val tree = File(dir, "new")
+        require(validStage(dir) && dir.parentFile == target.parentFile && target.name == archivePrefix) {
+            "Invalid snapshot install paths: stage=$stage destination=$dst archivePrefix=$archivePrefix"
+        }
+        require(target.canonicalFile == File(target.parentFile!!.canonicalFile, target.name) && uid > 0 && gid >= 0) {
+            "Invalid snapshot install destination or ownership: destination=$dst canonical=${target.canonicalPath} uid=$uid gid=$gid"
+        }
+        val tree = File(dir.canonicalFile, "new")
         // This is a root-private tree of verified regular files. Create directories before links.
-        entries.filter { it.type == FileSnapshotChainUtil.EntryType.DIR }.forEach {
-            val path = File(tree, it.path)
-            check(path.isDirectory || path.mkdirs())
+        entries.filter { it.type == FileSnapshotChainUtil.EntryType.DIR }.sortedBy { it.path.count { c -> c == '/' } }.forEach {
+            val path = snapshotStagePath(tree, it.path)
+            try {
+                Os.mkdir(path.path, 0x1c0)
+            } catch (failure: ErrnoException) {
+                if (failure.errno != OsConstants.EEXIST) throw failure
+            }
+            val mode = Os.lstat(path.path).st_mode
+            check(OsConstants.S_ISDIR(mode)) { "Snapshot directory type mismatch: path=${it.path} stagePath=${path.path} actualMode=$mode" }
         }
         entries.filter { it.type == FileSnapshotChainUtil.EntryType.SYMLINK }.forEach {
-            Os.symlink(requireNotNull(it.symlinkTarget), File(tree, it.path).path)
+            val path = snapshotStagePath(tree, it.path)
+            Os.symlink(requireNotNull(it.symlinkTarget) { "Missing snapshot link target: path=${it.path} target=${it.symlinkTarget}" }, path.path)
         }
         // Files first, then deepest directories, so child creation cannot disturb restored mtimes.
         val ordered = entries.sortedByDescending { it.path.count { c -> c == '/' } }
@@ -740,21 +829,59 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                 FileSnapshotChainUtil.EntryType.DIR -> SnapshotEntryParcelable.TYPE_DIR
                 FileSnapshotChainUtil.EntryType.SYMLINK -> SnapshotEntryParcelable.TYPE_SYMLINK
             }
-            SnapshotEntryParcelable(File(tree, it.path).path, type, it.size, it.mtime, it.mode and 0xfff, uid, gid)
-        }.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) { "Metadata restore failed" } }
+            SnapshotEntryParcelable(File(tree, it.path).path, type, it.size, it.mtime, it.mode and 0xfff, uid, gid, it.symlinkTarget, it.contentSha256)
+        }.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) { "Metadata restore failed: stage=$stage paths=${it.map { entry -> entry.path }.take(5)}" } }
 
         if (!target.exists()) {
             Os.mkdir(dst, 0x1c0)
             Os.chown(dst, uid, gid)
         }
-        require(target.isDirectory)
+        require(OsConstants.S_ISDIR(Os.lstat(dst).st_mode)) { "Snapshot destination is not a directory: path=$dst" }
         val old = File(dir, "old")
-        check(old.mkdir())
-        pendingInstalls[stage] = SnapshotInstaller.publish(tree, target, old, clean, protectedNames.toSet(),
+        check(old.mkdir()) { "Failed to create snapshot rollback directory: path=${old.path}" }
+        val directoryEntries = entries.filter { it.type == FileSnapshotChainUtil.EntryType.DIR }
+            .sortedByDescending { it.path.count { c -> c == '/' } }
+        // A non-clean merge retains destination directory inodes. Keep their original metadata
+        // so a failure after publication can restore those directories as well as renamed files.
+        val previousDirectories = if (clean) emptyList() else directoryEntries.mapNotNull { entry ->
+            val path = File(target.canonicalFile, entry.path)
+            if (path.parentFile!!.canonicalFile != path.parentFile!!.absoluteFile) return@mapNotNull null
+            val stat = try { Os.lstat(path.path) } catch (failure: ErrnoException) {
+                if (failure.errno == OsConstants.ENOENT) return@mapNotNull null
+                throw failure
+            }
+            if (!OsConstants.S_ISDIR(stat.st_mode)) return@mapNotNull null
+            SnapshotEntryParcelable(path.path, SnapshotEntryParcelable.TYPE_DIR, stat.st_size, stat.st_mtime,
+                stat.st_mode and 0xfff, stat.st_uid, stat.st_gid)
+        }
+        val pending = SnapshotInstaller.publish(tree, target, old, clean, protectedNames.toSet(),
             isDirectory = { OsConstants.S_ISDIR(Os.lstat(it.path).st_mode) },
             rename = { from, to -> Os.rename(from.path, to.path) },
         )
-        true
+        pendingInstalls[stage] = PendingSnapshotInstall(pending, previousDirectories)
+        try {
+            // Android filesystems may update a directory's mtime when publishing it. Apply the
+            // final directory metadata at the destination, deepest first, after all renames.
+            directoryEntries.map { entry -> SnapshotEntryParcelable(File(target.canonicalFile, entry.path).path,
+                SnapshotEntryParcelable.TYPE_DIR, entry.size, entry.mtime, entry.mode, uid, gid)
+            }.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
+                "Post-publication directory metadata restore failed: stage=$stage paths=${it.map { entry -> entry.path }.take(5)}"
+            } }
+        } catch (failure: Throwable) {
+            try {
+                pending.rollback()
+                previousDirectories.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
+                    "Original directory metadata rollback failed: stage=$stage"
+                } }
+                pendingInstalls.remove(stage)
+            } catch (rollback: Throwable) {
+                failure.addSuppressed(rollback)
+                // Leave the registered pending install and old directory intact for diagnosis.
+                throw IOException("Post-publication metadata failed; rollback incomplete, originals retained: stage=$stage", failure)
+            }
+            throw failure
+        }
+        return true
     }
 
     private fun applyFileMtime(path: String, epochSeconds: Long, symlink: Boolean) {

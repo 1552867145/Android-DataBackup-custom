@@ -125,10 +125,35 @@ class PackageLogicalSnapshotTest {
 
     @Test fun strictTreeRejectsUnsafePathsMissingDirsAndEscapingLinks() {
         listOf(listOf(file("../a")), listOf(file("d/a")), listOf(link("link", "../escape")),
-            listOf(link("link", "/absolute")), listOf(dir("d"), link("d/link", "../../escape")),
+            listOf(dir("d"), link("d/link", "../../escape")),
             listOf(file("a"), file("a")), listOf(file("a").copy(mode = 4096))).forEach { entries ->
             rejected { flatten(base(entries)) }
         }
+    }
+
+    @Test fun flattenV1WithAbsoluteSymlinksAndNegativeMtimeRetainsMetadataAndSources() {
+        val entries = listOf(file("data").copy(mtime = -123456789), dir("empty").copy(mtime = -1),
+            link("absolute", "/data/app/com.tencent.mm/base.apk"), link("missing", "/does/not/exist"),
+            link("backslash", "literal\\name"), link("colon", "C:literal"))
+        val original = base(entries)
+        val roundTrip = requireNotNull(Chain.parseManifest(Chain.serializeManifest(original)))
+        assertEquals(original.copy(entries = original.entries.sortedBy { it.path }), roundTrip)
+        val built = flatten(roundTrip)
+        assertEquals(entries.sortedBy { it.path }, built.manifest.entries)
+        assertEquals(built.manifest, Logical.parseManifest(Logical.serializeManifest(built.manifest)))
+        val replay = Logical.replayPlan(built.manifest) { built.memberCatalogs[it.objectId] }
+        assertEquals(listOf("data"), replay.flatMap { it.members }.mapNotNull { it.destination })
+        assertEquals("/data/app/com.tencent.mm/base.apk", built.manifest.entries.single { it.path == "absolute" }.symlinkTarget)
+        assertEquals(-123456789L, built.manifest.entries.single { it.path == "data" }.mtime)
+    }
+
+    @Test fun flattenAndAdvanceRejectSymlinkDescendantsBeforeSelectingObjects() {
+        val unsafe = listOf(link("jump", "/outside"), dir("jump/dir"), file("jump/dir/f"))
+        val flattenError = runCatching { flatten(base(unsafe)) }.exceptionOrNull()!!
+        assertTrue(flattenError.message.orEmpty(), flattenError.message.orEmpty().contains("ancestor=jump"))
+        val before = flatten(base(listOf(file("safe"))))
+        val advanceError = runCatching { Logical.advance(before.manifest, unsafe, "s1", "r2", 2000, null, null) }.exceptionOrNull()!!
+        assertTrue(advanceError.message.orEmpty(), advanceError.message.orEmpty().contains("ancestor=jump"))
     }
 
     @Test fun flattenRejectsBrokenParentPrefixCycleOperationsAndPayloadPresence() {

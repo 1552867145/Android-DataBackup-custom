@@ -17,6 +17,11 @@ internal class SnapshotFileScanner(private val previous: SnapshotHashIndex = Sna
         private set
     var reusedFiles = 0
         private set
+    var skippedSpecialFiles = 0
+        private set
+    private val specialExamples = mutableListOf<String>()
+    val skippedSpecialExamples: List<String>
+        get() = specialExamples.toList()
 
     private fun nanos(stat: StructStat) = if (Build.VERSION.SDK_INT >= 27) stat.st_mtim.tv_nsec else -1L
     private val scanBuffer = ByteArray(64 * 1024)
@@ -103,6 +108,8 @@ internal class SnapshotFileScanner(private val previous: SnapshotHashIndex = Sna
     ): List<SnapshotEntryParcelable> {
         hashedBytes = 0L
         reusedFiles = 0
+        skippedSpecialFiles = 0
+        specialExamples.clear()
         if (path.isBlank()) throw IOException("Empty scan root")
         val root = File(path)
         val rootStat = Os.lstat(root.absolutePath)
@@ -200,7 +207,21 @@ internal class SnapshotFileScanner(private val previous: SnapshotHashIndex = Sna
                     )
                 }
 
-                else -> throw IOException("Unsupported file type for snapshot: $absPath")
+                // FIFOs, sockets and device nodes are runtime resources, not restorable app data.
+                // Never open them (which could block or access a device) or fail the whole snapshot.
+                else -> {
+                    skippedSpecialFiles++
+                    if (specialExamples.size < 5) {
+                        val type = when {
+                            OsConstants.S_ISFIFO(stat.st_mode) -> "FIFO"
+                            OsConstants.S_ISSOCK(stat.st_mode) -> "SOCKET"
+                            OsConstants.S_ISCHR(stat.st_mode) -> "CHAR_DEVICE"
+                            OsConstants.S_ISBLK(stat.st_mode) -> "BLOCK_DEVICE"
+                            else -> "SPECIAL"
+                        }
+                        specialExamples += "path=${relative.take(256)} type=$type mode=${stat.st_mode}"
+                    }
+                }
             }
         }
     }

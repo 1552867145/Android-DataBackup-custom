@@ -31,9 +31,11 @@ object SnapshotInstaller {
             undo.add(to to from)
         }
         fun merge(source: File, destination: File) {
-            val before = checkNotNull(destination.listFiles()).associateBy { it.name }
-            val after = checkNotNull(source.listFiles()).associateBy { it.name }
-            if (destination == target) require(after.keys.none { it in protectedNames })
+            val before = checkNotNull(destination.listFiles()) { "Cannot list snapshot install destination: path=$destination" }.associateBy { it.name }
+            val after = checkNotNull(source.listFiles()) { "Cannot list snapshot install source: path=$source" }.associateBy { it.name }
+            if (destination == target) require(after.keys.none { it in protectedNames }) {
+                "Snapshot contains protected root entries: path=$source actual=${after.keys.intersect(protectedNames)}"
+            }
             for ((name, existing) in before) {
                 if (destination == target && name in protectedNames) continue
                 val replacement = after[name]

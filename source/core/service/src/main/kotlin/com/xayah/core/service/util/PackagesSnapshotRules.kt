@@ -4,6 +4,7 @@ import com.xayah.core.model.DataType
 import com.xayah.core.util.FileSnapshotChainUtil as Chain
 import com.xayah.core.util.PackageLogicalSnapshot as Logical
 import com.xayah.core.util.TrashedFilePatterns
+import com.xayah.core.util.PackageSnapshotTreeValidation
 
 /** The scanner works under the package directory. Legacy tar works one level above it. */
 internal data class PackagesSnapshotRules(val roots: List<String>, val patterns: List<String>) {
@@ -26,44 +27,29 @@ internal data class PackagesSnapshotRules(val roots: List<String>, val patterns:
 /** Paths in manifests and tar are relative to the package itself, never to /data/user/N. */
 internal object PackageSnapshotPlan {
     fun validateTree(entries: List<Chain.SnapshotEntry>, rules: PackagesSnapshotRules) {
-        val seen = HashSet<String>()
-        val dirs = HashSet<String>()
-        for (entry in entries.sortedBy { it.path }) {
-            val path = entry.path
-            require(Chain.isSafeRelativePath(path) && !rules.excludes(path) && seen.add(path)) { "Invalid snapshot path: $path" }
-            require('/' !in path || path.substringBeforeLast('/') in dirs) { "Missing directory for $path" }
-            require(entry.mode in 0..0xfff && entry.size >= 0 && entry.mtime <= Long.MAX_VALUE / 1000L)
-            when (entry.type) {
-                Chain.EntryType.DIR -> dirs.add(path)
-                Chain.EntryType.FILE -> require(!entry.contentSha256.isNullOrEmpty())
-                Chain.EntryType.SYMLINK -> {
-                    val target = requireNotNull(entry.symlinkTarget)
-                    require(target.isNotEmpty() && !target.startsWith('/') && '\u0000' !in target)
-                    var depth = path.count { it == '/' }
-                    for (part in target.split('/')) {
-                        when (part) {
-                            "", "." -> Unit
-                            ".." -> require(--depth >= 0) { "Link escapes snapshot: $path" }
-                            else -> depth++
-                        }
-                    }
-                }
-            }
-        }
+        PackageSnapshotTreeValidation.validate(entries, rules::excludes)
     }
 
     fun validate(manifest: Chain.SnapshotManifest, type: DataType, packageName: String) {
-        require(manifest.dataType == type.type && manifest.archivePrefix == packageName) { "Snapshot package/type mismatch" }
+        require(manifest.dataType == type.type && manifest.archivePrefix == packageName) {
+            "Snapshot package/type mismatch: snapshotId=${manifest.snapshotId} package=${manifest.archivePrefix} expectedPackage=$packageName type=${manifest.dataType} expectedType=${type.type}"
+        }
         val rules = PackagesSnapshotRules.forType(type)
-        require(manifest.exclusionList == rules.exclusions(packageName)) { "Snapshot filters mismatch" }
+        require(manifest.exclusionList == rules.exclusions(packageName)) {
+            "Snapshot filters mismatch: snapshotId=${manifest.snapshotId} actual=${manifest.exclusionList} expected=${rules.exclusions(packageName)}"
+        }
         validateTree(manifest.entries, rules)
     }
 
     fun validate(manifest: Logical.Manifest, type: DataType, packageName: String) {
         Logical.validate(manifest)
-        require(manifest.dataType == type.type && manifest.archivePrefix == packageName) { "Snapshot package/type mismatch" }
+        require(manifest.dataType == type.type && manifest.archivePrefix == packageName) {
+            "Snapshot package/type mismatch: snapshotId=${manifest.snapshotId} package=${manifest.archivePrefix} expectedPackage=$packageName type=${manifest.dataType} expectedType=${type.type}"
+        }
         val rules = PackagesSnapshotRules.forType(type)
-        require(manifest.exclusionList == rules.exclusions(packageName)) { "Snapshot filters mismatch" }
+        require(manifest.exclusionList == rules.exclusions(packageName)) {
+            "Snapshot filters mismatch: snapshotId=${manifest.snapshotId} actual=${manifest.exclusionList} expected=${rules.exclusions(packageName)}"
+        }
         validateTree(manifest.entries, rules)
     }
 
@@ -102,8 +88,10 @@ internal object PackageSnapshotPlan {
             id: String, type: DataType, packageName: String, compression: String,
             entries: List<Chain.SnapshotEntry>, archive: Chain.SnapshotObject?,
         ): Chain.SnapshotManifest {
-            check(!unchanged)
-            check((parent == null || files.isNotEmpty()) == (archive != null))
+            check(!unchanged) { "Cannot create unchanged snapshot: snapshotId=$id package=$packageName type=${type.type} parent=${parent?.snapshotId}" }
+            check((parent == null || files.isNotEmpty()) == (archive != null)) {
+                "Snapshot payload presence mismatch: snapshotId=$id parent=${parent?.snapshotId} fileCount=${files.size} archive=${archive?.objectId}"
+            }
             val steps = if (parent == null) emptyList() else parent.deltaSteps +
                 Chain.DeltaStep(parent.deltaSteps.size + 1, archive, tombstones, moves)
             return Chain.SnapshotManifest(
@@ -116,7 +104,7 @@ internal object PackageSnapshotPlan {
                     parent.parentSnapshotId == null -> listOf(parent.snapshotId)
                     else -> null
                 },
-                base = parent?.base ?: requireNotNull(archive), deltaSteps = steps, entries = entries,
+                base = parent?.base ?: requireNotNull(archive) { "Missing base archive: snapshotId=$id package=$packageName type=${type.type} fileCount=${files.size}" }, deltaSteps = steps, entries = entries,
             )
         }
     }

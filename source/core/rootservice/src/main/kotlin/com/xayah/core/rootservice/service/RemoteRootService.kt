@@ -54,6 +54,8 @@ data class StrictFileTreeScanResult(
     val error: String? = null,
     val hashedBytes: Long = 0,
     val reusedFiles: Int = 0,
+    val skippedSpecialFiles: Int = 0,
+    val skippedSpecialExamples: List<String> = emptyList(),
 )
 
 class RemoteRootService(private val context: Context) {
@@ -334,6 +336,8 @@ class RemoteRootService(private val context: Context) {
         var error: String? = null
         var hashedBytes = 0L
         var reusedFiles = 0
+        var skippedSpecialFiles = 0
+        val skippedSpecialExamples = mutableListOf<String>()
         val entries = mutableListOf<SnapshotEntryParcelable>()
         readFromParcel(pfd) {
             ok = it.readInt() == 1
@@ -341,14 +345,23 @@ class RemoteRootService(private val context: Context) {
             hashedBytes = it.readLong()
             reusedFiles = it.readInt()
             it.readTypedList(entries, SnapshotEntryParcelable.CREATOR)
+            // Older Root result parcels do not contain these append-only diagnostics.
+            if (it.dataAvail() > 0) {
+                skippedSpecialFiles = it.readInt()
+                it.readStringList(skippedSpecialExamples)
+            }
         }
-        return StrictFileTreeScanResult(ok = ok, entries = entries, error = error, hashedBytes = hashedBytes, reusedFiles = reusedFiles)
+        if (skippedSpecialFiles > 0) log {
+            "Snapshot special files skipped: count=$skippedSpecialFiles examples=${skippedSpecialExamples.joinToString("; ")}"
+        }
+        return StrictFileTreeScanResult(ok = ok, entries = entries, error = error, hashedBytes = hashedBytes, reusedFiles = reusedFiles,
+            skippedSpecialFiles = skippedSpecialFiles, skippedSpecialExamples = skippedSpecialExamples)
     }
 
     suspend fun scanFileTreeStrict(path: String): StrictFileTreeScanResult = runCatching {
         readStrictFileTreeScanResult(getService().scanFileTreeStrict(path))
     }.onFailure(onFailure).getOrElse {
-        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.message ?: it.javaClass.simpleName)
+        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.stackTraceToString())
     }
 
     suspend fun scanFileTreeStrictWithFilters(
@@ -370,7 +383,7 @@ class RemoteRootService(private val context: Context) {
             indexFile?.delete()
         }
     }.onFailure(onFailure).getOrElse {
-        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.message ?: it.javaClass.simpleName)
+        StrictFileTreeScanResult(ok = false, entries = emptyList(), error = it.stackTraceToString())
     }
 
     /**

@@ -149,7 +149,7 @@ object PackageLogicalSnapshot {
         if (uploadedObject != null) {
             validateObject(uploadedObject, previous.compressionType)
             require(previous.objects.none { it.objectId == uploadedObject.objectId }) { "Immutable object id reused" }
-            validateCatalog(requireNotNull(newCatalog))
+            validateCatalog(requireNotNull(newCatalog) { "Missing new payload catalog: snapshotId=$snapshotId objectId=${uploadedObject.objectId} fileCount=${plan.files.size}" })
             require(newCatalog.objectId == uploadedObject.objectId && newCatalog.members == plan.files.map(::member)) {
                 "New payload member set mismatch"
             }
@@ -159,7 +159,8 @@ object PackageLogicalSnapshot {
         val moves = plan.moves.associate { it.to to it.from }
         val packed = plan.files.mapIndexed { index, entry -> entry.path to index }.toMap()
         val sources = entries.filter { it.type == Chain.EntryType.FILE }.map { entry ->
-            packed[entry.path]?.let { return@map FileSource(entry.path, requireNotNull(uploadedObject).objectId, it) }
+            packed[entry.path]?.let { return@map FileSource(entry.path,
+                requireNotNull(uploadedObject) { "Missing new FILE payload: path=${entry.path} snapshotId=$snapshotId memberIndex=$it" }.objectId, it) }
             val oldPath = moves[entry.path] ?: entry.path
             require(sameContent(requireNotNull(oldEntries[oldPath]) { "Missing prior file: $oldPath" }, entry)) {
                 "Unrecorded new content: ${entry.path}"
@@ -294,7 +295,8 @@ object PackageLogicalSnapshot {
     }
     private fun sameContent(a: Chain.SnapshotEntry, b: Chain.SnapshotEntry) =
         a.type == Chain.EntryType.FILE && b.type == Chain.EntryType.FILE && a.size == b.size && a.contentSha256 == b.contentSha256
-    private fun member(entry: Chain.SnapshotEntry) = SnapshotTar.Member(entry.path, entry.size, requireNotNull(entry.contentSha256), null)
+    private fun member(entry: Chain.SnapshotEntry) = SnapshotTar.Member(entry.path, entry.size,
+        requireNotNull(entry.contentSha256) { "Missing FILE SHA256 for member: path=${entry.path} actual=${entry.contentSha256} size=${entry.size}" }, null)
     private fun validateV1(manifest: Chain.SnapshotManifest) {
         val result = Chain.validateManifest(manifest)
         require(result.ok) { result.errors.joinToString("; ") }
@@ -302,27 +304,7 @@ object PackageLogicalSnapshot {
         require(manifest.parentSnapshotId != null || manifest.deltaSteps.isEmpty()) { "Parentless incremental chain" }
     }
     private fun validateTree(entries: List<Chain.SnapshotEntry>) {
-        val byPath = entries.associateBy { it.path }
-        require(byPath.size == entries.size) { "Duplicate entry path" }
-        entries.forEach { entry ->
-            require(Chain.isSafeRelativePath(entry.path) && entry.size >= 0 && entry.mode in 0..0xfff &&
-                entry.mtime >= 0 && entry.mtime <= Long.MAX_VALUE / 1000L && entry.mtimeNanos in -1L..999999999L &&
-                entry.dev >= -1L && entry.inode >= -1L) { "Invalid entry metadata: ${entry.path}" }
-            if ('/' in entry.path) require(byPath[entry.path.substringBeforeLast('/')]?.type == Chain.EntryType.DIR) {
-                "Missing parent directory: ${entry.path}"
-            }
-            when (entry.type) {
-                Chain.EntryType.FILE -> require(entry.contentSha256 != null && sha.matches(entry.contentSha256) && entry.symlinkTarget == null) { "Invalid FILE: ${entry.path}" }
-                Chain.EntryType.DIR -> require(entry.contentSha256 == null && entry.symlinkTarget == null) { "Invalid DIR: ${entry.path}" }
-                Chain.EntryType.SYMLINK -> {
-                    val target = entry.symlinkTarget
-                    require(entry.contentSha256 == null && !target.isNullOrEmpty() && !target.startsWith('/') && '\u0000' !in target && '\\' !in target &&
-                        !(target.length >= 2 && target[0].isLetter() && target[1] == ':')) { "Invalid SYMLINK: ${entry.path}" }
-                    var depth = entry.path.count { it == '/' }
-                    target.split('/').forEach { when (it) { "", "." -> Unit; ".." -> require(--depth >= 0) { "Symlink escapes tree: ${entry.path}" }; else -> depth++ } }
-                }
-            }
-        }
+        PackageSnapshotTreeValidation.validate(entries)
     }
     private fun validateObject(obj: Chain.SnapshotObject, compression: String) {
         fun safe(name: String) = Chain.isSafeRelativePath(name) && '/' !in name
