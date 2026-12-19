@@ -112,6 +112,40 @@ class PackageSnapshotPlanTest {
         assertTrue(v1Error.message.orEmpty().contains("ancestor=jump"))
     }
 
+    @Test fun legacyV1AndV2AcceptImplicitDirectoriesAndPunctuationSiblingsWithoutInventingMetadata() {
+        for (entries in listOf(
+            listOf(dir("a", 1), file("a/LOG", 2), file("a/LOG.old", 3)),
+            listOf(dir("a", 1), file("a/LOG", 2), dir("a/LOG.old", 3), file("a/LOG.old/file", 4)),
+            listOf(file("missing/deep/file", 1)),
+            listOf(dir("a", 1), file("a/missing/file", 2)),
+        )) {
+            val first = start(entries)
+            PackageSnapshotPlan.validate(first, type, pkg)
+            val roundTrip = requireNotNull(Chain.parseManifest(Chain.serializeManifest(first)))
+            PackageSnapshotPlan.validate(roundTrip, type, pkg)
+            assertEquals(entries.sortedBy { it.path }, roundTrip.entries)
+            assertTrue(PackageSnapshotPlan.create(roundTrip, entries, type, pkg, "TAR").unchanged)
+            val built = Logical.flatten(roundTrip, "legacy-directories") { null }
+            PackageSnapshotPlan.validate(built.manifest, type, pkg)
+            assertEquals(entries.sortedBy { it.path }, built.manifest.entries)
+            val logical = requireNotNull(Logical.parseManifest(Logical.serializeManifest(built.manifest)))
+            assertEquals(built.manifest, logical)
+            assertTrue(PackageSnapshotPlan.createLogical(logical, entries, type, pkg).unchanged)
+        }
+    }
+
+    @Test fun missingIntermediateDirectoryNeverPermitsFileOrSymlinkAncestorInV1OrV2() {
+        val valid = Logical.flatten(start(listOf(file("safe", 1))), "safe") { null }
+        for (ancestor in listOf(file("a", 1),
+            Chain.SnapshotEntry("a", Chain.EntryType.SYMLINK, symlinkTarget = "/outside"))) {
+            val entries = listOf(ancestor, file("a-safe", 2), file("a/missing/file", 3))
+            val v1 = runCatching { start(entries) }.exceptionOrNull()!!
+            val v2 = runCatching { PackageSnapshotPlan.createLogical(valid.manifest, entries, type, pkg) }.exceptionOrNull()!!
+            assertEquals(v1.message, v2.message)
+            assertTrue(v1.message.orEmpty().contains("ancestor=a"))
+        }
+    }
+
     @Test fun unsafeOrUnrelatedTreesFailClosed() {
         val link = Chain.SnapshotEntry("link", Chain.EntryType.SYMLINK, symlinkTarget = "data")
         for (bad in listOf(listOf(file("../outside", 1)), listOf(file("cache", 1)),

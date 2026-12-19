@@ -80,8 +80,60 @@ class PackageSnapshotTreeValidationTest {
         val originalOrder = entries.map { it.path }
         PackageSnapshotTreeValidation.validate(entries)
         assertEquals(originalOrder, entries.map { it.path })
-        assertTrue(failure(listOf(file("missing/file"))).contains("parent=missing actualType=null"))
-        assertTrue(failure(listOf(file("a"), file("a/file"))).contains("parent=a actualType=FILE"))
+        PackageSnapshotTreeValidation.validate(listOf(file("missing/file")))
+        assertTrue(failure(listOf(file("a"), file("a/file"))).contains("ancestor=a actualType=FILE"))
         assertTrue(failure(listOf(file("a/file"), dir("a"), file("a/file"))).contains("Duplicate snapshot entry"))
+    }
+
+    @Test fun punctuationPrefixSiblingsNeverHideAnExistingDirectoryAncestor() {
+        val variants = listOf(
+            listOf(dir("a"), file("a/LOG"), file("a/LOG.old")),
+            listOf(dir("a"), file("a/LOG"), dir("a/LOG.old"), file("a/LOG.old/file")),
+            listOf(dir("a"), file("a/x"), file("a/x-1"), file("a/x.1"), file("a/x0")),
+            listOf(dir("a"), dir("a/deep"), file("a/deep/LOG"), file("a/deep/LOG.old")),
+            listOf(dir("a"), link("a/LOG", "/outside"), file("a/LOG.old")),
+            listOf(link("a", "/outside"), dir("a.old"), file("a.old/file"), file("a-safe")),
+        )
+        for (entries in variants) {
+            PackageSnapshotTreeValidation.validate(entries)
+            PackageSnapshotTreeValidation.validate(entries.reversed())
+        }
+    }
+
+    @Test fun legacyImplicitDirectoriesPreserveEntriesAndRejectEveryExplicitNonDirectoryAncestor() {
+        for (entries in listOf(listOf(file("missing/deep/file")),
+            listOf(dir("a"), file("a/missing/file")),
+            listOf(file("a/LOG"), file("a/LOG.old")))) {
+            val before = entries.toList()
+            PackageSnapshotTreeValidation.validate(entries)
+            assertEquals(before, entries)
+        }
+        for (entries in listOf(listOf(file("a"), file("a/missing/file")),
+            listOf(file("a"), file("a-safe"), file("a/file")),
+            listOf(dir("a"), file("a/LOG"), file("a/LOG.old"), file("a/LOG/file")))) {
+            val error = failure(entries)
+            assertTrue(error, "below a file" in error)
+            assertTrue(error, "actualType=FILE" in error)
+        }
+        for (entries in listOf(listOf(link("a", "/outside"), file("a/missing/file")),
+            listOf(link("a", "/outside"), file("a-safe"), file("a/file")),
+            listOf(dir("a"), link("a/LOG", "/outside"), file("a/LOG.old"), file("a/LOG/file")))) {
+            assertTrue(failure(entries).contains("below a symlink"))
+        }
+    }
+
+    @Test fun orderedLazyLargeTreeRequiresExactlyOneSequentialDecodePerEntry() {
+        var decoded = 0
+        val entries = object : AbstractList<Chain.SnapshotEntry>(), PathSortedSnapshotEntries {
+            override val size = 100_001
+            override fun get(index: Int): Chain.SnapshotEntry {
+                decoded++
+                if (index == 0) return dir("a")
+                val suffix = if (index % 2 == 0) ".old" else ""
+                return file("a/" + ((index - 1) / 2).toString().padStart(7, '0') + suffix)
+            }
+        }
+        PackageSnapshotTreeValidation.validate(entries)
+        assertEquals(entries.size, decoded)
     }
 }

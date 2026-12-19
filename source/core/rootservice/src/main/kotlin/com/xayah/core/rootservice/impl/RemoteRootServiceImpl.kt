@@ -669,6 +669,51 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         return File(root, relative).also { requireNoSymlinkParents(it) }
     }
 
+    /** Legacy manifests may omit parents; they are structural directories, never invented entries. */
+    private fun prepareSnapshotParents(
+        tree: File, entries: List<FileSnapshotChainUtil.SnapshotEntry>, uid: Int, gid: Int,
+    ): Set<String> {
+        require(tree.absoluteFile == tree.canonicalFile && OsConstants.S_ISDIR(Os.lstat(tree.path).st_mode)) {
+            "Invalid snapshot parent preparation tree: path=${tree.path}"
+        }
+        // Restore already holds the manifest list. These path-only sets cost O(directory count)
+        // and are never used by the streaming scan or normal backup pipeline.
+        val explicit = entries.asSequence().filter { it.type == FileSnapshotChainUtil.EntryType.DIR }
+            .mapTo(HashSet()) { it.path }
+        val implicit = linkedSetOf<String>()
+        for (entry in entries) {
+            var parent = tree
+            var relative = ""
+            val components = entry.path.split('/')
+            for (component in components.dropLast(1)) {
+                relative = if (relative.isEmpty()) component else "$relative/$component"
+                parent = File(parent, component)
+                var stat = try { Os.lstat(parent.path) } catch (failure: ErrnoException) {
+                    if (failure.errno != OsConstants.ENOENT) throw failure
+                    null
+                }
+                if (stat == null) {
+                    try { Os.mkdir(parent.path, 0x1c0) } catch (failure: ErrnoException) {
+                        if (failure.errno != OsConstants.EEXIST) throw failure
+                    }
+                    stat = Os.lstat(parent.path)
+                }
+                require(OsConstants.S_ISDIR(stat.st_mode)) {
+                    "Snapshot parent is not a directory: path=${entry.path} parent=$relative actualMode=${stat.st_mode} symlink=${OsConstants.S_ISLNK(stat.st_mode)}"
+                }
+                if (relative !in explicit && implicit.add(relative)) {
+                    // Includes directories that TAR already created. This is an explicit local
+                    // policy for unknown metadata, not a claim about the original directory.
+                    Os.chmod(parent.path, 0x1c0)
+                    Os.chown(parent.path, uid, gid)
+                }
+            }
+        }
+        if (implicit.isNotEmpty()) Log.w("SnapshotRoot", "Snapshot implicit directories: count=${implicit.size} " +
+            "examples=${implicit.take(5)} metadata=unknown modePolicy=0700 ownerPolicy=target-package uid=$uid gid=$gid mtimePolicy=not-restored")
+        return implicit
+    }
+
     private fun isValidAbsolutePath(path: String): Boolean =
         path.isNotBlank() && path.startsWith('/') && '\u0000' !in path
 
@@ -843,6 +888,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     private data class PendingSnapshotInstall(
         val publication: SnapshotInstaller.Pending,
         val previousDirectories: List<SnapshotEntryParcelable>,
+        var publicationRolledBack: Boolean = false,
     )
     private val pendingInstalls = mutableMapOf<String, PendingSnapshotInstall>()
 
@@ -850,7 +896,10 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         val pending = pendingInstalls[stage] ?: return@synchronized false
         if (!commit) {
             try {
-                pending.publication.rollback()
+                if (!pending.publicationRolledBack) {
+                    pending.publication.rollback()
+                    pending.publicationRolledBack = true
+                }
                 pending.previousDirectories.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
                     "Original directory metadata rollback failed: stage=$stage"
                 } }
@@ -916,6 +965,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             "Invalid snapshot install destination or ownership: destination=$dst canonical=${target.canonicalPath} uid=$uid gid=$gid"
         }
         val tree = File(dir.canonicalFile, "new")
+        val implicitDirectories = prepareSnapshotParents(tree, entries, uid, gid)
         // This is a root-private tree of verified regular files. Create directories before links.
         entries.filter { it.type == FileSnapshotChainUtil.EntryType.DIR }.sortedBy { it.path.count { c -> c == '/' } }.forEach {
             val path = snapshotStagePath(tree, it.path)
@@ -953,22 +1003,40 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             .sortedByDescending { it.path.count { c -> c == '/' } }
         // A non-clean merge retains destination directory inodes. Keep their original metadata
         // so a failure after publication can restore those directories as well as renamed files.
-        val previousDirectories = if (clean) emptyList() else directoryEntries.mapNotNull { entry ->
-            val path = File(target.canonicalFile, entry.path)
-            if (path.parentFile!!.canonicalFile != path.parentFile!!.absoluteFile) return@mapNotNull null
+        fun previousDirectory(relative: String): SnapshotEntryParcelable? {
+            val path = File(target.canonicalFile, relative)
+            if (path.parentFile!!.canonicalFile != path.parentFile!!.absoluteFile) return null
             val stat = try { Os.lstat(path.path) } catch (failure: ErrnoException) {
-                if (failure.errno == OsConstants.ENOENT) return@mapNotNull null
+                if (failure.errno == OsConstants.ENOENT || failure.errno == OsConstants.ENOTDIR) return null
                 throw failure
             }
-            if (!OsConstants.S_ISDIR(stat.st_mode)) return@mapNotNull null
-            SnapshotEntryParcelable(path.path, SnapshotEntryParcelable.TYPE_DIR, stat.st_size, stat.st_mtime,
+            if (!OsConstants.S_ISDIR(stat.st_mode)) return null
+            return SnapshotEntryParcelable(path.path, SnapshotEntryParcelable.TYPE_DIR, stat.st_size, stat.st_mtime,
                 stat.st_mode and 0xfff, stat.st_uid, stat.st_gid)
         }
-        val pending = SnapshotInstaller.publish(tree, target, old, clean, protectedNames.toSet(),
-            isDirectory = { OsConstants.S_ISDIR(Os.lstat(it.path).st_mode) },
-            rename = { from, to -> Os.rename(from.path, to.path) },
-        )
-        pendingInstalls[stage] = PendingSnapshotInstall(pending, previousDirectories)
+        val previousImplicitDirectories = if (clean) emptyList() else implicitDirectories.mapNotNull(::previousDirectory)
+        val previousDirectories = if (clean) emptyList() else
+            directoryEntries.mapNotNull { previousDirectory(it.path) } + previousImplicitDirectories
+        val pending = try {
+            SnapshotInstaller.publish(tree, target, old, clean, protectedNames.toSet(),
+                isDirectory = { OsConstants.S_ISDIR(Os.lstat(it.path).st_mode) },
+                rename = { from, to -> Os.rename(from.path, to.path) },
+            )
+        } catch (failure: Throwable) {
+            // SnapshotInstaller has attempted its rename undo. A dirty merge also changes
+            // existing directory mtimes; restore their actual metadata on this failure path.
+            try {
+                previousDirectories.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
+                    "Original directory metadata restore after publication failure failed: stage=$stage"
+                } }
+            } catch (metadataFailure: Throwable) {
+                failure.addSuppressed(metadataFailure)
+                throw IOException("Snapshot publication failed; metadata recovery incomplete, originals retained: stage=$stage", failure)
+            }
+            throw failure
+        }
+        val pendingState = PendingSnapshotInstall(pending, previousDirectories)
+        pendingInstalls[stage] = pendingState
         try {
             // Android filesystems may update a directory's mtime when publishing it. Apply the
             // final directory metadata at the destination, deepest first, after all renames.
@@ -977,9 +1045,16 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             }.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
                 "Post-publication directory metadata restore failed: stage=$stage paths=${it.map { entry -> entry.path }.take(5)}"
             } }
+            // A dirty merge keeps these directory inodes. With no saved metadata, preserve the
+            // destination's actual pre-restore values instead of inventing original values.
+            previousImplicitDirectories.sortedByDescending { it.path.count { c -> c == '/' } }
+                .chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
+                    "Existing implicit directory metadata preservation failed: stage=$stage paths=${it.map { entry -> entry.path }.take(5)}"
+                } }
         } catch (failure: Throwable) {
             try {
                 pending.rollback()
+                pendingState.publicationRolledBack = true
                 previousDirectories.chunked(128).forEach { check(applySnapshotMetadata(it.toTypedArray())) {
                     "Original directory metadata rollback failed: stage=$stage"
                 } }

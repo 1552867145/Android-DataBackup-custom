@@ -28,19 +28,26 @@ object PackageSnapshotTreeValidation {
                 if (path.length > prior.length && path.startsWith(prior) && path[prior.length] <= '/') break
                 pending.removeLast()
             }
-            val candidate = pending.lastOrNull()
-            val ancestor = candidate?.takeIf {
-                path.length > it.path.length && path.startsWith(it.path) && path[it.path.length] == '/'
+            // The newest pending name may be a punctuation-prefix sibling (LOG before
+            // LOG.old), not a path-segment ancestor. Search the retained prefix intervals
+            // for the closest real ancestor without materializing another list or map.
+            var ancestor: Chain.SnapshotEntry? = null
+            for (index in pending.lastIndex downTo 0) {
+                val prior = pending[index]
+                if (path.length > prior.path.length && path.startsWith(prior.path) && path[prior.path.length] == '/') {
+                    ancestor = prior
+                    break
+                }
             }
             require(ancestor?.type != Chain.EntryType.SYMLINK) {
                 "Snapshot entry is below a symlink: path=$path ancestor=${ancestor?.path} target=${ancestor?.symlinkTarget}"
             }
-            val separator = path.lastIndexOf('/')
-            if (separator >= 0) {
-                require(ancestor?.type == Chain.EntryType.DIR && ancestor.path.length == separator) {
-                    "Missing snapshot parent directory: path=$path parent=${path.substringBeforeLast('/')} actualType=${ancestor?.type}"
-                }
+            require(ancestor?.type != Chain.EntryType.FILE) {
+                "Snapshot entry is below a file: path=$path ancestor=${ancestor?.path} actualType=${ancestor?.type} expected=DIR"
             }
+            // Legacy manifests can omit directories. Those parents remain implicit:
+            // validation neither invents metadata nor changes the manifest. Safe relative
+            // paths and rejection of every explicit FILE/SYMLINK ancestor remain required.
             require(entry.mode in 0..0xfff) { "Invalid snapshot mode: path=$path actual=${entry.mode} expected=0..4095" }
             require(entry.size >= 0L) { "Invalid snapshot size: path=$path actual=${entry.size} expected=>=0" }
             // Keep real pre-epoch timestamps. Both representations must be convertible to milliseconds without overflow.

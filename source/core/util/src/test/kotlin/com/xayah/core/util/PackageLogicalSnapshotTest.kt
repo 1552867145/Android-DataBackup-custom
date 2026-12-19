@@ -123,9 +123,21 @@ class PackageLogicalSnapshotTest {
         assertNull(Logical.parseCatalog(Logical.serializeCatalog(catalog).replace("\"sha256\":", "\"destination\":\"a\",\"sha256\":")))
     }
 
-    @Test fun strictTreeRejectsUnsafePathsMissingDirsAndEscapingLinks() {
-        listOf(listOf(file("../a")), listOf(file("d/a")), listOf(link("link", "../escape")),
+    @Test fun strictTreeAcceptsImplicitDirectoriesButRejectsUnsafePathsAndEscapingLinks() {
+        for (entries in listOf(listOf(file("d/a")), listOf(file("d/deep/a"), file("d/deep/a.old")))) {
+            val original = base(entries)
+            val v1 = requireNotNull(Chain.parseManifest(Chain.serializeManifest(original)))
+            assertEquals(original.copy(entries = entries.sortedBy { it.path }), v1)
+            val built = flatten(v1)
+            assertEquals(entries.sortedBy { it.path }, built.manifest.entries)
+            assertEquals(built.manifest, Logical.parseManifest(Logical.serializeManifest(built.manifest)))
+            assertEquals(entries.map { it.path }.toSet(), Logical.replayPlan(built.manifest) {
+                built.memberCatalogs[it.objectId]
+            }.flatMap { it.members }.mapNotNull { it.destination }.toSet())
+        }
+        listOf(listOf(file("../a")), listOf(link("link", "../escape")),
             listOf(dir("d"), link("d/link", "../../escape")),
+            listOf(file("a"), file("a/missing/file")), listOf(link("a", "/outside"), file("a/missing/file")),
             listOf(file("a"), file("a")), listOf(file("a").copy(mode = 4096))).forEach { entries ->
             rejected { flatten(base(entries)) }
         }
