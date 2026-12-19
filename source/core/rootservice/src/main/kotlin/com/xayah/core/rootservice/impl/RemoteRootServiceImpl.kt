@@ -15,6 +15,7 @@ import android.content.pm.PackageManagerHidden
 import android.content.pm.PermissionInfo
 import android.content.pm.UserInfo
 import android.os.Build
+import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.ServiceManager
@@ -31,6 +32,7 @@ import androidx.core.content.pm.PermissionInfoCompat
 import com.android.server.display.DisplayControl
 import com.topjohnwu.superuser.ShellUtils
 import com.google.gson.stream.JsonReader
+import com.google.gson.Gson
 import com.xayah.core.datastore.ConstantUtil.DEFAULT_IDLE_TIMEOUT
 import com.xayah.core.hiddenapi.castTo
 import com.xayah.core.model.database.PackagePermission
@@ -43,6 +45,7 @@ import com.xayah.core.rootservice.util.ExceptionUtil.tryOn
 import com.xayah.core.rootservice.util.ExceptionUtil.tryWithBoolean
 import com.xayah.core.rootservice.util.SsaidUtil
 import com.xayah.core.util.FileSnapshotChainUtil
+import com.xayah.core.util.PackageBackupQuiescenceReport
 import com.xayah.core.util.PackageLogicalSnapshot
 import com.xayah.core.util.PackageSnapshotTreeValidation
 import com.xayah.core.util.SnapshotTar
@@ -71,6 +74,16 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     private var userManager: UserManagerHidden
     private var activityManager: ActivityManagerHidden
     private var appOpsManager: AppOpsManagerHidden
+    // Independent of the file-operation lock: long scans/decompression must not stop restart monitoring.
+    private val packageQuiescence by lazy {
+        RootPackageQuiescenceManager(
+            selfPackage = context.packageName,
+            packageUid = { name, user -> packageManagerHidden.getPackageInfoAsUser(name, 0, user).applicationInfo!!.uid },
+            packagesForUid = { uid -> packageManager.getPackagesForUid(uid) },
+            runningProcesses = { (systemContext.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).runningAppProcesses },
+            forceStop = { name, user -> activityManager.forceStopPackageAsUser(name, user) },
+        )
+    }
 
     /**
      * 权限定义（protection / protectionFlags）与权限名到 AppOps code 的映射都是**系统级**的，
@@ -179,6 +192,16 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         tmpFile.delete()
         parcel.recycle()
         return pfd
+    }
+
+    private fun writeJsonResult(value: Any?): ParcelFileDescriptor {
+        val tmpFile = File.createTempFile("databackup-result-", ".json", context.cacheDir)
+        try {
+            tmpFile.bufferedWriter(Charsets.UTF_8).use { Gson().toJson(value, it) }
+            return ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        } finally {
+            tmpFile.delete() // The opened descriptor owns the unlinked result until the client closes it.
+        }
     }
 
     override fun readText(path: String): ParcelFileDescriptor = synchronized(lock) {
@@ -480,6 +503,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         var entries: List<SnapshotEntryParcelable> = emptyList()
         var scanner: SnapshotFileScanner? = null
         try {
+            packageQuiescence.assertAll()
             val index = previous?.let {
                 com.xayah.core.util.SnapshotHashIndex.read(ParcelFileDescriptor.AutoCloseInputStream(it))
             } ?: com.xayah.core.util.SnapshotHashIndex.EMPTY
@@ -499,10 +523,13 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                 prunedRelativeDirs = prunedRelativeDirs?.toList().orEmpty(),
                 excludedPatterns = excludedPatterns?.toList().orEmpty(),
             )
+            packageQuiescence.assertAll()
         } catch (t: Throwable) {
             ok = false
             error = t.stackTraceToString()
             Log.e("SnapshotRoot", "Snapshot scan failed: root=$path", t)
+        } finally {
+            runCatching { previous?.close() } // Guard failure before index decoding must still release the received descriptor.
         }
         writeToParcel { parcel ->
             parcel.writeInt(if (ok) 1 else 0)
@@ -727,6 +754,35 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         } catch (failure: Throwable) {
             Log.e("SnapshotRoot", "Snapshot extraction failed: stage=$stage compression=$compressionType", failure)
             throw failure
+        }
+    }
+
+    override fun verifySnapshotArchive(
+        input: ParcelFileDescriptor, plan: ParcelFileDescriptor, compressionType: String,
+    ): ParcelFileDescriptor = synchronized(lock) {
+        try {
+            val result = ParcelFileDescriptor.AutoCloseInputStream(input).use { source ->
+                ParcelFileDescriptor.AutoCloseInputStream(plan).use { expected ->
+                    packageQuiescence.assertAll()
+                    when (compressionType) {
+                        "TAR" -> SnapshotTar.verify(source, expected)
+                        "ZSTD", "LZ4" -> {
+                            var verified: SnapshotTar.VerificationResult? = null
+                            SnapshotDecompressor.decompress(File(context.filesDir, "bin/zstd"), source) {
+                                verified = SnapshotTar.verify(it, expected)
+                            }
+                            // Only publish after complete decompression and a successful process exit.
+                            checkNotNull(verified) { "Snapshot verification produced no result: compression=$compressionType" }
+                        }
+                        else -> error("Unsupported snapshot verification compression: actual=$compressionType")
+                    }
+                }
+            }
+            packageQuiescence.assertAll()
+            writeJsonResult(result)
+        } catch (failure: Throwable) {
+            Log.e("SnapshotRoot", "Snapshot archive verification failed: compression=$compressionType", failure)
+            throw IllegalStateException("Snapshot archive verification failed: compression=$compressionType\n${failure.stackTraceToString()}", failure)
         }
     }
 
@@ -960,6 +1016,30 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
 
     override fun forceStopPackageAsUser(packageName: String, userId: Int) = synchronized(lock) {
         activityManager.forceStopPackageAsUser(packageName, userId)
+    }
+
+    override fun beginPackageQuiescence(packageName: String, userId: Int, owner: IBinder): ParcelFileDescriptor =
+        quiescenceResult("begin package=$packageName user=$userId", onWriteFailure = { value ->
+            (value as? PackageBackupQuiescenceReport)?.let { packageQuiescence.finish(it.token) }
+        }) { packageQuiescence.start(packageName, userId, owner) }
+
+    override fun assertPackageQuiescence(packageName: String, userId: Int): ParcelFileDescriptor =
+        quiescenceResult("assert package=$packageName user=$userId") { packageQuiescence.assert(packageName, userId) }
+
+    override fun finishPackageQuiescence(token: String): ParcelFileDescriptor =
+        quiescenceResult("finish token=$token") { packageQuiescence.finish(token) }
+
+    private fun quiescenceResult(
+        operation: String, onWriteFailure: (Any?) -> Unit = {}, block: () -> Any?,
+    ): ParcelFileDescriptor = try {
+        val result = block()
+        try { writeJsonResult(result) } catch (failure: Throwable) {
+            runCatching { onWriteFailure(result) }.onFailure { Log.e("SnapshotRoot", "Backup process guard result cleanup failed: $operation", it) }
+            throw failure
+        }
+    } catch (failure: Throwable) {
+        Log.e("SnapshotRoot", "Backup process guard failed: $operation", failure)
+        throw IllegalStateException("Backup process guard failed: $operation\n${failure.stackTraceToString()}", failure)
     }
 
     override fun setApplicationEnabledSetting(packageName: String, newState: Int, flags: Int, userId: Int, callingPackage: String?) = synchronized(lock) {

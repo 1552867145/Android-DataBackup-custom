@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageInfo
 import android.content.pm.UserInfo
+import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
@@ -13,6 +14,7 @@ import android.os.Process
 import android.os.RemoteException
 import android.os.UserHandle
 import com.google.gson.reflect.TypeToken
+import com.google.gson.Gson
 import com.topjohnwu.superuser.ipc.RootService
 import com.xayah.core.datastore.ConstantUtil.DEFAULT_TIMEOUT
 import com.xayah.core.model.database.PackagePermission
@@ -25,6 +27,8 @@ import com.xayah.core.rootservice.parcelables.StorageStatsParcelable
 import com.xayah.core.rootservice.util.ExceptionUtil.tryOnScope
 import com.xayah.core.rootservice.util.withMainContext
 import com.xayah.core.util.FileSnapshotChainUtil
+import com.xayah.core.util.PackageBackupQuiescenceReport
+import com.xayah.core.util.SnapshotTar
 import com.xayah.core.util.SnapshotHashIndex
 import com.xayah.core.util.GsonUtil
 import com.xayah.core.util.LogUtil
@@ -32,6 +36,7 @@ import com.xayah.core.util.PathUtil
 import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -45,6 +50,7 @@ import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.encodeToByteArray
 import kotlinx.serialization.protobuf.ProtoBuf
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -69,6 +75,15 @@ class RemoteRootService(private val context: Context) {
         }
     }
     val gsonUtil by lazy { GsonUtil() }
+    private data class ClientQuiescence(
+        val owner: IBinder, val service: IRemoteRootService, val report: PackageBackupQuiescenceReport,
+    )
+    private val quiescenceSessions = ConcurrentHashMap<String, ClientQuiescence>()
+
+    private fun <T> readJsonResult(pfd: ParcelFileDescriptor, type: Class<T>): T =
+        ParcelFileDescriptor.AutoCloseInputStream(pfd).bufferedReader(Charsets.UTF_8).use {
+            Gson().fromJson(it, type)
+        }
 
     // TODO: Will this cause memory leak? It needs to test.
     var onFailure: (Throwable) -> Unit = {}
@@ -369,11 +384,12 @@ class RemoteRootService(private val context: Context) {
         prunedRelativeDirs: List<String>,
         excludedPatterns: List<String>,
         previous: List<FileSnapshotChainUtil.SnapshotEntry> = emptyList(),
+        forceHashPaths: Set<String> = emptySet(),
     ): StrictFileTreeScanResult = runCatching {
         val service = getService()
         val indexFile = if (previous.isEmpty()) null else File.createTempFile("scan-", ".idx", context.cacheDir)
         try {
-            if (indexFile != null) SnapshotHashIndex.write(indexFile.outputStream(), previous)
+            if (indexFile != null) SnapshotHashIndex.write(indexFile.outputStream(), SnapshotHashIndex.reusableEntries(previous, forceHashPaths))
             indexFile?.let { ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) }.use { fd ->
                 readStrictFileTreeScanResult(service.scanFileTreeStrictWithFilters(
                     path, prunedRelativeDirs.toTypedArray(), excludedPatterns.toTypedArray(), fd,
@@ -425,6 +441,12 @@ class RemoteRootService(private val context: Context) {
         getService().extractSnapshotStream(input, plan, stage, compressionType)
     }
 
+    suspend fun verifySnapshotArchive(
+        input: ParcelFileDescriptor, plan: ParcelFileDescriptor, compressionType: String,
+    ): SnapshotTar.VerificationResult = withContext(Dispatchers.IO) {
+        readJsonResult(getService().verifySnapshotArchive(input, plan, compressionType), SnapshotTar.VerificationResult::class.java)
+    }
+
     suspend fun installSnapshotTree(
         stage: String, dst: String, manifest: ParcelFileDescriptor, clean: Boolean,
         protectedNames: List<String>, uid: Int, gid: Int,
@@ -457,6 +479,36 @@ class RemoteRootService(private val context: Context) {
 
     suspend fun forceStopPackageAsUser(packageName: String, userId: Int) =
         runCatching { getService().forceStopPackageAsUser(packageName, userId) }.onFailure(onFailure)
+
+    /** The token is returned even if cancellation arrives during stop verification, so finally can release it. */
+    suspend fun beginPackageQuiescence(packageName: String, userId: Int): PackageBackupQuiescenceReport =
+        withContext(Dispatchers.IO + NonCancellable) {
+            val service = getService()
+            val owner = Binder()
+            val report = readJsonResult(service.beginPackageQuiescence(packageName, userId, owner), PackageBackupQuiescenceReport::class.java)
+            check(report.state == "ACTIVE" && report.remaining.isEmpty()) { "Backup stop verification failed: $report" }
+            quiescenceSessions[report.token] = ClientQuiescence(owner, service, report)
+            report
+        }
+
+    suspend fun assertPackageQuiescence(packageName: String, userId: Int): PackageBackupQuiescenceReport? =
+        withContext(Dispatchers.IO) {
+            val session = quiescenceSessions.values.firstOrNull {
+                it.report.packageName == packageName && it.report.userId == userId
+            }
+            val service = session?.service ?: getService()
+            val report: PackageBackupQuiescenceReport? = readJsonResult(
+                service.assertPackageQuiescence(packageName, userId), PackageBackupQuiescenceReport::class.java,
+            )
+            check(session == null || report != null) { "Backup guard was lost: package=$packageName user=$userId token=${session?.report?.token}" }
+            report
+        }
+
+    suspend fun finishPackageQuiescence(token: String): PackageBackupQuiescenceReport? =
+        withContext(Dispatchers.IO + NonCancellable) {
+            val session = quiescenceSessions.remove(token) ?: return@withContext null
+            readJsonResult(session.service.finishPackageQuiescence(token), PackageBackupQuiescenceReport::class.java)
+        }
 
     suspend fun setApplicationEnabledSetting(packageName: String, newState: Int, flags: Int, userId: Int, callingPackage: String?) =
         runCatching { getService().setApplicationEnabledSetting(packageName, newState, flags, userId, callingPackage) }.onFailure(onFailure)

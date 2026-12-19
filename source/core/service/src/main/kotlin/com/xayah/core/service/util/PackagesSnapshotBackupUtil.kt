@@ -1,6 +1,5 @@
 package com.xayah.core.service.util
 
-import android.os.ParcelFileDescriptor
 import com.xayah.core.data.util.srcDir
 import com.xayah.core.datastore.readCloudSplitSize
 import com.xayah.core.datastore.readSnapshotStrict
@@ -19,9 +18,6 @@ import com.xayah.core.util.PackageLogicalSnapshotStore
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.SnapshotCommitCoordinator
 import com.xayah.core.util.SnapshotRemoteStore
-import com.xayah.core.util.SplitUtil
-import com.xayah.core.util.SymbolUtil.shellQuote
-import com.xayah.core.util.command.BaseUtil
 import com.xayah.core.util.SnapshotTar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -58,10 +54,11 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
 
     private suspend fun scan(
         src: String, type: DataType, prior: List<Chain.SnapshotEntry>?, strict: Boolean, stats: Stats,
+        forcedHashPaths: Set<String> = emptySet(),
     ): List<Chain.SnapshotEntry>? {
         val rules = PackagesSnapshotRules.forType(type)
         val scan = root.scanFileTreeStrictWithFilters(src, rules.roots, rules.patterns,
-            if (strict) emptyList() else prior.orEmpty())
+            if (strict) emptyList() else prior.orEmpty(), forceHashPaths = forcedHashPaths)
         stats.hashed += scan.hashedBytes
         stats.reused += scan.reusedFiles
         // Preflight and the verification scan inspect the same tree; do not count each skip twice.
@@ -80,6 +77,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
         var source = ""
         var stats = Stats()
         try {
+            root.assertPackageQuiescence(p.packageName, p.userId)
             val rootDir = Chain.packagesRoot(remote, p.packageName, p.userId)
             val coordinator = SnapshotCommitCoordinator(store, rootDir)
             val logicalStore = PackageLogicalSnapshotStore(store, rootDir)
@@ -127,52 +125,26 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
         }
     }
 
+    private data class Candidate(
+        val v1: PackageSnapshotPlan.Plan?, val v2: PackageSnapshotPlan.LogicalPlan?,
+        val upload: SnapshotCommitCoordinator.UploadObject?,
+    ) {
+        val unchanged get() = v1?.unchanged ?: requireNotNull(v2).unchanged
+        val files get() = v1?.files ?: requireNotNull(v2).files
+        val moves get() = v1?.moves ?: requireNotNull(v2).moves
+        val tombstones get() = v1?.tombstones ?: requireNotNull(v2).tombstones
+    }
+
     private suspend fun pack(
         dir: File, src: String, p: PackageEntity, type: DataType,
         files: List<Chain.SnapshotEntry>, objectId: String,
-    ): SnapshotCommitCoordinator.UploadObject {
-        val context = backup.context
+    ): PackageSnapshotPacking.Result {
+        root.assertPackageQuiescence(p.packageName, p.userId)
         val ct = p.indexInfo.compressionType
-        val archive = File(dir, "${type.type}.${ct.suffix}")
-        val list = File(dir, "paths")
-        // Never expand source names in the shell. --null handles leading dashes, spaces and newlines.
-        list.outputStream().buffered().use { out ->
-            for (entry in files) {
-                out.write(entry.path.toByteArray())
-                out.write(0)
-            }
-        }
-        val compressor = ct.getCompressPara(context.readCompressionLevel().first(), context.readCompressionThreads().first())
-        val pipe = if (compressor.isEmpty()) "" else "| $compressor"
-        // The empty list still produces a valid tar for an empty base. Fail on ANY nonzero tar exit.
-        val result = BaseUtil.execute(
-            "tar --format=gnu --hard-dereference --no-recursion -cf - -C", shellQuote(src),
-            "--null -T", shellQuote(list.path), pipe, ">", shellQuote(archive.path),
-        )
-        check(result.isSuccess) { "Snapshot tar failed package=${p.packageName} user=${p.userId} type=${type.type} object=$objectId source=$src archive=${archive.path} exit=${result.code} output=${result.outString.take(2000)}" }
-        // Validate the exact member list and payload hashes. A transient source change can escape
-        // even the two tree scans if an app changes a file and then changes it back during tar.
-        SnapshotTar.writePlan(list.outputStream(), files.map {
-            SnapshotTar.Member(it.path, it.size, requireNotNull(it.contentSha256) {
-                "Snapshot payload SHA256 missing path=${it.path} type=${it.type} size=${it.size} object=$objectId source=$src"
-            }, null)
-        })
-        ParcelFileDescriptor.open(archive, ParcelFileDescriptor.MODE_READ_ONLY).use { input ->
-            ParcelFileDescriptor.open(list, ParcelFileDescriptor.MODE_READ_ONLY).use { expected ->
-                check(root.extractSnapshotStream(input, expected, "", ct.name)) { "Snapshot archive verification failed package=${p.packageName} user=${p.userId} type=${type.type} object=$objectId archive=${archive.path} expectedMembers=${files.size} compression=${ct.name}" }
-            }
-        }
-        val threshold = context.readCloudSplitSize().first().bytes
-        val paths = if (SplitUtil.shouldSplit(archive.length(), threshold)) {
-            val split = SplitUtil.split(archive.path, threshold)
-            check(split.isSuccess) { "Snapshot split failed object=$objectId archive=${archive.path} actualSize=${archive.length()} threshold=$threshold output=${split.outString.take(2000)}" }
-            SplitUtil.listParts(archive.path)
-        } else listOf(archive.path)
-        val plan = SplitUtil.validateArchivePlan(archive, paths, threshold)
-        return SnapshotCommitCoordinator.UploadObject(
-            Chain.SnapshotObject(objectId, archive.name, plan.md5, plan.totalSize, plan.parts),
-            plan.partFiles.associateBy { it.name }, plan.sidecarText,
-        )
+        return PackageSnapshotPacking.pack(root, dir, src, files, objectId, "${type.type}.${ct.suffix}", ct.name,
+            ct.getCompressPara(backup.context.readCompressionLevel().first(), backup.context.readCompressionThreads().first()),
+            backup.context.readCloudSplitSize().first().bytes,
+            "package=${p.packageName} user=${p.userId} type=${type.type}")
     }
 
     suspend fun backup(
@@ -230,84 +202,108 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     return@withContext
                 }
                 val compression = p.indexInfo.compressionType.name
-                val bytes = entries.sumOf { if (it.type == Chain.EntryType.FILE) it.size else 0L }
-                if (logical != null && logical.compressionType == compression) {
-                    stage = "plan-v2-tree"
-                    val plan = PackageSnapshotPlan.createLogical(logical, entries, type, p.packageName)
-                    if (plan.unchanged) {
-                        logicalStore.verifyBackupMetadata(logical)
-                        p.setDataBytes(type, bytes)
-                        p.setDisplayBytes(type, logical.objects.sumOf { it.totalSize })
-                        task.updateInfo(type, OperationState.SKIP, bytes = 0, content = "",
-                            log = "Verified unchanged snapshot ${logical.snapshotId} representation=${logical.representationId} objectGetBytes=0 $stats")
-                        return@withContext
-                    }
-                    val upload = if (plan.files.isNotEmpty()) {
-                        stage = "pack-v2-payload"
-                        check(staging.mkdir()) { "Cannot create snapshot staging directory path=${staging.path} exists=${staging.exists()} isDirectory=${staging.isDirectory}" }
-                        task.updateInfo(type, OperationState.PROCESSING, bytes = plan.files.sumOf { it.size }, content = "tar")
-                        pack(staging, src, p, type, plan.files, Chain.objectIdForSnapshot(id, "delta"))
-                    } else null
-                    stage = "rescan-v2-source"
-                    check(scan(src, type, entries, strict, stats) == entries) { "Source changed during backup source=$src type=${type.type} expectedEntries=${entries.size}; head unchanged" }
-                    val catalog = upload?.let { uploaded -> Logical.MemberCatalog(objectId = uploaded.`object`.objectId, members = plan.files.map {
-                        SnapshotTar.Member(it.path, it.size, requireNotNull(it.contentSha256) {
-                            "Logical payload SHA256 missing path=${it.path} type=${it.type} size=${it.size} source=$src"
-                        }, null)
-                    }) }
+                val useLogical = logical != null && logical.compressionType == compression
+                val stable = PackageSnapshotStableRetry.prepare(
+                    initial = entries,
+                    attempt = { current, round ->
+                        root.assertPackageQuiescence(p.packageName, p.userId)
+                        stage = "plan-${if (useLogical) "v2" else "v1"}-tree-attempt-$round"
+                        val v1 = if (useLogical) null else PackageSnapshotPlan.create(previous, current, type, p.packageName, compression)
+                        val v2 = if (useLogical) PackageSnapshotPlan.createLogical(requireNotNull(logical), current, type, p.packageName) else null
+                        val files = v1?.files ?: requireNotNull(v2).files
+                        val unchanged = v1?.unchanged ?: requireNotNull(v2).unchanged
+                        val needsArchive = !unchanged && (v1?.parent == null && !useLogical || files.isNotEmpty())
+                        if (!needsArchive) PackageSnapshotStableRetry.Attempt(Candidate(v1, v2, null))
+                        else {
+                            if (!staging.exists()) check(staging.mkdir()) {
+                                "Cannot create snapshot staging directory path=${staging.path}"
+                            }
+                            // Keep only one archive attempt. Repacking a 60 GB base must not multiply local storage.
+                            val local = File(staging, "attempt")
+                            if (local.exists()) check(local.deleteRecursively()) { "Cannot remove prior local attempt: path=${local.path}" }
+                            check(local.mkdir()) { "Cannot create local snapshot attempt: path=${local.path} round=$round" }
+                            stage = "pack-${if (useLogical) "v2" else "v1"}-payload-attempt-$round"
+                            task.updateInfo(type, OperationState.PROCESSING, bytes = files.sumOf { it.size }, content = "tar attempt ${round + 1}")
+                            val packed = pack(local, src, p, type, files,
+                                Chain.objectIdForSnapshot(id, if (!useLogical && v1?.parent == null) "base" else "delta"))
+                            PackageSnapshotStableRetry.Attempt(
+                                if (packed.upload == null) null else Candidate(v1, v2, packed.upload),
+                                packed.changedPaths, packed.packingFailure)
+                        }
+                    },
+                    rescan = { current, forced ->
+                        root.assertPackageQuiescence(p.packageName, p.userId)
+                        stage = "rescan-source-forced-${forced.size}"
+                        // This index was computed during this operation. Reuse its other hashes even
+                        // when the initial strict scan option was enabled; archive verification remains strict.
+                        requireNotNull(scan(src, type, current, false, stats, forced)) {
+                            "Snapshot source disappeared during retry: source=$src type=${type.type} forcedPaths=$forced"
+                        }.also { PackageSnapshotPlan.validateTree(it, PackagesSnapshotRules.forType(type)) }
+                    },
+                    onRetry = { event ->
+                        val text = "Snapshot retry package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id " +
+                            "retry=${event.retry}/${event.limit} attempt=${event.attempt} exhausted=${event.exhausted} reason=${event.reason} changedEntries=${event.changedPaths.size} " +
+                            "changedFiles=${event.changedFilePaths.size} " +
+                            "paths=${event.changedPaths.sorted()} forcedHashCount=${event.forcedHashPaths.size} forcedHashPaths=${event.forcedHashPaths.sorted()}"
+                        LogUtil.log { "PackagesSnapshotBackupUtil" to text }
+                        task.updateInfo(type, OperationState.PROCESSING, log = text, content = "retry ${event.retry}/${event.limit}")
+                    },
+                )
+                val finalEntries = stable.entries
+                val finalPlan = stable.value
+                val bytes = finalEntries.sumOf { if (it.type == Chain.EntryType.FILE) it.size else 0L }
+                root.assertPackageQuiescence(p.packageName, p.userId)
+                if (finalPlan.unchanged) {
+                    if (useLogical) logicalStore.verifyBackupMetadata(requireNotNull(logical))
+                    else coordinator.verifyBackupMetadata(requireNotNull(previous))
+                    p.setDataBytes(type, bytes)
+                    p.setDisplayBytes(type, if (useLogical) requireNotNull(logical).objects.sumOf { it.totalSize } else requireNotNull(previous).chainBytes())
+                    task.updateInfo(type, OperationState.SKIP, bytes = 0, content = "",
+                        log = "Verified unchanged snapshot ${if (useLogical) logical?.snapshotId else previous?.snapshotId} retries=${stable.retries} objectGetBytes=0 $stats")
+                    return@withContext
+                }
+                val upload = finalPlan.upload
+                val uploadedBytes = upload?.`object`?.totalSize ?: 0L
+                val uploads = if (upload == null) emptyMap() else mapOf(upload.`object`.objectId to upload)
+                if (useLogical) {
+                    val catalog = upload?.let { uploaded -> Logical.MemberCatalog(objectId = uploaded.`object`.objectId,
+                        members = finalPlan.files.map {
+                            SnapshotTar.Member(it.path, it.size, requireNotNull(it.contentSha256) {
+                                "Logical payload SHA256 missing path=${it.path} type=${it.type} size=${it.size} source=$src"
+                            }, null)
+                        }) }
                     stage = "build-v2-manifest"
-                    val build = Logical.advance(logical, entries, id, UUID.randomUUID().toString(), System.currentTimeMillis(), upload?.`object`, catalog)
-                    val uploads = if (upload == null) emptyMap() else mapOf(upload.`object`.objectId to upload)
-                    val uploaded = upload?.`object`?.totalSize ?: 0L
-                    task.updateInfo(type, OperationState.UPLOADING, bytes = uploaded, content = "WebDAV")
+                    val build = Logical.advance(requireNotNull(logical), finalEntries, id, UUID.randomUUID().toString(),
+                        System.currentTimeMillis(), upload?.`object`, catalog)
+                    task.updateInfo(type, OperationState.UPLOADING, bytes = uploadedBytes, content = "WebDAV")
                     val job = coroutineContext
                     job.ensureActive()
                     stage = "commit-v2-head"
+                    root.assertPackageQuiescence(p.packageName, p.userId)
                     logicalStore.commitAdvance(build, uploads, requireNotNull(head) {
-                        "Logical commit missing head package=${p.packageName} user=${p.userId} type=${type.type} priorRepresentation=${logical.representationId}"
+                        "Logical commit missing head package=${p.packageName} user=${p.userId} type=${type.type}"
                     }, logical) { job.ensureActive() }
                     p.setDataBytes(type, bytes)
                     p.setDisplayBytes(type, build.manifest.objects.sumOf { it.totalSize })
-                    task.updateInfo(type, OperationState.DONE, bytes = uploaded, content = "100%",
-                        log = "Snapshot $id representation=${build.manifest.representationId} files=${plan.files.size} uploadedBytes=$uploaded historicalObjectGetBytes=0 moves=${plan.moves.size} deleted=${plan.tombstones.size} $stats")
-                    return@withContext
-                }
-                // A user-selected compression change starts an ordinary full v1 backup. The
-                // coordinator preserves every other data type's active representation.
-                stage = "plan-v1-tree"
-                val plan = PackageSnapshotPlan.create(previous, entries, type, p.packageName, compression)
-                if (plan.unchanged) {
-                    val current = requireNotNull(previous) {
-                        "Unchanged v1 plan missing parent package=${p.packageName} user=${p.userId} type=${type.type} headSnapshot=$headId"
-                    }
-                    coordinator.verifyBackupMetadata(current)
+                    task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
+                        log = "Snapshot $id representation=${build.manifest.representationId} files=${finalPlan.files.size} uploadedBytes=$uploadedBytes " +
+                            "historicalObjectGetBytes=0 moves=${finalPlan.moves.size} deleted=${finalPlan.tombstones.size} retries=${stable.retries} $stats")
+                } else {
+                    val plan = requireNotNull(finalPlan.v1)
+                    stage = "build-v1-manifest"
+                    val manifest = plan.manifest(id, type, p.packageName, compression, finalEntries, upload?.`object`)
+                    task.updateInfo(type, OperationState.UPLOADING, bytes = uploadedBytes, content = "WebDAV")
+                    val job = coroutineContext
+                    job.ensureActive()
+                    stage = "commit-v1-head"
+                    root.assertPackageQuiescence(p.packageName, p.userId)
+                    coordinator.commit(manifest, uploads, expectedHeadId = headId, previous = previous) { job.ensureActive() }
                     p.setDataBytes(type, bytes)
-                    p.setDisplayBytes(type, current.chainBytes())
-                    task.updateInfo(type, OperationState.SKIP, bytes = 0, log = "Verified unchanged snapshot ${current.snapshotId} $stats", content = "")
-                    return@withContext
+                    p.setDisplayBytes(type, manifest.chainBytes())
+                    task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
+                        log = "Snapshot $id base=${plan.parent == null} files=${plan.files.size} uploadedBytes=$uploadedBytes " +
+                            "moves=${plan.moves.size} deleted=${plan.tombstones.size} retries=${stable.retries} $stats")
                 }
-                val isBase = plan.parent == null
-                val upload = if (isBase || plan.files.isNotEmpty()) {
-                    stage = "pack-v1-payload"
-                    check(staging.mkdir()) { "Cannot create snapshot staging directory path=${staging.path} exists=${staging.exists()} isDirectory=${staging.isDirectory}" }
-                    task.updateInfo(type, OperationState.PROCESSING, bytes = plan.files.sumOf { it.size }, content = "tar")
-                    pack(staging, src, p, type, plan.files, Chain.objectIdForSnapshot(id, if (isBase) "base" else "delta"))
-                } else null
-                stage = "rescan-v1-source"
-                check(scan(src, type, entries, strict, stats) == entries) { "Source changed during backup source=$src type=${type.type} expectedEntries=${entries.size}; head unchanged" }
-                stage = "build-v1-manifest"
-                val manifest = plan.manifest(id, type, p.packageName, compression, entries, upload?.`object`)
-                val uploads = if (upload == null) emptyMap() else mapOf(upload.`object`.objectId to upload)
-                val uploaded = upload?.`object`?.totalSize ?: 0L
-                task.updateInfo(type, OperationState.UPLOADING, bytes = uploaded, content = "WebDAV")
-                val job = coroutineContext
-                job.ensureActive()
-                stage = "commit-v1-head"
-                coordinator.commit(manifest, uploads, expectedHeadId = headId, previous = previous) { job.ensureActive() }
-                p.setDataBytes(type, bytes)
-                p.setDisplayBytes(type, manifest.chainBytes())
-                task.updateInfo(type, OperationState.DONE, bytes = uploaded, content = "100%",
-                    log = "Snapshot $id base=$isBase files=${plan.files.size} uploadedBytes=$uploaded moves=${plan.moves.size} deleted=${plan.tombstones.size} $stats")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

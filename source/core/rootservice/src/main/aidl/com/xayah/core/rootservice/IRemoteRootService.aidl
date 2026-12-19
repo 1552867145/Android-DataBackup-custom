@@ -43,6 +43,7 @@ interface IRemoteRootService {
     boolean mkdirsStrict(String path);
     boolean createSnapshotStage(String stage);
     boolean extractSnapshotStream(in ParcelFileDescriptor input, in ParcelFileDescriptor plan, String stage, String compressionType);
+    ParcelFileDescriptor verifySnapshotArchive(in ParcelFileDescriptor input, in ParcelFileDescriptor plan, String compressionType);
     boolean installSnapshotTree(String stage, String dst, in ParcelFileDescriptor manifest, boolean clean, in String[] protectedNames, int uid, int gid);
     boolean finishSnapshotInstall(String stage, boolean commit);
     PackageInfo getPackageArchiveInfo(String path);
@@ -53,6 +54,9 @@ interface IRemoteRootService {
     int getScreenOffTimeout();
     void setScreenOffTimeout(int timeout);
     void forceStopPackageAsUser(String packageName, int userId);
+    ParcelFileDescriptor beginPackageQuiescence(String packageName, int userId, IBinder owner);
+    ParcelFileDescriptor assertPackageQuiescence(String packageName, int userId);
+    ParcelFileDescriptor finishPackageQuiescence(String token);
     void setApplicationEnabledSetting(in String packageName, in int newState, int flags, int userId, String callingPackage);
     int getApplicationEnabledSetting(in String packageName, int userId);
     List<PackagePermission> getPermissions(in PackageInfo packageInfo);

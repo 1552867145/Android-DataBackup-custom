@@ -27,6 +27,14 @@ class SnapshotHashIndex private constructor(
         val EMPTY = SnapshotHashIndex(emptyMap(), emptyMap())
         private val validHash = Regex("[0-9a-f]{64}")
 
+        /** Invalidate hard-link aliases too: identity fallback must never undo an explicit rescan. */
+        fun reusableEntries(previous: List<Chain.SnapshotEntry>, forcedPaths: Set<String>): List<Chain.SnapshotEntry> {
+            if (forcedPaths.isEmpty()) return previous
+            val forcedIdentities = previous.asSequence().filter { it.path in forcedPaths && it.dev >= 0 && it.inode > 0 }
+                .map { it.dev to it.inode }.toSet()
+            return previous.filterNot { it.path in forcedPaths || (it.dev to it.inode) in forcedIdentities }
+        }
+
         // Never pass a large manifest as a Binder argument. Send only reusable regular file records.
         fun write(output: OutputStream, previous: List<Chain.SnapshotEntry>) {
             DataOutputStream(output.buffered()).use { out ->

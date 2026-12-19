@@ -44,4 +44,18 @@ class SnapshotHashIndexTest {
             assertNull(SnapshotHashIndex.read(index(bad).inputStream()).lookup(file.path, 10, 20, 3, 4, 7))
         }
     }
+
+    @Test fun forcedHashInvalidatesHardLinkIdentityFallbackOnlyForThatIdentity() {
+        val alias = file.copy(path = "alias")
+        val unrelated = file.copy(path = "huge-unrelated", inode = 55)
+        val previous = listOf(file, alias, unrelated)
+        val reusable = SnapshotHashIndex.reusableEntries(previous, setOf(file.path))
+        assertEquals(listOf(unrelated), reusable)
+        val encoded = ByteArrayOutputStream().apply { SnapshotHashIndex.write(this, reusable) }.toByteArray()
+        val index = SnapshotHashIndex.read(encoded.inputStream())
+        assertNull(index.lookup(file.path, 10, 20, 3, 4, 7))
+        assertNull(index.lookup(alias.path, 10, 20, 3, 4, 7))
+        assertEquals(file.contentSha256, index.lookup(unrelated.path, 10, 20, 3, 55, 7))
+        assertTrue(previous === SnapshotHashIndex.reusableEntries(previous, emptySet()))
+    }
 }

@@ -11,6 +11,7 @@ import com.xayah.core.datastore.readPreserveBackups
 import com.xayah.core.datastore.readResetBackupList
 import com.xayah.core.datastore.saveLastBackupTime
 import com.xayah.core.model.DataType
+import com.xayah.core.model.KillAppOption
 import com.xayah.core.model.OpType
 import com.xayah.core.model.OperationState
 import com.xayah.core.model.ProcessingInfoType
@@ -33,6 +34,9 @@ import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.command.PreparationUtil
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 internal abstract class AbstractBackupService : AbstractPackagesService() {
     override suspend fun onInitializingPreprocessingEntities(entities: MutableList<ProcessingInfoEntity>) {
@@ -272,128 +276,161 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                 log { "Current package: ${pkg.packageEntity}" }
 
                 val metrics = startPackageMetrics()
-                killApp(killAppOption, pkg)
-
-                pkg.update(state = OperationState.PROCESSING)
-                // BACKUP 实体 preserveId 恒为 0；新备份始终作为「正常版本」（preserveId=0，无盾牌）
-                val cleanP = pkg.packageEntity.copy(indexInfo = pkg.packageEntity.indexInfo.copy(preserveId = 0L))
-                // 重新查询设备上当前安装的版本，避免数据库缓存过期导致备份记录版本错误
-                val p = runCatching {
-                    val info = mContext.packageManager.getPackageInfo(cleanP.packageName, 0)
-                    cleanP.copy(
-                        packageInfo = cleanP.packageInfo.copy(
-                            versionName = info.versionName ?: cleanP.packageInfo.versionName,
-                            versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                info.longVersionCode
-                            } else {
-                                info.versionCode.toLong()
-                            },
-                        )
-                    )
-                }.getOrDefault(cleanP)
-                val dstDir = "${mAppsDir}/${p.archivesRelativeDir}"
-
-                // 保留历史备份 + 增量协同：
-                //  - 全部选中类型都没变 → 连归档都不做，逐类型直接命中主目录 manifest 走 SKIP
-                //  - 有变化 → 归档旧主备份，并把归档目录作为「借用来源」：未变化的类型从保护版本继承归档，只有变化的类型重打
-                //  - 云端基于远端 manifest 判定，本地暂存残留不会影响跳过判定；云端未变化类型从远端保护版本迁移回新主目录
-                val decisions = if (mIncrementalEnabled) mPackagesBackupUtil.evaluateIncremental(p, apkOnly = usePackageSnapshots) else emptyMap()
-                var remoteUnchanged = emptySet<DataType>()
-                var refDir: String? = null
-                val existingMain = if (preserveBackups) {
-                    mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, 0L, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
-                } else {
-                    null
-                }
-                if (existingMain != null) {
-                    val mainDir = resolveMainBackupDir(existingMain)
-                    if (mainDir != null && mRemoteIncremental) {
-                        remoteUnchanged = computeRemoteUnchangedTypes(p, decisions, mainDir)
-                    }
-                    val unchanged = when {
-                        mRemoteIncremental -> try {
-                            mainDir != null && allRemoteUnchanged(p, remoteUnchanged)
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "Backup preflight: ${e.message}")
-                            pkg.update(state = OperationState.ERROR)
-                            mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
-                            return@executeAtLeast
-                        }
-                        mainDir != null -> runCatching { mPackagesBackupUtil.allTypesUnchanged(p, decisions, mainDir) }.getOrDefault(false)
-                        else -> false
-                    }
-                    if (unchanged.not()) {
-                        refDir = archiveMainBackup(existingMain)
-                        // 云端归档结果不明确时不能假设新主目录已有归档，保守回退为全量备份。
-                        if (mRemoteIncremental && refDir == null) remoteUnchanged = emptySet()
-                    }
-                    log { "Preserve: allTypesUnchanged=$unchanged, reuse source=$refDir" }
-                } else if (mRemoteIncremental) {
-                    val mainDir = resolveCurrentRemoteMainDir(p)
-                    if (mainDir != null) {
-                        remoteUnchanged = computeRemoteUnchangedTypes(p, decisions, mainDir)
-                    }
-                }
-                val ctx = if (mIncrementalEnabled) {
-                    buildIncrementalContext(decisions = decisions, refDir = refDir, remoteUnchanged = remoteUnchanged)
-                } else {
-                    IncrementalContext.DISABLED
-                }
-
-                var restoreEntity = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, p.preserveId, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
-                mRootService.mkdirs(dstDir)
-                if (onAppDirCreated(archivesRelativeDir = resolveArchiveRelativeDir(p))) {
-                    backup(type = DataType.PACKAGE_APK, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                    backup(type = DataType.PACKAGE_USER, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                    backup(type = DataType.PACKAGE_USER_DE, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                    backup(type = DataType.PACKAGE_DATA, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                    backup(type = DataType.PACKAGE_OBB, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                    backup(type = DataType.PACKAGE_MEDIA, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                    mPackagesBackupUtil.backupPermissions(p = p)
-                    mPackagesBackupUtil.backupSsaid(p = p)
-
-                    if (pkg.isSuccess) {
-                        // Save config
-                        p.extraInfo.lastBackupTime = DateUtil.getTimestamp()
-                        val id = restoreEntity?.id ?: 0
-                        restoreEntity = p.copy(
-                            id = id,
-                            indexInfo = p.indexInfo.copy(opType = OpType.RESTORE, cloud = mTaskEntity.cloud, backupDir = mTaskEntity.backupDir),
-                            extraInfo = p.extraInfo.copy(activated = false)
-                        )
-                        val configDst = PathUtil.getPackageRestoreConfigDst(dstDir = dstDir)
-                        val saved = runCatchingOnService {
-                            check(mRootService.writeJson(data = restoreEntity, dst = configDst).isSuccess)
-                            check(onConfigSaved(path = configDst, archivesRelativeDir = resolveArchiveRelativeDir(p), p = p))
-                        }
-                        if (!saved) {
-                            pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "Failed to save backup config")
-                            pkg.update(state = OperationState.ERROR)
-                            mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
-                            return@executeAtLeast
-                        }
-                        mPackageDao.upsert(restoreEntity)
-                        mPackageDao.upsert(cleanP)
-                        pkg.update(packageEntity = cleanP)
-                        mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
+                var quiescenceToken: String? = null
+                try {
+                    if (killAppOption == KillAppOption.DISABLED) {
+                        log { "Backup process guard disabled: package=${pkg.packageEntity.packageName} user=${pkg.packageEntity.userId}" }
                     } else {
-                        mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                        // Both enabled options now use exact-user Root stopping, PID verification and a watchdog.
+                        // Assign inside NonCancellable so cancellation cannot lose the cleanup token.
+                        withContext(NonCancellable) {
+                            val stopped = mRootService.beginPackageQuiescence(pkg.packageEntity.packageName, pkg.packageEntity.userId)
+                            quiescenceToken = stopped.token
+                            log { "Backup process guard: $stopped" }
+                        }
                     }
-                } else {
-                    pkg.update(dataType = DataType.PACKAGE_APK, state = OperationState.ERROR)
-                    pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR)
-                    pkg.update(dataType = DataType.PACKAGE_USER_DE, state = OperationState.ERROR)
-                    pkg.update(dataType = DataType.PACKAGE_DATA, state = OperationState.ERROR)
-                    pkg.update(dataType = DataType.PACKAGE_OBB, state = OperationState.ERROR)
-                    pkg.update(dataType = DataType.PACKAGE_MEDIA, state = OperationState.ERROR)
+
+                    pkg.update(state = OperationState.PROCESSING)
+                    // BACKUP 实体 preserveId 恒为 0；新备份始终作为「正常版本」（preserveId=0，无盾牌）
+                    val cleanP = pkg.packageEntity.copy(indexInfo = pkg.packageEntity.indexInfo.copy(preserveId = 0L))
+                    // 重新查询设备上当前安装的版本，避免数据库缓存过期导致备份记录版本错误
+                    val p = runCatching {
+                        val info = mContext.packageManager.getPackageInfo(cleanP.packageName, 0)
+                        cleanP.copy(
+                            packageInfo = cleanP.packageInfo.copy(
+                                versionName = info.versionName ?: cleanP.packageInfo.versionName,
+                                versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    info.longVersionCode
+                                } else {
+                                    info.versionCode.toLong()
+                                },
+                            )
+                        )
+                    }.getOrDefault(cleanP)
+                    val dstDir = "${mAppsDir}/${p.archivesRelativeDir}"
+
+                    // 保留历史备份 + 增量协同：
+                    //  - 全部选中类型都没变 → 连归档都不做，逐类型直接命中主目录 manifest 走 SKIP
+                    //  - 有变化 → 归档旧主备份，并把归档目录作为「借用来源」：未变化的类型从保护版本继承归档，只有变化的类型重打
+                    //  - 云端基于远端 manifest 判定，本地暂存残留不会影响跳过判定；云端未变化类型从远端保护版本迁移回新主目录
+                    val decisions = if (mIncrementalEnabled) mPackagesBackupUtil.evaluateIncremental(p, apkOnly = usePackageSnapshots) else emptyMap()
+                    var remoteUnchanged = emptySet<DataType>()
+                    var refDir: String? = null
+                    val existingMain = if (preserveBackups) {
+                        mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, 0L, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
+                    } else {
+                        null
+                    }
+                    if (existingMain != null) {
+                        val mainDir = resolveMainBackupDir(existingMain)
+                        if (mainDir != null && mRemoteIncremental) {
+                            remoteUnchanged = computeRemoteUnchangedTypes(p, decisions, mainDir)
+                        }
+                        val unchanged = when {
+                            mRemoteIncremental -> try {
+                                mainDir != null && allRemoteUnchanged(p, remoteUnchanged)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "Backup preflight: ${e.message}")
+                                pkg.update(state = OperationState.ERROR)
+                                mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                                return@executeAtLeast
+                            }
+                            mainDir != null -> runCatching { mPackagesBackupUtil.allTypesUnchanged(p, decisions, mainDir) }.getOrDefault(false)
+                            else -> false
+                        }
+                        if (unchanged.not()) {
+                            refDir = archiveMainBackup(existingMain)
+                            // 云端归档结果不明确时不能假设新主目录已有归档，保守回退为全量备份。
+                            if (mRemoteIncremental && refDir == null) remoteUnchanged = emptySet()
+                        }
+                        log { "Preserve: allTypesUnchanged=$unchanged, reuse source=$refDir" }
+                    } else if (mRemoteIncremental) {
+                        val mainDir = resolveCurrentRemoteMainDir(p)
+                        if (mainDir != null) {
+                            remoteUnchanged = computeRemoteUnchangedTypes(p, decisions, mainDir)
+                        }
+                    }
+                    val ctx = if (mIncrementalEnabled) {
+                        buildIncrementalContext(decisions = decisions, refDir = refDir, remoteUnchanged = remoteUnchanged)
+                    } else {
+                        IncrementalContext.DISABLED
+                    }
+
+                    var restoreEntity = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, p.preserveId, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
+                    mRootService.mkdirs(dstDir)
+                    if (onAppDirCreated(archivesRelativeDir = resolveArchiveRelativeDir(p))) {
+                        backup(type = DataType.PACKAGE_APK, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
+                        backup(type = DataType.PACKAGE_USER, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
+                        backup(type = DataType.PACKAGE_USER_DE, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
+                        backup(type = DataType.PACKAGE_DATA, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
+                        backup(type = DataType.PACKAGE_OBB, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
+                        backup(type = DataType.PACKAGE_MEDIA, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
+                        mPackagesBackupUtil.backupPermissions(p = p)
+                        mPackagesBackupUtil.backupSsaid(p = p)
+                        mRootService.assertPackageQuiescence(p.packageName, p.userId)
+
+                        if (pkg.isSuccess) {
+                            // Save config
+                            p.extraInfo.lastBackupTime = DateUtil.getTimestamp()
+                            val id = restoreEntity?.id ?: 0
+                            restoreEntity = p.copy(
+                                id = id,
+                                indexInfo = p.indexInfo.copy(opType = OpType.RESTORE, cloud = mTaskEntity.cloud, backupDir = mTaskEntity.backupDir),
+                                extraInfo = p.extraInfo.copy(activated = false)
+                            )
+                            val configDst = PathUtil.getPackageRestoreConfigDst(dstDir = dstDir)
+                            val saved = runCatchingOnService {
+                                check(mRootService.writeJson(data = restoreEntity, dst = configDst).isSuccess)
+                                check(onConfigSaved(path = configDst, archivesRelativeDir = resolveArchiveRelativeDir(p), p = p))
+                            }
+                            if (!saved) {
+                                pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "Failed to save backup config")
+                                pkg.update(state = OperationState.ERROR)
+                                mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                                return@executeAtLeast
+                            }
+                            mPackageDao.upsert(restoreEntity)
+                            mPackageDao.upsert(cleanP)
+                            pkg.update(packageEntity = cleanP)
+                            mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
+                        } else {
+                            mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                        }
+                    } else {
+                        pkg.update(dataType = DataType.PACKAGE_APK, state = OperationState.ERROR)
+                        pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR)
+                        pkg.update(dataType = DataType.PACKAGE_USER_DE, state = OperationState.ERROR)
+                        pkg.update(dataType = DataType.PACKAGE_DATA, state = OperationState.ERROR)
+                        pkg.update(dataType = DataType.PACKAGE_OBB, state = OperationState.ERROR)
+                        pkg.update(dataType = DataType.PACKAGE_MEDIA, state = OperationState.ERROR)
+                    }
+                    metrics?.invoke()?.let { summary ->
+                        log { summary }
+                        pkg.update(dataType = DataType.PACKAGE_USER, log = "${pkg.userInfo.log}\n$summary".trim())
+                    }
+                    pkg.update(state = if (pkg.isSuccess) OperationState.DONE else OperationState.ERROR)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    val message = "Backup process guard/package operation failed: package=${pkg.packageEntity.packageName} user=${pkg.packageEntity.userId}\n${failure.stackTraceToString()}"
+                    log { message }
+                    pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = message)
+                    pkg.update(state = OperationState.ERROR)
+                    mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                } finally {
+                    withContext(NonCancellable) {
+                        quiescenceToken?.let { token ->
+                            try {
+                                val stopped = mRootService.finishPackageQuiescence(token)
+                                log { "Backup process guard finished: $stopped" }
+                            } catch (failure: Exception) {
+                                log { "Backup process guard cleanup failed: package=${pkg.packageEntity.packageName} user=${pkg.packageEntity.userId} token=$token\n${failure.stackTraceToString()}" }
+                            }
+                        }
+                    }
                 }
-                metrics?.invoke()?.let { summary ->
-                    log { summary }
-                    pkg.update(dataType = DataType.PACKAGE_USER, log = "${pkg.userInfo.log}\n$summary".trim())
-                }
-                pkg.update(state = if (pkg.isSuccess) OperationState.DONE else OperationState.ERROR)
             }
             mTaskEntity.update(processingIndex = mTaskEntity.processingIndex + 1)
         }
