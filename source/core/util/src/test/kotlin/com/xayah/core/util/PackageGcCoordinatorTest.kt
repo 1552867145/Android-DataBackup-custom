@@ -102,6 +102,39 @@ class PackageGcCoordinatorTest {
         fun state() = PackageGcCoordinator.parseState(store.data.getValue("$root/maintenance/gc-state.json").toString(Charsets.UTF_8))
     }
 
+    @Test fun hiddenPendingHeadRecordAbortsGcBeforeAnyDelete() {
+        val f = Fixture()
+        val pending = "${f.root}/${SnapshotHeadPublicationGuard.RECOVERY_FILE_NAME}"
+        f.store.put(pending, "interrupted or malformed record")
+        f.store.listingHook = { _, _, entries -> entries?.filter { it.name != SnapshotHeadPublicationGuard.RECOVERY_FILE_NAME } }
+        val plan = f.plan()
+        assertFalse(plan.complete)
+        assertTrue(plan.blockedReasons.any { "head发布恢复记录" in it })
+        assertTrue(pending in f.store.opens)
+        assertEquals("ABORTED", f.coordinator().execute(plan, f.store).status)
+        assertTrue(f.store.deletes.isEmpty())
+    }
+
+    @Test fun pendingHeadRecordAddedAfterSweepPreviewInvalidatesExecution() {
+        val f = Fixture()
+        f.quarantine()
+        f.now = 1100
+        val plan = f.plan(PackageGcCoordinator.Action.SWEEP, id = "sweep")
+        assertTrue(plan.complete)
+        f.store.put("${f.root}/${SnapshotHeadPublicationGuard.RECOVERY_FILE_NAME}", "pending")
+        val result = f.coordinator().execute(plan, f.store)
+        assertEquals("ABORTED", result.status)
+        assertTrue(f.store.deletes.isEmpty())
+        assertTrue(f.store.data.containsKey("${f.root}/objects/a/a.tar"))
+    }
+
+    @Test fun failureToProbeFixedRecoveryRecordAbortsGc() {
+        val f = Fixture()
+        f.store.readHook = { path, _ -> if (path.endsWith(SnapshotHeadPublicationGuard.RECOVERY_FILE_NAME)) throw IOException("timeout") }
+        assertFalse(f.plan().complete)
+        assertTrue(f.store.deletes.isEmpty())
+    }
+
     @Test fun logicalHeadReleasesOldBaseOnlyAfterRetirement() { val f = Fixture(); val p = f.plan(); assertTrue(p.blockedReasons.toString(), p.complete); assertEquals(setOf("s0"), p.retirementSnapshotIds); assertEquals(listOf("a"), p.quarantine.map { it.objectId }); assertEquals(setOf("b"), p.retainedObjects.map { it.objectId }.toSet()) }
     @Test fun unconfiguredRetentionKeepsHistoryAndNeverDeletes() { val f = Fixture(); val before = f.store.data.mapValues { it.value.copyOf() }; val p = f.plan(request = f.request(n = null)); assertTrue(p.complete); assertTrue(p.quarantine.isEmpty()); assertTrue(p.retirementSnapshotIds.isEmpty()); assertTrue(f.store.writes.isEmpty()); assertTrue(f.store.deletes.isEmpty()); assertEquals(before.keys, f.store.data.keys) }
     @Test fun multipleSnapshotsSharingObjectKeepIt() { val f = Fixture(); val p = f.plan(request = f.request(n = 2)); assertTrue(p.complete); assertTrue(p.quarantine.isEmpty()); assertTrue(p.retainedObjects.single { it.objectId == "a" }.referencedBy.contains("s0")) }

@@ -61,6 +61,7 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
         }
         fun text(path: String, size: Long, limit: Long = r.maxManifestBytes) = metadata(path, size, limit) { it.readText() }
         val rootEntries = list(root, true).orEmpty()
+        SnapshotHeadPublicationGuard.requireSettled(store, "$root/${FileSnapshotChainUtil.HEAD_FILE_NAME}")
         val maintenance = list("$root/maintenance", rootEntries.any { it.name == "maintenance" }).orEmpty()
         require(maintenance.all { !it.isDirectory && (it.name == "catalog.json" || it.name == "gc-state.json" || it.name.matches(Regex("gc-[A-Za-z0-9._-]{1,128}[.]json")) || it.name.startsWith("rebase-") && it.name.endsWith(".json")) }) { "未知维护记录，完整图中止" }
         val stateEntry = maintenance.singleOrNull { it.name == "gc-state.json" }
@@ -144,6 +145,7 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
         require(allIds.isNotEmpty()) { "清单为空，无法证明归属" }
         val heads = mutableListOf<Head>()
         fun head(path: String, entry: SnapshotRemoteStore.RemoteEntry, versionDir: String? = null) {
+            SnapshotHeadPublicationGuard.requireSettled(store, path)
             require(!entry.isDirectory)
             val j = metadata(path, entry.size, 4L * 1024 * 1024, PackageMaintenanceManifestReader::json)
             require(j.keySet().all { it in setOf("schemaVersion", "snapshots", "representations") })
@@ -187,6 +189,7 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
                 val dir = "$appDir/${version.name}"
                 versionDirs += dir
                 val entries = list(dir, true).orEmpty()
+                SnapshotHeadPublicationGuard.requireSettled(store, "$dir/${FileSnapshotChainUtil.HEAD_FILE_NAME}")
                 entries.singleOrNull { it.name == "package_restore_config.json" }?.let { config ->
                     require(!config.isDirectory)
                     val j = metadata("$dir/${config.name}", config.size, 4L * 1024 * 1024, PackageMaintenanceManifestReader::json)
@@ -297,6 +300,7 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
             require(observations.getValue(o.path).hash == o.hash) { "同大小清单/head/维护记录内容变化：${o.path}" }
         }
         val structuralMetadata = observations.filterKeys { !it.substringAfterLast('/').startsWith("gc-") }.toSortedMap()
+        heads.forEach { SnapshotHeadPublicationGuard.requireSettled(store, it.path) }
         val structuralLists = listings.mapValues { (path, entries) ->
             if (path == root) entries?.filter { it.name != "maintenance" }
             else if (path == "$root/maintenance") entries.orEmpty().filter { !it.name.startsWith("gc-") }

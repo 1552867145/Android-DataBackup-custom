@@ -12,6 +12,7 @@ import com.xayah.core.network.io.CountingOutputStreamImpl
 import com.xayah.core.network.util.getExtraEntity
 import com.xayah.core.rootservice.parcelables.PathParcelable
 import com.xayah.core.util.GsonUtil
+import com.xayah.core.util.FileSnapshotChainUtil
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.SnapshotRemoteStore
@@ -43,7 +44,6 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.StringReader
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -683,6 +683,9 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
 
     override fun readTextStrict(path: String): String? {
         val normalized = normalizedRemotePath(path)
+        if (normalized.substringAfterLast('/') == FileSnapshotChainUtil.HEAD_FILE_NAME) {
+            return headPublisher().read(normalized)
+        }
         val request = davRequest(path = normalized, method = "GET")
         val response = requireHttpClient().newCall(request).execute()
         if (response.code == 404) {
@@ -697,6 +700,9 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
 
     override fun openInputStreamStrict(path: String): InputStream? {
         val normalized = normalizedRemotePath(path)
+        if (normalized.substringAfterLast('/') == FileSnapshotChainUtil.HEAD_FILE_NAME) {
+            return headPublisher().read(normalized)?.byteInputStream(Charsets.UTF_8)
+        }
         val request = davRequest(path = normalized, method = "GET")
         val response = requireHttpClient().newCall(request).execute()
         if (response.code == 404) {
@@ -747,30 +753,17 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
 
     override fun replaceTextStrict(path: String, text: String) {
         val normalized = normalizedRemotePath(path)
-        val parent = parentRemotePath(normalized)
-        mkdirsStrict(parent)
-        val name = normalized.substringAfterLast('/')
-        val tempName = ".$name.tmp-${UUID.randomUUID()}"
-        val tempPath = if (parent.isEmpty()) tempName else "$parent/$tempName"
-        writeNewTextStrict(tempPath, text)
-        val destinationUrl = getPath(normalized)
-        val request = davRequest(
-            path = tempPath,
-            method = "MOVE",
-            headers = mapOf(
-                "Destination" to destinationUrl,
-                "Overwrite" to "T",
-            ),
-        )
-        try {
-            requireHttpClient().newCall(request).execute().use { response ->
-                if (!response.isSuccessful) throw httpFailure("MOVE", "$tempPath -> $normalized", response)
-            }
-        } catch (e: IOException) {
-            runCatching { deleteFileStrict(tempPath) }
-            throw e
-        }
+        mkdirsStrict(parentRemotePath(normalized))
+        headPublisher().replace(normalized, text)
     }
+
+    private fun headPublisher() = WebDavTextPublisher(
+        http = requireHttpClient().newBuilder().followRedirects(false).followSslRedirects(false).build(),
+        url = { getPath(it).toHttpUrl() },
+        authorization = authorizationHeader(),
+        isValidHead = { FileSnapshotChainUtil.parseHead(it) != null },
+        report = { message -> log { message } },
+    )
 
     override fun deleteFileStrict(path: String) {
         val normalized = normalizedRemotePath(path)

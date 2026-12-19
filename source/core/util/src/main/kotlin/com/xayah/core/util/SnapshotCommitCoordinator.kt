@@ -429,14 +429,44 @@ class SnapshotCommitCoordinator(
         val headValidation = FileSnapshotChainUtil.validateHead(newHead)
         if (!headValidation.ok) throw SnapshotStoreException("Invalid head: ${headValidation.errors.joinToString("; ")}")
         onProgress("Publishing snapshot head")
-        store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(newHead))
-        val headReadBack = readHead()
-            ?: throw SnapshotStoreException("Head missing after write: ${headPath()}")
-        if (headReadBack != newHead) {
-            throw SnapshotStoreException("Head read-back mismatch for dataType=${manifest.dataType}")
+        try {
+            store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(newHead))
+            val headReadBack = readHead()
+                ?: throw SnapshotStoreException("Head missing after write: ${headPath()}")
+            if (headReadBack != newHead) {
+                throw SnapshotStoreException("Head read-back mismatch for dataType=${manifest.dataType}")
+            }
+        } catch (failure: Exception) {
+            try {
+                rollbackHeadIfSafe(newHead, oldHead, onProgress)
+            } catch (rollback: Exception) {
+                failure.addSuppressed(rollback)
+                onProgress("Head rollback deferred: ${rollback.message}; old objects/manifests remain available")
+            }
+            throw failure
         }
         onProgress("Committed head -> ${manifest.snapshotId}")
         newHead
+    }
+
+    /** Never undo another valid publication while compensating for a failed local verification. */
+    internal fun rollbackHeadIfSafe(
+        attempted: FileSnapshotChainUtil.SnapshotHead,
+        previous: FileSnapshotChainUtil.SnapshotHead?,
+        onProgress: (String) -> Unit,
+    ) {
+        val actualText = store.readTextStrict(headPath())
+        val actual = actualText?.let(FileSnapshotChainUtil::parseHead)
+        if (actual == previous && (actualText == null || actual != null)) return
+        if (actual != null && actual != attempted) {
+            throw SnapshotStoreException("Head changed to another valid publication; refusing rollback: ${headPath()}")
+        }
+        if (previous == null) {
+            throw SnapshotStoreException("No previous head; preserve new metadata and publisher recovery record: ${headPath()}")
+        }
+        store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(previous))
+        if (readHead() != previous) throw SnapshotStoreException("Rollback head read-back mismatch: ${headPath()}")
+        onProgress("Rolled back head; previous snapshots=${previous.snapshots.size}; no object/manifest deletion")
     }
 
     internal fun uploadObject(

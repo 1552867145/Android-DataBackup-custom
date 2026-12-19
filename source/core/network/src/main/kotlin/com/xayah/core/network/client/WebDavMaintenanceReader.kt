@@ -131,7 +131,8 @@ internal class WebDavMaintenanceScope(remote: String) {
         val parts = relative(path)
         val packages = parts.size >= 5 && parts.take(2) == listOf(".databackup", "packages") &&
             packageName.matches(parts[2]) && userId.matches(parts[3]) && parts[3].toIntOrNull() != null
-        val packageHead = packages && parts.size == 5 && parts[4] == ".incremental-head.json"
+        val packageHead = packages && parts.size == 5 && parts[4] in setOf(".incremental-head.json",
+            com.xayah.core.util.SnapshotHeadPublicationGuard.RECOVERY_FILE_NAME)
         val snapshot = packages && parts.size == 6 && parts[4] == "snapshots" &&
             parts[5].endsWith(".json") && objectId.matches(parts[5].removeSuffix(".json"))
         val maintenance = packages && parts.size == 6 && parts[4] == "maintenance" &&
@@ -144,7 +145,8 @@ internal class WebDavMaintenanceScope(remote: String) {
         val isolation = parts.size == 2 && parts[0] == ".databackup" && parts[1] in setOf("isolation.json", "gc-isolation.json")
         // Legacy app directories can contain a display-label prefix before the package name.
         val appMetadata = parts.size == 4 && parts[0] == "apps" && version.matches(parts[2]) &&
-            parts[3] in setOf(".incremental-head.json", "package_restore_config.json")
+            parts[3] in setOf(".incremental-head.json", "package_restore_config.json",
+                com.xayah.core.util.SnapshotHeadPublicationGuard.RECOVERY_FILE_NAME)
         if (!(packageHead || snapshot || maintenance || representation || member || isolation || appMetadata)) {
             throw IOException("Maintenance GET is restricted to packages metadata; object GET is forbidden: $path")
         }

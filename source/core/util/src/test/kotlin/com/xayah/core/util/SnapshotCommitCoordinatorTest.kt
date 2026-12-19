@@ -21,6 +21,7 @@ class SnapshotCommitCoordinatorTest {
         val ops = mutableListOf<String>()
         val reads = mutableListOf<String>()
         var failOn: ((String) -> Boolean)? = null
+        var afterReplace: ((String, String) -> Unit)? = null
 
         private fun norm(path: String) = path.trimEnd('/')
         private fun parent(path: String): String {
@@ -64,6 +65,7 @@ class SnapshotCommitCoordinatorTest {
             check("replace:$p")
             mkdirsStrict(parent(p))
             files[p] = text.toByteArray(Charsets.UTF_8)
+            afterReplace?.invoke(p, text)
         }
         override fun deleteFileStrict(path: String) {
             check("delete:$path")
@@ -84,6 +86,35 @@ class SnapshotCommitCoordinatorTest {
             }
             ops += "mkdir:${norm(dir)}"
         }
+    }
+
+    @Test fun failedHeadReadbackRestoresOldHeadWithoutDeletingEitherChain() {
+        val store = FakeStore()
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val file = tempFile("old.tar", "old")
+        val base = obj("old", file.name, file.name to file)
+        val previous = manifest("s0", base)
+        coordinator.commit(previous, mapOf(base.objectId to SnapshotCommitCoordinator.UploadObject(base, mapOf(file.name to file), base.md5)))
+        val oldHead = coordinator.readHead()
+        store.afterReplace = { path, text -> if (text.contains("s1")) store.files[path] = "{}".toByteArray() }
+        val next = manifest("s1", base, listOf(FileSnapshotChainUtil.DeltaStep(1)), "s0").copy(ancestorIds = listOf("s0"))
+        assertTrue(runCatching { coordinator.commit(next, emptyMap(), previous = previous) }.isFailure)
+        assertEquals(oldHead, coordinator.readHead())
+        assertNotNull(coordinator.readManifest("s1"))
+        assertEquals(file.length(), coordinator.verifyHistory())
+        assertTrue(store.ops.none { it.startsWith("delete") })
+    }
+
+    @Test fun compensationNeverOverwritesAnUnrelatedValidHead() {
+        val store = FakeStore()
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val previous = FileSnapshotChainUtil.SnapshotHead(snapshots = mapOf("user" to "s0"))
+        val attempted = previous.copy(snapshots = mapOf("user" to "s1"))
+        val thirdParty = previous.copy(snapshots = mapOf("user" to "s2"))
+        store.files[coordinator.headPath()] = FileSnapshotChainUtil.serializeHead(thirdParty).toByteArray()
+        assertTrue(runCatching { coordinator.rollbackHeadIfSafe(attempted, previous) {} }.isFailure)
+        assertEquals(thirdParty, coordinator.readHead())
+        assertTrue(store.ops.none { it.startsWith("replace:") || it.startsWith("delete") })
     }
 
     private fun md5Of(vararg files: File): String {

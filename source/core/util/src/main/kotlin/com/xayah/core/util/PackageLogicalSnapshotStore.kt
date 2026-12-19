@@ -168,8 +168,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             verifyBackupMetadata(manifest)
         } catch (failure: Exception) {
             try {
-                store.replaceTextStrict(legacy.headPath(), Chain.serializeHead(expectedHead))
-                if (legacy.readHead() != expectedHead) throw SnapshotStoreException("Rollback head read-back mismatch")
+                legacy.rollbackHeadIfSafe(newHead, expectedHead, onProgress)
                 onProgress("Rolled back logical head after ${failure.message}")
             } catch (rollback: Exception) {
                 failure.addSuppressed(rollback)

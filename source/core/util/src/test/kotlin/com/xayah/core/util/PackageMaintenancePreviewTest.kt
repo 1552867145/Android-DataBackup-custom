@@ -142,6 +142,23 @@ class PackageMaintenancePreviewTest {
         )
     }
 
+    @Test fun pendingHeadRecordBlocksPreviewEvenWhenBothRefreshListingsOmitIt() {
+        val f = Fixture()
+        val obj = object0("old")
+        f.addObject(obj)
+        f.addManifest(manifest("s0", obj))
+        f.head("user" to "s0")
+        val pendingPath = SnapshotHeadPublicationGuard.recoveryPath(f.headPath)
+        f.store.put(pendingPath, "malformed or interrupted recovery record")
+        f.store.listing = { _, _, entries -> entries?.filter { it.name != SnapshotHeadPublicationGuard.RECOVERY_FILE_NAME } }
+        val before = f.store.state()
+        val plan = f.preview(capability = PackageMaintenancePreview.Capability.VERIFIED)
+        assertFalse(plan.complete)
+        assertTrue(plan.blockedReasons.any { it.contains("head发布恢复记录") })
+        assertTrue(f.store.opens.contains(pendingPath))
+        assertEquals(before, f.store.state())
+    }
+
     private fun object0(id: String, size: Long = 10L, md5: String = "a".repeat(32)) = FileSnapshotChainUtil.SnapshotObject(
         objectId = id,
         archiveName = "$id.tar",

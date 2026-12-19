@@ -126,6 +126,7 @@ class PackageMaintenancePreview(
             return entries
         }
         val rootEntries = list(root, true).orEmpty()
+        SnapshotHeadPublicationGuard.requireSettled(store, "$root/${FileSnapshotChainUtil.HEAD_FILE_NAME}")
         val snapshotDir = "$root/snapshots"
         val manifestEntries = list(snapshotDir, true).orEmpty()
         require(manifestEntries.size <= r.maxSnapshots) { "清单超过资源限制" }
@@ -239,6 +240,7 @@ class PackageMaintenancePreview(
         val logicalById = logical.values.groupBy { it.snapshotId }
         val allIds = snapshots.keys + logicalById.keys
         fun head(path: String, size: Long, pin: Boolean = false) {
+            SnapshotHeadPublicationGuard.requireSettled(store, path)
             val read = metadata(path, size, 4L * 1024 * 1024, budget, PackageMaintenanceManifestReader::json)
             require(read.first.keySet().all { it in setOf("schemaVersion", "snapshots", "representations") }) { "未知head字段/格式：$path" }
             val parsed = FileSnapshotChainUtil.parseHead(read.first.toString()) ?: error("损坏head：$path")
@@ -310,6 +312,7 @@ class PackageMaintenancePreview(
                 val dir = "$appDir/$name"
                 versionDirs += dir
                 val entries = list(dir, true).orEmpty()
+                SnapshotHeadPublicationGuard.requireSettled(store, "$dir/${FileSnapshotChainUtil.HEAD_FILE_NAME}")
                 val config = entries.firstOrNull { it.name == "package_restore_config.json" }
                 if (config != null) {
                     require(!config.isDirectory)
@@ -401,6 +404,7 @@ class PackageMaintenancePreview(
             require(canonicalListing(store.listDirectory(path, true)) == previous) { "两次Refresh列表不一致：$path" }
         }
         heads.forEach { h ->
+            SnapshotHeadPublicationGuard.requireSettled(store, h.path)
             val size = listings[h.path.substringBeforeLast('/')]?.firstOrNull { it.name == h.path.substringAfterLast('/') }?.size ?: error("head未登记在目录")
             require(metadata(h.path, size, 4L * 1024 * 1024, budget, PackageMaintenanceManifestReader::json).second == h.digest) { "预览中head变化：${h.path}" }
         }
