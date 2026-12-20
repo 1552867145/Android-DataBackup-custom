@@ -255,9 +255,15 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         stage = "rescan-source-forced-${forced.size}"
                         // This index was computed during this operation. Reuse its other hashes even
                         // when the initial strict scan option was enabled; archive verification remains strict.
-                        requireNotNull(scan(src, type, current, false, stats, forced)) {
+                        val next = requireNotNull(scan(src, type, current, false, stats, forced)) {
                             "Snapshot source disappeared during retry: source=$src type=${type.type} forcedPaths=$forced"
-                        }.also { ownedScans.add(it); PackageSnapshotPlan.validateTree(it, PackagesSnapshotRules.forType(type)) }
+                        }
+                        // H12: release superseded scan indices immediately instead of accumulating across retries.
+                        ownedScans.forEach { old -> if (old !== next) root.releaseSnapshotScan(old) }
+                        ownedScans.clear()
+                        ownedScans.add(next)
+                        PackageSnapshotPlan.validateTree(next, PackagesSnapshotRules.forType(type))
+                        next
                     },
                     onRetry = { event ->
                         val text = "Snapshot retry package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id " +
@@ -285,12 +291,17 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 val uploadedBytes = upload?.`object`?.totalSize ?: 0L
                 val uploads = if (upload == null) emptyMap() else mapOf(upload.`object`.objectId to upload)
                 if (useLogical) {
-                    val catalog = upload?.let { uploaded -> Logical.MemberCatalog(objectId = uploaded.`object`.objectId,
-                        members = finalPlan.files.map {
-                            SnapshotTar.Member(it.path, it.size, requireNotNull(it.contentSha256) {
-                                "Logical payload SHA256 missing path=${it.path} type=${it.type} size=${it.size} source=$src"
-                            }, null)
-                        }) }
+                    val catalog = upload?.let { uploaded ->
+                        val lazyMembers = object : AbstractList<SnapshotTar.Member>() {
+                            override val size: Int get() = finalPlan.files.size
+                            override fun get(index: Int): SnapshotTar.Member = finalPlan.files[index].let {
+                                SnapshotTar.Member(it.path, it.size, requireNotNull(it.contentSha256) {
+                                    "Logical payload SHA256 missing path=${it.path} type=${it.type} size=${it.size} source=$src"
+                                }, null)
+                            }
+                        }
+                        Logical.MemberCatalog(objectId = uploaded.`object`.objectId, members = lazyMembers)
+                    }
                     stage = "build-v2-manifest"
                     val build = Logical.advance(requireNotNull(logical), finalEntries, id, UUID.randomUUID().toString(),
                         System.currentTimeMillis(), upload?.`object`, catalog)

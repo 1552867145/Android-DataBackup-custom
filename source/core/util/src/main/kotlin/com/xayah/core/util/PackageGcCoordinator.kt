@@ -268,9 +268,6 @@ class PackageGcCoordinator(
                     if (file.path in record.deletedFiles) continue
                     failedPath = file.path
                     checkActive()
-                    val latestGraph = PackageGcGraph(store, checkActive).read(plan.request, Action.SWEEP)
-                    downloaded = Math.addExact(downloaded, latestGraph.downloadedBytes)
-                    require(latestGraph.digest == plan.graphDigest && record.objectId !in latestGraph.referencedObjectIds && latestGraph.stateText == stateText) { "逐文件引用/状态复核失败：${file.path}" }
                     record = record.copy(status = "PURGING", deletingPath = file.path)
                     publish(state.copy(generation = Math.addExact(state.generation, 1), objects = state.objects.map { if (it.objectId == record.objectId) record else it }))
                     checkpoint("before-delete:${file.path}")

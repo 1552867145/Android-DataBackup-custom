@@ -145,9 +145,20 @@ object FileSnapshotChainUtil {
     fun metadataFingerprint(entry: SnapshotEntry): String =
         "${entry.mode}|${entry.uid}|${entry.gid}|${entry.mtime}"
 
+    private fun isSortedByPath(entries: List<SnapshotEntry>): Boolean {
+        for (i in 1 until entries.size) {
+            if (entries[i - 1].path > entries[i].path) return false
+        }
+        return true
+    }
+
+    /**
+     * 两路归并 diff：当 [previous] 与 [current] 已按路径升序排列时（扫描结果与规范清单均满足），
+     * 零 HashMap、零全量交集副本，直接双指针线性扫描，避免 81 万文件量级下 OOM。
+     */
     fun diff(previous: List<SnapshotEntry>, current: List<SnapshotEntry>): SnapshotDiff {
-        val old = previous.associateBy { it.path }
-        val now = current.associateBy { it.path }
+        val sortedPrev = if (isSortedByPath(previous)) previous else previous.sortedBy { it.path }
+        val sortedCurr = if (isSortedByPath(current)) current else current.sortedBy { it.path }
 
         val packed = mutableListOf<SnapshotEntry>()
         val moves = mutableListOf<SnapshotMove>()
@@ -160,31 +171,54 @@ object FileSnapshotChainUtil {
         val renamedTo = mutableListOf<String>()
         val unchanged = mutableListOf<String>()
 
-        // 1) 同路径比较：内容变化才打包；只改 mode/uid/gid/mtime 只更新 entries。
-        now.keys.intersect(old.keys).sorted().forEach { path ->
-            val a = old.getValue(path)
-            val b = now.getValue(path)
-            if (a.type != b.type) {
-                // 同路径类型改变必须先删除旧节点，再恢复新节点，避免 tar 解包冲突。
-                tombstones += path
-                deleted += path
-                changed += path
-                if (b.type == EntryType.DIR) newDirs += path else packed += b
-                return@forEach
+        val missingOld = mutableListOf<SnapshotEntry>()
+        val newPaths = mutableListOf<SnapshotEntry>()
+
+        // 1) 双指针归并同路径比较：内容变化才打包；只改 mode/uid/gid/mtime 只更新 entries。
+        var i = 0
+        var j = 0
+        while (i < sortedPrev.size && j < sortedCurr.size) {
+            val a = sortedPrev[i]
+            val b = sortedCurr[j]
+            val cmp = a.path.compareTo(b.path)
+            when {
+                cmp < 0 -> {
+                    missingOld += a
+                    i++
+                }
+                cmp > 0 -> {
+                    newPaths += b
+                    j++
+                }
+                else -> {
+                    val path = a.path
+                    if (a.type != b.type) {
+                        // 同路径类型改变必须先删除旧节点，再恢复新节点，避免 tar 解包冲突。
+                        tombstones += path
+                        deleted += path
+                        changed += path
+                        if (b.type == EntryType.DIR) newDirs += path else packed += b
+                    } else if (contentFingerprint(a) != contentFingerprint(b)) {
+                        changed += path
+                        if (b.type != EntryType.DIR) packed += b
+                    } else if (metadataFingerprint(a) != metadataFingerprint(b)) {
+                        metadataOnly += path
+                    } else {
+                        unchanged += path
+                    }
+                    i++
+                    j++
+                }
             }
-            if (contentFingerprint(a) != contentFingerprint(b)) {
-                changed += path
-                if (b.type != EntryType.DIR) packed += b
-            } else if (metadataFingerprint(a) != metadataFingerprint(b)) {
-                metadataOnly += path
-            } else {
-                unchanged += path
-            }
+        }
+        while (i < sortedPrev.size) {
+            missingOld += sortedPrev[i++]
+        }
+        while (j < sortedCurr.size) {
+            newPaths += sortedCurr[j++]
         }
 
         // 2) 改名：仅使用 dev+inode 且一一对应，避免硬链接/未知 inode 误判。
-        val missingOld = old.values.filter { it.path !in now }.sortedBy { it.path }
-        val newPaths = now.values.filter { it.path !in old }.sortedBy { it.path }
         val oldByInode = missingOld.filter { it.hasIdentity() }.groupBy { it.identityKey() }
         val newByInode = newPaths.filter { it.hasIdentity() }.groupBy { it.identityKey() }
         val pairedOld = mutableSetOf<String>()

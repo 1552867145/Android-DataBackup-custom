@@ -138,28 +138,55 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             onProgress("Verified catalog ${ref.path} bytes=${ref.size}")
         }
         // The model ensures exact source coverage. New member hashes are checked before publication.
-        val entries = manifest.entries.associateBy { it.path }
+        // Avoid materializing an 810k-entry HashMap; manifest.entries is sorted by path.
+        val sortedEntries = manifest.entries
         manifest.sources.filter { it.objectId in newIds }.forEach { source ->
             val catalog = build.memberCatalogs.getValue(source.objectId)
             if (source.memberIndex !in catalog.members.indices) throw SnapshotStoreException("New source index mismatch: ${source.path}")
             val member = catalog.members[source.memberIndex]
-            val entry = entries.getValue(source.path)
+            val idx = sortedEntries.binarySearchBy(source.path) { it.path }
+            if (idx < 0) throw SnapshotStoreException("New source missing in entries: ${source.path}")
+            val entry = sortedEntries[idx]
             if (member.size != entry.size || member.sha256 != entry.contentSha256) throw SnapshotStoreException("New source content mismatch: ${source.path}")
         }
-        val text = Logical.serializeManifest(manifest)
         val path = representationPath(manifest.representationId)
+        val digest = MessageDigest.getInstance("SHA-256")
+        var manifestBytes = 0L
         if (store.existsStrict(path)) {
             val existing = store.openInputStreamStrict(path)?.use { strictReader(it).use(Logical::readManifest) }
             if (existing != manifest) throw SnapshotStoreException("Immutable representation already exists: $path")
-        } else store.writeNewTextStrict(path, text)
-        val checksum = checksumText(sha256(text), manifest.representationId)
+            Logical.writeManifest(manifest, object : java.io.Writer() {
+                override fun write(cbuf: CharArray, off: Int, len: Int) {
+                    val bytes = String(cbuf, off, len).toByteArray(Charsets.UTF_8)
+                    digest.update(bytes)
+                    manifestBytes += bytes.size
+                }
+                override fun flush() = Unit
+                override fun close() = Unit
+            })
+        } else {
+            store.writeNewTextStreamStrict(path) { target ->
+                Logical.writeManifest(manifest, object : java.io.Writer() {
+                    override fun write(cbuf: CharArray, off: Int, len: Int) {
+                        target.write(cbuf, off, len)
+                        val bytes = String(cbuf, off, len).toByteArray(Charsets.UTF_8)
+                        digest.update(bytes)
+                        manifestBytes += bytes.size
+                    }
+                    override fun flush() = target.flush()
+                    override fun close() = target.flush()
+                })
+            }
+        }
+        val manifestSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+        val checksum = checksumText(manifestSha256, manifest.representationId)
         val checksumPath = checksumPath(manifest.representationId)
         if (store.existsStrict(checksumPath)) {
             if (store.readTextStrict(checksumPath) != checksum) throw SnapshotStoreException("Immutable checksum already differs: $checksumPath")
         } else store.writeNewTextStrict(checksumPath, checksum)
         if (readRepresentation(manifest.representationId) != manifest) throw SnapshotStoreException("Representation read-back mismatch: $path")
         verifyBackupMetadata(manifest)
-        onProgress("Verified representation ${manifest.representationId} bytes=${text.toByteArray(Charsets.UTF_8).size}")
+        onProgress("Verified representation ${manifest.representationId} bytes=$manifestBytes")
         if (legacy.readHead() != expectedHead) throw SnapshotStoreException("Snapshot head changed before publication")
         if (!publishHead) {
             onProgress("Staged logical snapshot ${manifest.snapshotId} representation=${manifest.representationId} for batch head publication")
