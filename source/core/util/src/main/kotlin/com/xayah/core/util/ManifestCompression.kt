@@ -46,18 +46,23 @@ object ManifestCompression {
         val pushback = PushbackInputStream(input, ZSTD_MAGIC.size)
         val header = ByteArray(ZSTD_MAGIC.size)
         var read = 0
-        while (read < header.size) {
-            val n = pushback.read(header, read, header.size - read)
-            if (n <= 0) break
-            read += n
-        }
-        if (read > 0) {
-            pushback.unread(header, 0, read)
-        }
-        return if (isZstdMagic(header, read)) {
-            ZstdInputStream(pushback)
-        } else {
-            pushback
+        try {
+            while (read < header.size) {
+                val n = pushback.read(header, read, header.size - read)
+                if (n <= 0) break
+                read += n
+            }
+            if (read > 0) {
+                pushback.unread(header, 0, read)
+            }
+            return if (isZstdMagic(header, read)) {
+                ZstdInputStream(pushback)
+            } else {
+                pushback
+            }
+        } catch (t: Throwable) {
+            runCatching { pushback.close() }.onFailure { t.addSuppressed(it) }
+            throw t
         }
     }
 
