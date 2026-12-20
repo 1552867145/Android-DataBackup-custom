@@ -78,8 +78,8 @@ internal object WebDavMaintenanceXml {
                 requireDav(response, "response")
                 val responseChildren = children(response)
                 responseChildren.forEach { child ->
-                    if (child.namespaceURI != DAV || child.localName !in setOf("href", "status", "propstat", "responsedescription")) {
-                        throw IOException("Maintenance PROPFIND contains an unsupported response element: ${child.tagName}")
+                    if (child.namespaceURI == DAV && child.localName !in setOf("href", "status", "propstat", "responsedescription", "location", "error")) {
+                        throw IOException("Maintenance PROPFIND contains an unsupported DAV response element: ${child.tagName}")
                     }
                 }
                 val href = text(single(responseChildren, "href")).trim()
