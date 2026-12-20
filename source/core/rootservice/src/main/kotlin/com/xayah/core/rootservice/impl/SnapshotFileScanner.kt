@@ -179,11 +179,11 @@ internal class SnapshotFileScanner(
                     phase = "stat-entry"
                     visitedEntries++
                     progress()
+                    if (isPrunedDirectory(relative, pruned) || isExcludedByGlob(relative, child.name, globs)) return@children
                     if (!FileSnapshotChainUtil.isSafeRelativePath(relative)) {
                         throw IOException("Unsupported file name for snapshot: ${child.absolutePath}")
                     }
                     val stat = Os.lstat(child.absolutePath)
-                    if (isPrunedDirectory(relative, pruned) || isExcludedByGlob(relative, child.name, globs)) return@children
                     val mode = stat.st_mode and 0xFFF
                     val entry = when {
                         OsConstants.S_ISLNK(stat.st_mode) -> SnapshotEntryParcelable(relative,
