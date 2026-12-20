@@ -32,7 +32,7 @@ internal object PackageMaintenanceManifestReader {
         val header = JsonObject()
         val fields = HashSet<String>()
         val paths = HashSet<String>()
-        val directories = HashSet<String>()
+        val nonDirPaths = HashSet<String>()
         val requiredDirectories = HashSet<String>()
         var count = 0L
         var files = 0L
@@ -53,20 +53,30 @@ internal object PackageMaintenanceManifestReader {
                 val path = string(entry, "path")
                 require(FileSnapshotChainUtil.isSafeRelativePath(path) && paths.add(path)) { "Invalid/duplicate entry: $path" }
                 require(++count <= 2_000_000L) { "Too many snapshot entries" }
-                if ('/' in path) requiredDirectories.add(path.substringBeforeLast('/'))
+                var parent = path.substringBeforeLast('/', "")
+                while (parent.isNotEmpty()) {
+                    if (!requiredDirectories.add(parent)) break
+                    parent = parent.substringBeforeLast('/', "")
+                }
                 val size = integer(entry, "size")
                 val mtime = integer(entry, "mtime")
                 val mode = integer(entry, "mode")
                 require(integer(entry, "uid") in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong() &&
                     integer(entry, "gid") in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) { "Entry owner overflow: $path" }
                 val nanos = optionalInteger(entry, "mtimeNanos") ?: -1L
-                require(size >= 0 && mtime >= 0 && mode in 0..4095 && nanos in -1L..999999999L) { "Invalid entry metadata: $path" }
+                require(
+                    size >= 0 &&
+                        mtime in PackageSnapshotTreeValidation.MIN_MTIME_SECONDS..PackageSnapshotTreeValidation.MAX_MTIME_SECONDS &&
+                        mode in 0..4095 &&
+                        nanos in -1L..999999999L
+                ) { "Invalid entry metadata: $path" }
                 optionalInteger(entry, "dev"); optionalInteger(entry, "inode")
                 val hash = optionalString(entry, "contentSha256")
                 val target = optionalString(entry, "symlinkTarget")
                 when (string(entry, "type")) {
                     "FILE" -> {
                         require(hash != null && hash.matches(Regex("[a-f0-9]{64}")) && target.isNullOrEmpty()) { "Invalid FILE: $path" }
+                        nonDirPaths.add(path)
                         files++
                         bytes = Math.addExact(bytes, size)
                         // Explicit estimate of a minimal member record, not serialized v2 bytes.
@@ -74,13 +84,15 @@ internal object PackageMaintenanceManifestReader {
                     }
                     "DIR" -> {
                         require(hash == null && target.isNullOrEmpty()) { "Invalid DIR: $path" }
-                        directories.add(path)
                     }
                     "SYMLINK" -> {
-                        require(hash == null && !target.isNullOrEmpty() && !target.startsWith('/') && '\u0000' !in target) { "Invalid link: $path" }
-                        var depth = path.count { it == '/' }
-                        target.split('/').forEach { part ->
-                            when (part) { "", "." -> Unit; ".." -> require(--depth >= 0) { "Link escapes snapshot: $path" }; else -> depth++ }
+                        require(hash == null && !target.isNullOrEmpty() && '\u0000' !in target) { "Invalid link: $path" }
+                        nonDirPaths.add(path)
+                        if (!target.startsWith('/')) {
+                            var depth = path.count { it == '/' }
+                            target.split('/').forEach { part ->
+                                when (part) { "", "." -> Unit; ".." -> require(--depth >= 0) { "Link escapes snapshot: $path" }; else -> depth++ }
+                            }
                         }
                     }
                     else -> error("Unknown entry type: $path")
@@ -90,7 +102,7 @@ internal object PackageMaintenanceManifestReader {
         }
         input.endObject()
         require("entries" in fields && input.peek() == JsonToken.END_DOCUMENT) { "Incomplete/trailing manifest JSON" }
-        require(requiredDirectories.all { it in directories }) { "Missing parent directory in snapshot" }
+        require(requiredDirectories.none { it in nonDirPaths }) { "Snapshot entry is below a non-directory ancestor" }
         require(integer(header, "schemaVersion") == 1L && integer(header, "createdAt") > 0L) { "Invalid manifest version/time" }
         validateObjectFields(header.getAsJsonObject("base"))
         header.getAsJsonArray("deltaSteps").forEach { step ->

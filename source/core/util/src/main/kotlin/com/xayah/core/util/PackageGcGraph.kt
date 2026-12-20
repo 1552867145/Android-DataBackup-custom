@@ -217,7 +217,9 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
                     if (p == null) require(m.deltaSteps.isEmpty()) else require(m.dataType == p.dataType && m.compressionType == p.compressionType && m.base == p.base && m.deltaSteps.size == p.deltaSteps.size + 1 && m.deltaSteps.dropLast(1) == p.deltaSteps)
                     current = m.parentSnapshotId
                 }
-                require(snapshots.getValue(start).manifest.ancestorIds == seen.toList().drop(1).reversed()) { "v1 ancestors不一致：$start" }
+                snapshots.getValue(start).manifest.ancestorIds?.let {
+                    require(it == seen.toList().drop(1).reversed()) { "v1 ancestors不一致：$start" }
+                }
             }
             return kept
         }
