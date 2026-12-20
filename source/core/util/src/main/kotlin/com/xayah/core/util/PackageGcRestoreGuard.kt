@@ -9,7 +9,7 @@ import java.nio.charset.CodingErrorAction
 class PackageGcRestoreGuard(
     private val store: PackageMaintenanceReadStore,
     remote: String,
-    private val maxStateBytes: Int = 16 * 1024 * 1024,
+    private val maxStateBytes: Int = PackageGcCoordinator.MAX_GC_STATE_BYTES.toInt(),
 ) {
     private val remoteRoot = remote.trim('/')
     private val states = mutableMapOf<Pair<String, Int>, Result<PackageGcCoordinator.State?>>()

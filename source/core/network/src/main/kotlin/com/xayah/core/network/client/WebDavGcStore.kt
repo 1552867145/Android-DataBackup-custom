@@ -197,7 +197,7 @@ internal class WebDavGcStore(
         .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
 
     companion object {
-        private const val MAX_METADATA_BYTES = 16 * 1024 * 1024
+        private val MAX_METADATA_BYTES = com.xayah.core.util.PackageGcCoordinator.MAX_GC_STATE_BYTES.toInt()
         private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
         private val PACKAGE = Regex("[A-Za-z0-9_]+(?:[.][A-Za-z0-9_]+)*")
         private val USER = Regex("0|[1-9][0-9]*")

@@ -68,11 +68,11 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
         val maintenance = maintenanceListed.orEmpty()
         require(maintenance.all { !it.isDirectory && (it.name == "catalog.json" || it.name == PackageRemoteMaintenanceLock.LOCK_FILE_NAME || it.name == "gc-state.json" || it.name.matches(Regex("gc-[A-Za-z0-9._-]{1,128}[.]json")) || it.name.startsWith("rebase-") && it.name.endsWith(".json")) }) { "未知维护记录，完整图中止" }
         val stateEntry = maintenance.singleOrNull { it.name == "gc-state.json" }
-        val stateText = stateEntry?.let { text("$root/maintenance/${it.name}", it.size, 64L * 1024 * 1024) }
+        val stateText = stateEntry?.let { text("$root/maintenance/${it.name}", it.size, PackageGcCoordinator.MAX_GC_STATE_BYTES) }
         val state = stateText?.let(PackageGcCoordinator::parseState) ?: PackageGcCoordinator.State(scope = root)
         require(state.scope == root)
         val gcJournals = maintenance.filter { it.name.startsWith("gc-") && it.name != "gc-state.json" }.map { entry ->
-            val journal = PackageGcCoordinator.parseJournal(text("$root/maintenance/${entry.name}", entry.size, 64L * 1024 * 1024))
+            val journal = PackageGcCoordinator.parseJournal(text("$root/maintenance/${entry.name}", entry.size, PackageGcCoordinator.MAX_GC_STATE_BYTES))
             require(journal.scope == root && entry.name == "gc-${journal.planId}.json") { "GC 计划作用域/ID冲突" }
             journal
         }

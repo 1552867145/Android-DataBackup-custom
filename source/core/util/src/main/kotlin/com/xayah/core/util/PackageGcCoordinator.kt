@@ -284,7 +284,7 @@ class PackageGcCoordinator(
                 }
                 if (record.status == "DELETED") removedObjects++
             }
-            publish(state.copy(generation = Math.addExact(state.generation, 1), completedPlanIds = state.completedPlanIds + plan.planId))
+            publish(compactState(state.copy(generation = Math.addExact(state.generation, 1), completedPlanIds = state.completedPlanIds + plan.planId), fresh.referencedObjectIds + fresh.candidates.map { it.objectId }))
             return result("COMMITTED")
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { return result(if (removedFiles > 0) "PARTIAL" else "ABORTED", listOf("$failedPath：${e.message ?: e.javaClass.simpleName}")) }
@@ -293,18 +293,31 @@ class PackageGcCoordinator(
 
     private fun readText(path: String): String? = store.openMetadata(path)?.use { input ->
         val out = java.io.ByteArrayOutputStream(); val buffer = ByteArray(8192)
-        while (true) { checkActive(); val n = input.read(buffer); if (n < 0) break; require(out.size().toLong() + n <= 64L * 1024 * 1024); out.write(buffer, 0, n) }
+        while (true) { checkActive(); val n = input.read(buffer); if (n < 0) break; require(out.size().toLong() + n <= MAX_GC_STATE_BYTES); out.write(buffer, 0, n) }
         Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
             .decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString()
     }
 
     companion object {
+        /** Unified maximum size for GC state and plan metadata across Graph, Coordinator, RestoreGuard, and Store (H19). */
+        const val MAX_GC_STATE_BYTES: Long = 16L * 1024L * 1024L
         private val ID = Regex("(?!\\.{1,2}$)[A-Za-z0-9._-]{1,128}")
         private val gson = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
         private fun estimateAdd(a: Long, b: Long): Long = if (b > Long.MAX_VALUE - a) Long.MAX_VALUE else a + b
         private fun estimateMultiply(a: Long, b: Long): Long = if (a != 0L && b > Long.MAX_VALUE / a) Long.MAX_VALUE else a * b
         internal fun hash(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-        fun serializeState(value: State): String { validateState(value); return gson.toJson(value) + "\n" }
+        fun compactState(state: State, activeKnownObjectIds: Set<String>): State {
+            val keptObjects = state.objects.filter { it.status != "DELETED" || it.objectId in activeKnownObjectIds }
+            return if (keptObjects.size == state.objects.size) state else state.copy(objects = keptObjects)
+        }
+        fun serializeState(value: State): String {
+            validateState(value)
+            val text = gson.toJson(value) + "\n"
+            require(text.toByteArray(Charsets.UTF_8).size.toLong() <= MAX_GC_STATE_BYTES) {
+                "GC 状态大小超过统一上限（$MAX_GC_STATE_BYTES B）"
+            }
+            return text
+        }
         fun serializeJournal(value: Journal): String { validateJournal(value); return gson.toJson(value) + "\n" }
         fun parseState(text: String): State {
             val json = PackageMaintenanceManifestReader.json(text.reader())
