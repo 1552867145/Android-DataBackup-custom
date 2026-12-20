@@ -528,6 +528,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             SnapshotScanStream.Writer(activeOutput).use { writer ->
                 try {
                     packageQuiescence.assertAll()
+                    val quiescenceBaseline = packageQuiescence.restartCounts()
                     index = previous?.let { incoming ->
                         snapshotScanDiagnostics.update("read-prior-index", force = true)
                         DiskSnapshotHashLookup.read(context.cacheDir,
@@ -558,7 +559,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                             entry.mode, entry.uid, entry.gid, entry.symlinkTarget, entry.contentSha256,
                             entry.dev, entry.inode, entry.mtimeNanos))
                     }
-                    packageQuiescence.assertAll()
+                    packageQuiescence.assertAllNoRestartSince(quiescenceBaseline)
                 } catch (failure: Throwable) {
                     ok = false
                     error = failure.stackTraceToString()

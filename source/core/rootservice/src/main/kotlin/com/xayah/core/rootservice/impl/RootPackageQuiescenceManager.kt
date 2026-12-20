@@ -121,6 +121,15 @@ internal class RootPackageQuiescenceManager(
 
     fun assertAll() { sessions.values.forEach { it.guard.verify() } }
 
+    fun restartCounts(): Map<String, Int> =
+        sessions.entries.associate { (token, session) -> token to session.guard.restartedCount() }
+
+    fun assertAllNoRestartSince(baseline: Map<String, Int>) {
+        sessions.entries.forEach { (token, session) ->
+            session.guard.verifyNoRestartSince(baseline[token] ?: 0)
+        }
+    }
+
     fun finish(token: String): PackageBackupQuiescenceReport? {
         val session = sessions.remove(token) ?: return null
         return synchronized(session) {

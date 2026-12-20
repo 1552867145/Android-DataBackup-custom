@@ -60,20 +60,29 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
         forcedHashPaths: Set<String> = emptySet(),
     ): List<Chain.SnapshotEntry>? {
         val rules = PackagesSnapshotRules.forType(type)
-        val scan = root.scanFileTreeStrictWithFilters(src, rules.roots, rules.patterns,
-            if (strict) emptyList() else prior.orEmpty(), forceHashPaths = forcedHashPaths)
-        stats.hashed += scan.hashedBytes
-        stats.reused += scan.reusedFiles
-        // Preflight and the verification scan inspect the same tree; do not count each skip twice.
-        stats.skippedSpecial = maxOf(stats.skippedSpecial, scan.skippedSpecialFiles)
-        for (example in scan.skippedSpecialExamples) if (stats.skippedExamples.size < 5) stats.skippedExamples.add(example)
-        try { coroutineContext.ensureActive() } catch (failure: CancellationException) {
-            root.releaseSnapshotScan(scan.snapshotEntries)
-            throw failure
+        var attempt = 0
+        while (true) {
+            val scan = root.scanFileTreeStrictWithFilters(src, rules.roots, rules.patterns,
+                if (strict) emptyList() else prior.orEmpty(), forceHashPaths = forcedHashPaths)
+            stats.hashed += scan.hashedBytes
+            stats.reused += scan.reusedFiles
+            // Preflight and the verification scan inspect the same tree; do not count each skip twice.
+            stats.skippedSpecial = maxOf(stats.skippedSpecial, scan.skippedSpecialFiles)
+            for (example in scan.skippedSpecialExamples) if (stats.skippedExamples.size < 5) stats.skippedExamples.add(example)
+            try { coroutineContext.ensureActive() } catch (failure: CancellationException) {
+                root.releaseSnapshotScan(scan.snapshotEntries)
+                throw failure
+            }
+            if (!scan.ok && scan.error == "SNAPSHOT_ROOT_MISSING" && type != DataType.PACKAGE_USER) return null
+            if (!scan.ok && com.xayah.core.util.PackageBackupQuiescence.isRestartedError(scan.error) && attempt < MAX_QUIESCENCE_SCAN_RETRIES) {
+                root.releaseSnapshotScan(scan.snapshotEntries)
+                attempt++
+                LogUtil.log { "PackagesSnapshotBackupUtil" to "Snapshot scan invalidated by target app restart; retrying ($attempt/$MAX_QUIESCENCE_SCAN_RETRIES) source=$src type=${type.type}" }
+                continue
+            }
+            check(scan.ok) { "Snapshot scan failed source=$src type=${type.type} entries=${scan.entries.size} hashedBytes=${scan.hashedBytes} reusedFiles=${scan.reusedFiles} error=${scan.error}" }
+            return scan.snapshotEntries ?: toSnapshotEntries(scan.entries)
         }
-        if (!scan.ok && scan.error == "SNAPSHOT_ROOT_MISSING" && type != DataType.PACKAGE_USER) return null
-        check(scan.ok) { "Snapshot scan failed source=$src type=${type.type} entries=${scan.entries.size} hashedBytes=${scan.hashedBytes} reusedFiles=${scan.reusedFiles} error=${scan.error}" }
-        return scan.snapshotEntries ?: toSnapshotEntries(scan.entries)
     }
 
     // Only used by the preserve guard. A failed scan must not rotate the last good version.
@@ -324,6 +333,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 finally { ownedScans.forEach { root.releaseSnapshotScan(it) } }
             }
         }
+    }
+
+    companion object {
+        private const val MAX_QUIESCENCE_SCAN_RETRIES = 3
     }
 }
 

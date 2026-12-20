@@ -113,6 +113,32 @@ class PackageBackupQuiescence(
         report()
     }
 
+    @Synchronized fun restartedCount(): Int = restarted
+
+    /**
+     * Verifies quiescence and fails the current scan window if any target process restarted
+     * since [baseline] (whether caught by the background watchdog or by this check).
+     * Leaves the guard ACTIVE so the caller can safely retry the scan.
+     */
+    @Synchronized fun verifyNoRestartSince(baseline: Int): PackageBackupQuiescenceReport {
+        val currentReport = verify()
+        if (currentReport.restartedProcesses > baseline) {
+            record("scan invalidated by restart before=$baseline after=${currentReport.restartedProcesses}")
+            throw IllegalStateException(
+                "$RESTARTED_ERROR_MARKER: package=$packageName user=$userId uid=$uid " +
+                    "before=$baseline after=${currentReport.restartedProcesses}"
+            )
+        }
+        return currentReport
+    }
+
+    companion object {
+        const val RESTARTED_ERROR_MARKER = "SNAPSHOT_QUIESCENCE_RESTARTED"
+
+        fun isRestartedError(error: String?): Boolean =
+            error != null && RESTARTED_ERROR_MARKER in error
+    }
+
     @Synchronized private fun <T> attempt(block: () -> T): T {
         check(failure == null) { "Quiescence failed: $failure" }
         return try { block() } catch (error: Throwable) {

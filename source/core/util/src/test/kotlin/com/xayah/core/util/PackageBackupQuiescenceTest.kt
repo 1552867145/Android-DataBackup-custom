@@ -116,4 +116,40 @@ class PackageBackupQuiescenceTest {
         assertEquals(listOf(clone), control.live)
         assertTrue(control.kills.isEmpty())
     }
+
+    @Test fun verifyNoRestartSinceFailsScanOnRestartAndKeepsGuardActiveForRetry() {
+        val control = Control(emptyList())
+        val guard = guard(control)
+        guard.begin()
+        val baseline1 = guard.restartedCount()
+        assertEquals(0, baseline1)
+
+        // Simulate app restart caught by background watchdog mid-scan
+        val restarted1 = BackupProcessIdentity(301, cloneUid, "com.tencent.mm", 3000L)
+        control.live = listOf(restarted1)
+        guard.verify()
+        assertEquals(1, guard.restartedCount())
+
+        // End-of-scan check must invalidate the scan
+        val ex1 = runCatching { guard.verifyNoRestartSince(baseline1) }.exceptionOrNull()
+        assertTrue(ex1 is IllegalStateException)
+        assertTrue(PackageBackupQuiescence.isRestartedError(ex1?.message))
+        assertEquals("ACTIVE", guard.report().state)
+
+        // Simulate app restart caught directly by verifyNoRestartSince
+        val baseline2 = guard.restartedCount()
+        val restarted2 = BackupProcessIdentity(302, cloneUid, "com.tencent.mm", 4000L)
+        control.live = listOf(restarted2)
+        val ex2 = runCatching { guard.verifyNoRestartSince(baseline2) }.exceptionOrNull()
+        assertTrue(ex2 is IllegalStateException)
+        assertTrue(PackageBackupQuiescence.isRestartedError(ex2?.message))
+        assertEquals("ACTIVE", guard.report().state)
+
+        // Clean retry scan succeeds with updated baseline
+        val baseline3 = guard.restartedCount()
+        assertEquals(2, baseline3)
+        val okReport = guard.verifyNoRestartSince(baseline3)
+        assertEquals("ACTIVE", okReport.state)
+        assertEquals(2, okReport.restartedProcesses)
+    }
 }
