@@ -123,4 +123,67 @@ class WebDavMaintenanceReaderTest {
         assertEquals(1, oversized.read())
         assertThrows(IOException::class.java) { oversized.read() }
     }
+
+    @Test fun metadataGetFollowsControlled302SignedRedirectWithoutLeakingCredentials() {
+        val requests = mutableListOf<Request>()
+        val signedUrl = "https://cdn.signed.test/object/snapshot-1.json?sign=abc123"
+        val interceptor = Interceptor { chain ->
+            requests += chain.request()
+            if (chain.request().url.host == "example.test") {
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(302).message("Found")
+                    .header("Location", signedUrl)
+                    .body("".toResponseBody("text/plain".toMediaType()))
+                    .build()
+            } else {
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body("{\"ok\":true}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        }
+        val reader = WebDavMaintenanceReader(
+            remote,
+            "https://example.test/dav/".toHttpUrl(),
+            OkHttpClient.Builder().addInterceptor(interceptor).followRedirects(false).followSslRedirects(false).build(),
+            "test",
+            "secret",
+        )
+        reader.openMetadata(manifest)!!.use { assertEquals("{\"ok\":true}", it.bufferedReader().readText()) }
+        assertEquals(2, requests.size)
+        assertTrue(requests[0].header("Authorization") != null)
+        assertNull(requests[1].header("Authorization"))
+        assertEquals("identity", requests[1].header("Accept-Encoding"))
+        assertEquals(signedUrl, requests[1].url.toString())
+    }
+
+    @Test fun metadataGetRejectsRedirectLoopAndHttpsDowngrade() {
+        val loopInterceptor = Interceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(302).message("Found")
+                .header("Location", chain.request().url.toString())
+                .body("".toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+        val loopReader = WebDavMaintenanceReader(
+            remote,
+            "https://example.test/dav/".toHttpUrl(),
+            OkHttpClient.Builder().addInterceptor(loopInterceptor).followRedirects(false).followSslRedirects(false).build(),
+            "test",
+            "secret",
+        )
+        assertThrows(IOException::class.java) { loopReader.openMetadata(manifest) }
+
+        val downgradeInterceptor = Interceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(302).message("Found")
+                .header("Location", "http://cdn.signed.test/plain")
+                .body("".toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+        val downgradeReader = WebDavMaintenanceReader(
+            remote,
+            "https://example.test/dav/".toHttpUrl(),
+            OkHttpClient.Builder().addInterceptor(downgradeInterceptor).followRedirects(false).followSslRedirects(false).build(),
+            "test",
+            "secret",
+        )
+        assertThrows(IOException::class.java) { downgradeReader.openMetadata(manifest) }
+    }
 }

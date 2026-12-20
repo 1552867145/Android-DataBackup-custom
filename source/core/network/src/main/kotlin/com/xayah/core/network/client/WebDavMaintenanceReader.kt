@@ -57,22 +57,54 @@ internal class WebDavMaintenanceReader(
 
     override fun openMetadata(path: String): InputStream? {
         scope.requireMetadata(path)
-        val request = request(path, false).get().build()
-        val response = http.newCall(request).execute()
-        try {
-            if (response.code == 404) {
-                response.close()
-                return null
+        var currentUrl = url(path, false)
+        var hops = 0
+        while (true) {
+            val reqBuilder = Request.Builder()
+                .url(currentUrl)
+                .header("Accept-Encoding", "identity")
+                .get()
+            if (isSameOrigin(currentUrl, host)) {
+                reqBuilder.header("Authorization", authorization)
             }
-            // Partial content, redirects and generic 2xx responses cannot stand in for complete metadata.
-            if (response.code != 200) throw failure("GET", path, response)
-            val body = response.body ?: throw IOException("Maintenance GET has no response body: $path")
-            return MaintenanceLengthCheckedInputStream(body.byteStream(), contentLength(response), response::close)
-        } catch (error: Throwable) {
-            response.close()
-            throw error
+            val response = http.newCall(reqBuilder.build()).execute()
+            try {
+                if (response.code == 404) {
+                    response.close()
+                    return null
+                }
+                if (response.code in REDIRECT_CODES) {
+                    val location = response.header("Location")
+                        ?: throw failure("GET", path, response)
+                    val nextUrl = currentUrl.resolve(location)
+                        ?: throw IOException("Maintenance GET redirect has invalid Location for $path: $location")
+                    if (nextUrl.scheme != "http" && nextUrl.scheme != "https") {
+                        throw IOException("Maintenance GET redirect uses unsupported scheme for $path: ${nextUrl.scheme}")
+                    }
+                    if (currentUrl.scheme == "https" && nextUrl.scheme != "https") {
+                        throw IOException("Maintenance GET redirect downgraded HTTPS to HTTP for $path")
+                    }
+                    if (hops >= MAX_METADATA_REDIRECTS) {
+                        throw IOException("Maintenance GET exceeded max redirects ($MAX_METADATA_REDIRECTS) for $path")
+                    }
+                    response.close()
+                    currentUrl = nextUrl
+                    hops++
+                    continue
+                }
+                // Partial content and generic 2xx responses cannot stand in for complete metadata.
+                if (response.code != 200) throw failure("GET", path, response)
+                val body = response.body ?: throw IOException("Maintenance GET has no response body: $path")
+                return MaintenanceLengthCheckedInputStream(body.byteStream(), contentLength(response), response::close)
+            } catch (error: Throwable) {
+                response.close()
+                throw error
+            }
         }
     }
+
+    private fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+        a.scheme == b.scheme && a.host == b.host && a.port == b.port
 
     private fun failure(method: String, path: String, response: Response) =
         IOException("Maintenance WebDAV $method failed for $path: HTTP ${response.code} ${response.message}")
@@ -95,6 +127,8 @@ internal class WebDavMaintenanceReader(
     }
 
     companion object {
+        private const val MAX_METADATA_REDIRECTS = 5
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private const val PROPFIND_BODY = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
             "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/>" +
             "<d:getcontentlength/></d:prop></d:propfind>"
