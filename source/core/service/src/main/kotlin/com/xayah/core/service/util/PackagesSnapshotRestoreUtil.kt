@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.Writer
 import java.util.UUID
 import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
@@ -34,6 +35,33 @@ import kotlin.coroutines.coroutineContext
  * Old versions are checked but never materialized. Memory does not grow by a full file tree per step.
  */
 object PackageSnapshotReplay {
+    /** Stream the filtered v1/v2 install manifest directly to [writer] without materializing a full String. */
+    fun writeInstallManifest(
+        logical: Logical.Manifest?,
+        latest: Chain.SnapshotManifest?,
+        writer: Writer,
+        hasExclusions: Boolean = true,
+        include: (String) -> Boolean = { true },
+    ) {
+        if (logical != null) {
+            val target = if (!hasExclusions) logical else {
+                val sources = logical.sources.filter { include(it.path) }
+                val used = sources.map { it.objectId }.toSet()
+                logical.copy(
+                    entries = logical.entries.filter { include(it.path) },
+                    sources = sources,
+                    objects = logical.objects.filter { it.objectId in used },
+                    catalogs = logical.catalogs.filter { it.objectId in used },
+                )
+            }
+            Logical.writeManifest(target, writer)
+        } else {
+            val manifest = requireNotNull(latest)
+            val target = if (!hasExclusions) manifest else manifest.copy(entries = manifest.entries.filter { include(it.path) })
+            Chain.writeManifest(target, writer)
+        }
+    }
+
     suspend fun replay(
         latest: Logical.Manifest, type: DataType, pkg: String,
         load: (Logical.CatalogRef) -> Logical.MemberCatalog?,
@@ -160,15 +188,19 @@ internal class PackagesSnapshotRestoreUtil @Inject constructor(
                     else PackageSnapshotReplay.replay(requireNotNull(latest), type, pkg, coordinator::readManifest, ::include, consume)
                     coroutineContext.ensureActive()
                     task.updateInfo(type, OperationState.PROCESSING, bytes = chainBytes)
-                    val installManifest = if (logical != null) {
-                        val sources = logical.sources.filter { include(it.path) }
-                        val used = sources.map { it.objectId }.toSet()
-                        Logical.serializeManifest(logical.copy(entries = logical.entries.filter { include(it.path) }, sources = sources,
-                            objects = logical.objects.filter { it.objectId in used }, catalogs = logical.catalogs.filter { it.objectId in used }))
-                    } else Chain.serializeManifest(requireNotNull(latest).copy(entries = latest.entries.filter { include(it.path) }))
                     val clean = context.readCleanRestoring().first()
                     withContext(NonCancellable) {
-                        withDescriptor({ out -> out.bufferedWriter().use { it.write(installManifest) } }) { fd ->
+                        withDescriptor({ out ->
+                            out.bufferedWriter(Charsets.UTF_8).use { writer ->
+                                PackageSnapshotReplay.writeInstallManifest(
+                                    logical = logical,
+                                    latest = latest,
+                                    writer = writer,
+                                    hasExclusions = extras.isNotEmpty(),
+                                    include = ::include,
+                                )
+                            }
+                        }) { fd ->
                             // Never delete the only rollback copy on Binder failure.
                             keepStage = true
                             check(root.installSnapshotTree(stage, dst, fd, clean, rules.roots, uid, gid))

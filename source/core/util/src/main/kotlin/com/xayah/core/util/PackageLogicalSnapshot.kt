@@ -11,6 +11,8 @@ import com.google.gson.stream.JsonToken
 import java.io.Reader
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.io.StringWriter
+import java.io.Writer
 import java.math.BigDecimal
 import java.security.MessageDigest
 import com.xayah.core.util.FileSnapshotChainUtil as Chain
@@ -209,16 +211,22 @@ object PackageLogicalSnapshot {
         require(id.matches(representationId)) { "Invalid representation id" }
         return "$REPRESENTATIONS_DIR/$representationId.json"
     }
-    fun serializeManifest(manifest: Manifest): String { validate(manifest); return gson.toJson(manifest.canonical()) }
+    fun serializeManifest(manifest: Manifest): String = StringWriter().also { writeManifest(manifest, it) }.toString()
+    /** Stream JSON directly to a Writer without allocating a full manifest String. */
+    fun writeManifest(manifest: Manifest, writer: Writer) {
+        validate(manifest)
+        val json = gson.newJsonWriter(writer)
+        gson.toJson(manifest.canonical(), Manifest::class.java, json)
+        json.flush()
+    }
     /** Count UTF-8 bytes without allocating another full JSON string/byte array for a layout check. */
     fun serializedManifestSize(manifest: Manifest): Long {
-        validate(manifest)
         val counter = object : OutputStream() {
             var count = 0L
             override fun write(value: Int) { count = Math.addExact(count, 1L) }
             override fun write(bytes: ByteArray, offset: Int, length: Int) { count = Math.addExact(count, length.toLong()) }
         }
-        OutputStreamWriter(counter, Charsets.UTF_8).use { gson.toJson(manifest.canonical(), it) }
+        OutputStreamWriter(counter, Charsets.UTF_8).use { writeManifest(manifest, it) }
         return counter.count
     }
     fun serializeCatalog(catalog: MemberCatalog): String { validateCatalog(catalog); return gson.toJson(catalog) }
@@ -283,8 +291,19 @@ object PackageLogicalSnapshot {
         manifest.sources.forEach { require(it.objectId in objectIds && it.memberIndex >= 0) { "Invalid FILE source: ${it.path}" } }
     }
 
-    private fun Manifest.canonical() = copy(entries = entries.sortedBy { it.path }, objects = objects.sortedBy { it.objectId },
-        catalogs = catalogs.sortedBy { it.objectId }, sources = sources.sortedBy { it.path })
+    private inline fun <T> List<T>.sortedByStringIfNeeded(crossinline selector: (T) -> String): List<T> {
+        for (index in 1 until size) {
+            if (selector(this[index - 1]) > selector(this[index])) return sortedBy(selector)
+        }
+        return this
+    }
+
+    private fun Manifest.canonical() = copy(
+        entries = Chain.sortedEntriesByPath(entries),
+        objects = objects.sortedByStringIfNeeded { it.objectId },
+        catalogs = catalogs.sortedByStringIfNeeded { it.objectId },
+        sources = sources.sortedByStringIfNeeded { it.path },
+    )
     private data class Transition(val files: List<Chain.SnapshotEntry>, val moves: List<Chain.SnapshotMove>, val tombstones: List<String>)
     private fun transition(old: List<Chain.SnapshotEntry>, now: List<Chain.SnapshotEntry>): Transition {
         val diff = Chain.diff(old, now)
