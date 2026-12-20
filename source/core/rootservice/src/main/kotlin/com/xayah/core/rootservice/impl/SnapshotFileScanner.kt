@@ -311,7 +311,8 @@ internal class SnapshotFileScanner(
 
     /**
      * 流式计算普通文件 SHA-256，并验证读取期间文件身份、大小和 mtime 未变化。
-     * 使用 O_NOFOLLOW 打开，避免扫描与打开之间被替换为符号链接；异常一律向上抛出，
+     * 使用 O_NOFOLLOW | O_NONBLOCK 打开，避免扫描与打开之间被替换为符号链接或 FIFO 导致永久阻塞；
+     * 读取循环严格限制上限为 expectedSize + 1，防止并发增长文件被无限读取；异常一律向上抛出，
      * 由整次严格扫描标记失败，绝不生成不完整的内容指纹。
      */
     private fun sha256FileStrict(
@@ -323,7 +324,11 @@ internal class SnapshotFileScanner(
         expectedInode: Long,
     ): String {
         val path = file.absolutePath
-        val fd = Os.open(path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW, 0)
+        val fd = Os.open(
+            path,
+            OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK,
+            0,
+        )
         try {
             val opened = Os.fstat(fd)
             if (!OsConstants.S_ISREG(opened.st_mode) ||
@@ -334,36 +339,66 @@ internal class SnapshotFileScanner(
             ) {
                 throw IOException("File changed before content scan: $path")
             }
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = scanBuffer
-            var total = 0L
-            while (true) {
-                val read = Os.read(fd, buffer, 0, buffer.size)
-                if (read == 0) break
-                digest.update(buffer, 0, read)
-                total += read
-                hashedBytes += read
-                progress()
-            }
+            val hex = hashBounded(
+                path = path,
+                expectedSize = expectedSize,
+                buffer = scanBuffer,
+                readChunk = { buf, len -> Os.read(fd, buf, 0, len) },
+                onBytesRead = { count ->
+                    hashedBytes += count
+                    progress()
+                },
+            )
             val after = Os.fstat(fd)
-            if (total != expectedSize ||
-                after.st_size != expectedSize ||
+            if (after.st_size != expectedSize ||
                 after.st_mtime != expectedMtime || nanos(after) != expectedNanos ||
                 after.st_dev != expectedDev ||
                 after.st_ino != expectedInode
             ) {
                 throw IOException("File changed during content scan: $path")
             }
+            return hex
+        } finally {
+            Os.close(fd)
+        }
+    }
+
+    internal companion object {
+        private val HEX = "0123456789abcdef".toCharArray()
+
+        internal fun hashBounded(
+            path: String,
+            expectedSize: Long,
+            buffer: ByteArray,
+            readChunk: (ByteArray, Int) -> Int,
+            onBytesRead: (Int) -> Unit = {},
+        ): String {
+            require(expectedSize >= 0L) { "Negative expectedSize=$expectedSize for $path" }
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            while (true) {
+                val remainingPlusOne = (expectedSize - total) + 1L
+                val toRead = minOf(buffer.size.toLong(), remainingPlusOne).toInt()
+                val read = readChunk(buffer, toRead)
+                if (read <= 0) break
+                total += read
+                if (total > expectedSize) {
+                    throw IOException("File grew during content scan: $path expected=$expectedSize read>=$total")
+                }
+                digest.update(buffer, 0, read)
+                onBytesRead(read)
+            }
+            if (total != expectedSize) {
+                throw IOException("File truncated during content scan: $path expected=$expectedSize actual=$total")
+            }
             val bytes = digest.digest()
             val hex = StringBuilder(bytes.size * 2)
             bytes.forEach { b ->
                 val value = b.toInt() and 0xFF
-                hex.append(HEX_DIGITS[value ushr 4])
-                hex.append(HEX_DIGITS[value and 0x0F])
+                hex.append(HEX[value ushr 4])
+                hex.append(HEX[value and 0x0F])
             }
             return hex.toString()
-        } finally {
-            Os.close(fd)
         }
     }
 }
