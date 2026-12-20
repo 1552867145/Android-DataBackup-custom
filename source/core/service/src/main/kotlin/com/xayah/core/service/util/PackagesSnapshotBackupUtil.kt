@@ -156,8 +156,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
     ): PackageSnapshotPacking.Result {
         root.assertPackageQuiescence(p.packageName, p.userId)
         val ct = p.indexInfo.compressionType
+        val level = backup.context.readCompressionLevel().first().coerceIn(1, 22)
+        val threads = backup.context.readCompressionThreads().first().coerceIn(0, 16)
         return PackageSnapshotPacking.pack(root, dir, src, files, objectId, "${type.type}.${ct.suffix}", ct.name,
-            ct.getCompressPara(backup.context.readCompressionLevel().first(), backup.context.readCompressionThreads().first()),
+            ct.getCompressPara(level, threads),
             backup.context.readCloudSplitSize().first().bytes,
             "package=${p.packageName} user=${p.userId} type=${type.type}")
     }
