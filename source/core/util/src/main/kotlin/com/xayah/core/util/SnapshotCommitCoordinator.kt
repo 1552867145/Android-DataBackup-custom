@@ -404,15 +404,31 @@ class SnapshotCommitCoordinator(
 
         val manifestRemotePath = manifestPath(manifest.snapshotId)
         if (store.existsStrict(manifestRemotePath)) {
-            throw SnapshotStoreException("Snapshot manifest already exists: $manifestRemotePath")
+            val existingManifest = readManifest(manifest.snapshotId)
+                ?: throw SnapshotStoreException("Existing snapshot manifest unreadable: $manifestRemotePath")
+            val sameManifest = existingManifest == manifest || (
+                existingManifest.copy(entries = emptyList()) == manifest.copy(entries = emptyList()) &&
+                    existingManifest.entries.sortedBy { it.path } == manifest.entries.sortedBy { it.path }
+                )
+            if (!sameManifest) {
+                throw SnapshotStoreException("Immutable snapshot manifest already exists with different content: $manifestRemotePath")
+            }
+            onProgress("Reused identical committed manifest ${manifest.snapshotId}")
+        } else {
+            store.writeNewTextStreamStrict(manifestRemotePath) { FileSnapshotChainUtil.writeManifest(manifest, it) }
+            // WebDAV writeNewTextStreamStrict verifies Content-Length with PROPFIND/HEAD. Check publication
+            // without downloading a second, potentially very large, copy of the new manifest.
+            if (!store.existsStrict(manifestRemotePath)) throw SnapshotStoreException("Missing new manifest")
+            onProgress("Committed manifest ${manifest.snapshotId}")
         }
-        store.writeNewTextStreamStrict(manifestRemotePath) { FileSnapshotChainUtil.writeManifest(manifest, it) }
-        // WebDAV writeNewTextStreamStrict verifies Content-Length with PROPFIND/HEAD. Check publication
-        // without downloading a second, potentially very large, copy of the new manifest.
-        if (!store.existsStrict(manifestRemotePath)) throw SnapshotStoreException("Missing new manifest")
-        onProgress("Committed manifest ${manifest.snapshotId}")
 
         val oldHead = readHead()
+        if (oldHead?.snapshots?.get(manifest.dataType) == manifest.snapshotId &&
+            oldHead.representations[manifest.dataType] == null
+        ) {
+            onProgress("Snapshot ${manifest.snapshotId} already published in head (idempotent)")
+            return@synchronized oldHead
+        }
         if (oldHead?.snapshots?.get(manifest.dataType) != expectedHeadId) {
             throw SnapshotStoreException("Snapshot head changed during backup")
         }

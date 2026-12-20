@@ -490,7 +490,7 @@ class SnapshotCommitCoordinatorTest {
     }
 
     @Test
-    fun `duplicate snapshot id is rejected without changing head`() {
+    fun `duplicate snapshot id with different content is rejected without changing head`() {
         val store = FakeStore()
         val coordinator = SnapshotCommitCoordinator(store, "/remote")
         val p = tempFile("user.tar", "data")
@@ -500,7 +500,7 @@ class SnapshotCommitCoordinatorTest {
         coordinator.commit(m, mapOf("s1_base" to upload))
 
         try {
-            coordinator.commit(m, mapOf("s1_base" to upload))
+            coordinator.commit(m.copy(createdAt = m.createdAt + 1), mapOf("s1_base" to upload))
             fail("expected failure")
         } catch (_: SnapshotStoreException) {
         }
@@ -669,6 +669,54 @@ class SnapshotCommitCoordinatorTest {
             coordinator.readChain("s2")
             fail("expected cycle failure")
         } catch (_: SnapshotStoreException) {
+        }
+    }
+
+    @Test
+    fun `v1 commit is idempotent when retrying after manifest written or head already published`() {
+        val store = FakeStore()
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val p = tempFile("base.tar", "data")
+        val o1 = obj("s1_base", "base.tar", p.name to p)
+        val m1 = manifest("s1", o1)
+        val upload = SnapshotCommitCoordinator.UploadObject(o1, mapOf(p.name to p), "${o1.md5}\n")
+
+        // First commit fails at head publication after object & manifest are already written.
+        store.failOn = { it == "replace:/remote/.incremental-head.json" }
+        try {
+            coordinator.commit(m1, mapOf("s1_base" to upload))
+            fail("expected head publish failure")
+        } catch (_: Exception) {
+        }
+        assertTrue(store.existsStrict("/remote/snapshots/s1.json"))
+        assertNull(coordinator.readHead())
+
+        // Retry with same manifest succeeds idempotently.
+        store.failOn = null
+        val head1 = coordinator.commit(m1, mapOf("s1_base" to upload))
+        assertEquals("s1", head1.snapshots["user"])
+
+        // Retrying again after head is already published is also idempotent.
+        val head2 = coordinator.commit(m1, mapOf("s1_base" to upload))
+        assertEquals(head1, head2)
+    }
+
+    @Test
+    fun `v1 commit rejects existing manifest with different content`() {
+        val store = FakeStore()
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val p = tempFile("base.tar", "data")
+        val o1 = obj("s1_base", "base.tar", p.name to p)
+        val m1 = manifest("s1", o1)
+        val m1Different = m1.copy(createdAt = m1.createdAt + 1)
+        val upload = SnapshotCommitCoordinator.UploadObject(o1, mapOf(p.name to p), "${o1.md5}\n")
+
+        coordinator.commit(m1, mapOf("s1_base" to upload))
+        try {
+            coordinator.commit(m1Different, mapOf("s1_base" to upload))
+            fail("expected different manifest content failure")
+        } catch (e: SnapshotStoreException) {
+            assertTrue(e.message!!.contains("different content"))
         }
     }
 }
