@@ -128,10 +128,22 @@ internal class PackagesSnapshotRestoreUtil @Inject constructor(
     private val root: RemoteRootService,
     private val restore: PackagesRestoreUtil,
 ) {
+    suspend fun resolveRestoreHead(
+        store: SnapshotRemoteStore, remote: String, versionDir: String, p: PackageEntity,
+    ): Chain.SnapshotHead? = withContext(Dispatchers.IO) {
+        val rootDir = Chain.packagesRoot(remote, p.packageName, p.userId)
+        val coordinator = SnapshotCommitCoordinator(store, rootDir)
+        val current = if (p.preserveId == 0L) coordinator.readHead() else null
+        val version = SnapshotCommitCoordinator(store, versionDir).readHead()
+        version ?: current
+    }
+
     /** False only for a genuine legacy backup. Network errors and corrupt heads are terminal. */
     suspend fun tryRestore(
         store: SnapshotRemoteStore, remote: String, versionDir: String, userId: Int,
         p: PackageEntity, type: DataType, task: TaskDetailPackageEntity,
+        pinnedHead: Chain.SnapshotHead? = null,
+        hasPinnedHead: Boolean = false,
     ): Boolean = withContext(Dispatchers.IO) {
         with(restore) {
             try {
@@ -145,9 +157,11 @@ internal class PackagesSnapshotRestoreUtil @Inject constructor(
                 val logicalStore = PackageLogicalSnapshotStore(store, rootDir)
                 // A preserved (or later unprotected) config is pinned to its published version.
                 // A partially completed newer backup must not supersede that version on restore.
-                val current = if (p.preserveId == 0L) coordinator.readHead() else null
-                val version = SnapshotCommitCoordinator(store, versionDir).readHead()
-                val selected = version ?: current
+                val selected = if (hasPinnedHead) pinnedHead else {
+                    val current = if (p.preserveId == 0L) coordinator.readHead() else null
+                    val version = SnapshotCommitCoordinator(store, versionDir).readHead()
+                    version ?: current
+                }
                 val id = selected?.snapshots?.get(type.type) ?: return@withContext false
                 task.updateInfo(type, OperationState.DOWNLOADING)
                 val representationId = selected.representations[type.type]

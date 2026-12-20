@@ -164,7 +164,8 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
 
     suspend fun backup(
         store: SnapshotRemoteStore, remote: String, p: PackageEntity, type: DataType, task: TaskDetailPackageEntity,
-    ) = withContext(Dispatchers.IO) {
+        deferHeadPublish: Boolean = false,
+    ): com.xayah.core.util.PendingHeadUpdate? = withContext(Dispatchers.IO) {
         with(backup) {
             val id = UUID.randomUUID().toString()
             val staging = File(context.cacheDir, "snapshot_$id")
@@ -175,7 +176,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
             try {
                 if (!p.getDataSelected(type)) {
                     task.updateInfo(type, OperationState.SKIP)
-                    return@withContext
+                    return@withContext null
                 }
                 task.updateInfo(type, OperationState.PROCESSING, content = "SHA-256")
                 val rootDir = Chain.packagesRoot(remote, p.packageName, p.userId)
@@ -217,7 +218,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         coordinator.verifyBackupMetadata(it)
                     }
                     task.updateInfo(type, OperationState.SKIP, log = "Source missing. Previous snapshot retained. $stats", content = "")
-                    return@withContext
+                    return@withContext null
                 }
                 val compression = p.indexInfo.compressionType.name
                 val useLogical = logical != null && logical.compressionType == compression
@@ -278,7 +279,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     p.setDisplayBytes(type, if (useLogical) requireNotNull(logical).objects.sumOf { it.totalSize } else requireNotNull(previous).chainBytes())
                     task.updateInfo(type, OperationState.SKIP, bytes = 0, content = "",
                         log = "Verified unchanged snapshot ${if (useLogical) logical?.snapshotId else previous?.snapshotId} retries=${stable.retries} objectGetBytes=0 $stats")
-                    return@withContext
+                    return@withContext null
                 }
                 val upload = finalPlan.upload
                 val uploadedBytes = upload?.`object`?.totalSize ?: 0L
@@ -300,12 +301,13 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     root.assertPackageQuiescence(p.packageName, p.userId)
                     logicalStore.commitAdvance(build, uploads, requireNotNull(head) {
                         "Logical commit missing head package=${p.packageName} user=${p.userId} type=${type.type}"
-                    }, logical) { job.ensureActive() }
+                    }, logical, publishHead = !deferHeadPublish) { job.ensureActive() }
                     p.setDataBytes(type, bytes)
                     p.setDisplayBytes(type, build.manifest.objects.sumOf { it.totalSize })
                     task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
                         log = "Snapshot $id representation=${build.manifest.representationId} files=${finalPlan.files.size} uploadedBytes=$uploadedBytes " +
                             "historicalObjectGetBytes=0 moves=${finalPlan.moves.size} deleted=${finalPlan.tombstones.size} retries=${stable.retries} $stats")
+                    if (deferHeadPublish) com.xayah.core.util.PendingHeadUpdate(type.type, id, build.manifest.representationId) else null
                 } else {
                     val plan = requireNotNull(finalPlan.v1)
                     stage = "build-v1-manifest"
@@ -315,12 +317,13 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     job.ensureActive()
                     stage = "commit-v1-head"
                     root.assertPackageQuiescence(p.packageName, p.userId)
-                    coordinator.commit(manifest, uploads, expectedHeadId = headId, previous = previous) { job.ensureActive() }
+                    coordinator.commit(manifest, uploads, expectedHeadId = headId, previous = previous, publishHead = !deferHeadPublish) { job.ensureActive() }
                     p.setDataBytes(type, bytes)
                     p.setDisplayBytes(type, manifest.chainBytes())
                     task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
                         log = "Snapshot $id base=${plan.parent == null} files=${plan.files.size} uploadedBytes=$uploadedBytes " +
                             "moves=${plan.moves.size} deleted=${plan.tombstones.size} retries=${stable.retries} $stats")
+                    if (deferHeadPublish) com.xayah.core.util.PendingHeadUpdate(type.type, id, null) else null
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -328,6 +331,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 val failure = snapshotBackupFailureLog(p.packageName, p.userId, type.type, id, stage, source, e) + "\n$stats"
                 LogUtil.log { "PackagesSnapshotBackupUtil" to failure }
                 task.updateInfo(type, OperationState.ERROR, log = failure, content = "")
+                null
             } finally {
                 try { if (staging.exists()) staging.deleteRecursively() }
                 finally { ownedScans.forEach { root.releaseSnapshotScan(it) } }

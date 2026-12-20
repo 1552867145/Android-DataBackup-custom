@@ -117,6 +117,10 @@ internal abstract class AbstractRestoreService : AbstractPackagesService() {
         }
     }
 
+    protected open suspend fun onPackageRestoreStart(p: PackageEntity, t: TaskDetailPackageEntity) {}
+    protected open fun shouldAbortRemainingRestoreTypes(t: TaskDetailPackageEntity): Boolean = false
+    protected open suspend fun onPackageRestoreEnd(p: PackageEntity, t: TaskDetailPackageEntity) {}
+
     override suspend fun onProcessing() {
         ChecksumConfirmation.reset()
 
@@ -225,17 +229,44 @@ internal abstract class AbstractRestoreService : AbstractPackagesService() {
                     )
                     mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
                 } else {
-                    restore(type = DataType.PACKAGE_APK, userId = userId, p = p, t = pkg, srcDir = srcDir)
-                    restore(type = DataType.PACKAGE_USER, userId = userId, p = p, t = pkg, srcDir = srcDir)
-                    restore(type = DataType.PACKAGE_USER_DE, userId = userId, p = p, t = pkg, srcDir = srcDir)
-                    restore(type = DataType.PACKAGE_DATA, userId = userId, p = p, t = pkg, srcDir = srcDir)
-                    restore(type = DataType.PACKAGE_OBB, userId = userId, p = p, t = pkg, srcDir = srcDir)
-                    restore(type = DataType.PACKAGE_MEDIA, userId = userId, p = p, t = pkg, srcDir = srcDir)
-                    if (mContext.readRestorePermissions().first()) {
-                        mPackagesRestoreUtil.restorePermissions(userId = userId, p = p)
-                    }
-                    if (restoreSsaidEnabled || randomizeSsaid) {
-                        mPackagesRestoreUtil.restoreSsaid(userId = userId, p = p)
+                    onPackageRestoreStart(p = p, t = pkg)
+                    try {
+                        val dataTypes = listOf(
+                            DataType.PACKAGE_APK,
+                            DataType.PACKAGE_USER,
+                            DataType.PACKAGE_USER_DE,
+                            DataType.PACKAGE_DATA,
+                            DataType.PACKAGE_OBB,
+                            DataType.PACKAGE_MEDIA,
+                        )
+                        for (type in dataTypes) {
+                            if (shouldAbortRemainingRestoreTypes(pkg)) {
+                                val selected = with(mPackagesRestoreUtil) { p.getDataSelected(type) }
+                                if (selected) {
+                                    pkg.update(
+                                        dataType = type,
+                                        state = OperationState.ERROR,
+                                        progress = 1f,
+                                        log = "Aborted due to earlier DataType restore failure; not committed",
+                                    )
+                                } else {
+                                    pkg.update(dataType = type, state = OperationState.SKIP, progress = 1f)
+                                }
+                                pkg.update(processingIndex = pkg.processingIndex + 1)
+                            } else {
+                                restore(type = type, userId = userId, p = p, t = pkg, srcDir = srcDir)
+                            }
+                        }
+                        if (pkg.isSuccess) {
+                            if (mContext.readRestorePermissions().first()) {
+                                mPackagesRestoreUtil.restorePermissions(userId = userId, p = p)
+                            }
+                            if (restoreSsaidEnabled || randomizeSsaid) {
+                                mPackagesRestoreUtil.restoreSsaid(userId = userId, p = p)
+                            }
+                        }
+                    } finally {
+                        runCatching { onPackageRestoreEnd(p = p, t = pkg) }
                     }
 
                     if (pkg.isSuccess) {

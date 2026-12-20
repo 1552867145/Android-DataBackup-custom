@@ -252,6 +252,11 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
         }
     }
 
+    protected open suspend fun onPackageBackupStart(p: PackageEntity) {}
+    protected open fun shouldAbortRemainingBackupTypes(t: TaskDetailPackageEntity): Boolean = false
+    protected open suspend fun onPackageBackupCommit(p: PackageEntity, t: TaskDetailPackageEntity): Boolean = true
+    protected open suspend fun onPackageBackupEnd(p: PackageEntity, t: TaskDetailPackageEntity) {}
+
     override suspend fun onProcessing() {
         // Preprocessing creates the actual archive directory: local destination or cloud staging.
         mTaskEntity.update(rawBytes = mTaskRepo.getRawBytes(TaskType.PACKAGE), availableBytes = mTaskRepo.getAvailableBytes(OpType.BACKUP, mRootDir), totalBytes = mTaskRepo.getTotalBytes(OpType.BACKUP, mRootDir), totalCount = mPkgEntities.size)
@@ -361,17 +366,45 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     var restoreEntity = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, p.preserveId, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
                     mRootService.mkdirs(dstDir)
                     if (onAppDirCreated(archivesRelativeDir = resolveArchiveRelativeDir(p))) {
-                        backup(type = DataType.PACKAGE_APK, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                        backup(type = DataType.PACKAGE_USER, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                        backup(type = DataType.PACKAGE_USER_DE, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                        backup(type = DataType.PACKAGE_DATA, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                        backup(type = DataType.PACKAGE_OBB, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                        backup(type = DataType.PACKAGE_MEDIA, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
-                        mPackagesBackupUtil.backupPermissions(p = p)
-                        mPackagesBackupUtil.backupSsaid(p = p)
+                        onPackageBackupStart(p)
+                        val dataTypes = listOf(
+                            DataType.PACKAGE_APK,
+                            DataType.PACKAGE_USER,
+                            DataType.PACKAGE_USER_DE,
+                            DataType.PACKAGE_DATA,
+                            DataType.PACKAGE_OBB,
+                            DataType.PACKAGE_MEDIA,
+                        )
+                        for (type in dataTypes) {
+                            if (shouldAbortRemainingBackupTypes(pkg)) {
+                                val selected = with(mPackagesBackupUtil) { p.getDataSelected(type) }
+                                if (selected) {
+                                    pkg.update(
+                                        dataType = type,
+                                        state = OperationState.ERROR,
+                                        progress = 1f,
+                                        log = "Aborted due to earlier DataType backup failure; not committed",
+                                    )
+                                } else {
+                                    pkg.update(dataType = type, state = OperationState.SKIP, progress = 1f)
+                                }
+                                pkg.update(processingIndex = pkg.processingIndex + 1)
+                            } else {
+                                backup(type = type, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
+                            }
+                        }
+                        if (pkg.isSuccess) {
+                            mPackagesBackupUtil.backupPermissions(p = p)
+                            mPackagesBackupUtil.backupSsaid(p = p)
+                        }
                         mRootService.assertPackageQuiescence(p.packageName, p.userId)
 
                         if (pkg.isSuccess) {
+                            if (!onPackageBackupCommit(p = p, t = pkg)) {
+                                pkg.update(state = OperationState.ERROR)
+                                mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                                return@executeAtLeast
+                            }
                             // Save config
                             p.extraInfo.lastBackupTime = DateUtil.getTimestamp()
                             val id = restoreEntity?.id ?: 0
@@ -421,6 +454,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
                 } finally {
                     withContext(NonCancellable) {
+                        runCatching { onPackageBackupEnd(p = pkg.packageEntity, t = pkg) }
                         // Backup and maintenance are serialized in this process. Release any
                         // partial/preflight disk scans even when cancellation skips type cleanup.
                         mRootService.closeSnapshotScans()

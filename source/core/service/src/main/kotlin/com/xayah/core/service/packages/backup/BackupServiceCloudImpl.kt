@@ -308,10 +308,79 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         remoteUnchanged = remoteUnchanged,
     )
 
+    private data class PackageBackupBatch(
+        val expectedHead: FileSnapshotChainUtil.SnapshotHead?,
+        val pendingUpdates: MutableList<com.xayah.core.util.PendingHeadUpdate> = mutableListOf(),
+        val tracker: com.xayah.core.util.PackageCrossTypeTracker,
+    )
+
+    private var currentBackupBatch: PackageBackupBatch? = null
+
+    override suspend fun onPackageBackupStart(p: PackageEntity) {
+        val dav = mClient as? WebDAVClientImpl
+        val expectedHead = dav?.let {
+            val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
+            SnapshotCommitCoordinator(it, root).readHead()
+        }
+        currentBackupBatch = PackageBackupBatch(
+            expectedHead = expectedHead,
+            tracker = com.xayah.core.util.PackageCrossTypeTracker("backup", p.packageName, p.userId),
+        )
+    }
+
+    override fun shouldAbortRemainingBackupTypes(t: TaskDetailPackageEntity): Boolean {
+        return currentBackupBatch?.tracker?.hasFailure == true
+    }
+
+    override suspend fun onPackageBackupCommit(p: PackageEntity, t: TaskDetailPackageEntity): Boolean {
+        val batch = currentBackupBatch ?: return true
+        val dav = mClient as? WebDAVClientImpl ?: return true
+        if (batch.pendingUpdates.isEmpty()) {
+            batch.tracker.markStagedAsCommitted()
+            return true
+        }
+        return try {
+            val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
+            SnapshotCommitCoordinator(dav, root).publishBatchHead(batch.expectedHead, batch.pendingUpdates)
+            batch.tracker.markStagedAsCommitted()
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            batch.tracker.markStagedAsUncommitted()
+            val summary = "${batch.tracker.formatSummary()}\nBatch head publish failed: ${failure.message}"
+            log { summary }
+            t.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "${t.userInfo.log}\n$summary".trim())
+            false
+        }
+    }
+
+    override suspend fun onPackageBackupEnd(p: PackageEntity, t: TaskDetailPackageEntity) {
+        val batch = currentBackupBatch ?: return
+        currentBackupBatch = null
+        if (!t.isSuccess) {
+            batch.tracker.markStagedAsUncommitted()
+            val summary = batch.tracker.formatSummary()
+            log { summary }
+            t.update(dataType = DataType.PACKAGE_USER, log = "${t.userInfo.log}\n$summary".trim())
+        }
+    }
+
     override suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String, ctx: IncrementalContext) {
+        val batch = currentBackupBatch
         val dav = mClient as? WebDAVClientImpl
         if (dav != null && type != DataType.PACKAGE_APK) {
-            snapshots.backup(dav, mRemotePath, p, type, t)
+            val pending = snapshots.backup(dav, mRemotePath, p, type, t, deferHeadPublish = batch != null)
+            val state = t.get(type).state
+            when {
+                state == OperationState.ERROR -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.FAILED, t.get(type).log)
+                state == OperationState.SKIP -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.SKIPPED)
+                pending != null -> {
+                    batch?.pendingUpdates?.add(pending)
+                    batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.STAGED)
+                }
+                else -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.COMMITTED)
+            }
             t.update(dataType = type, progress = 1f)
             t.update(processingIndex = t.processingIndex + 1)
             return
@@ -346,6 +415,11 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         }
         if (result.isSuccess && t.get(type).state != OperationState.SKIP) {
             mPackagesBackupUtil.upload(client = mClient, p = p, t = t, dataType = type, srcDir = dstDir, dstDir = remoteAppDir)
+        }
+        when (t.get(type).state) {
+            OperationState.ERROR -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.FAILED, t.get(type).log)
+            OperationState.SKIP -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.SKIPPED)
+            else -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.COMMITTED)
         }
         t.update(dataType = type, progress = 1f)
         t.update(processingIndex = t.processingIndex + 1)

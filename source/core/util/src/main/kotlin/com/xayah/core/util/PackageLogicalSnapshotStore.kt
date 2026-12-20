@@ -75,7 +75,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
     /** Preserve every old representation. Publish only after all new metadata has been read back. */
     fun commitAdvance(
         build: Logical.Build, uploads: Map<String, SnapshotCommitCoordinator.UploadObject>, expectedHead: Chain.SnapshotHead,
-        previous: Logical.Manifest, onProgress: (String) -> Unit = {},
+        previous: Logical.Manifest, publishHead: Boolean = true, onProgress: (String) -> Unit = {},
     ): Chain.SnapshotHead = synchronized(SnapshotCommitCoordinator.SNAPSHOT_STORE_LOCK) {
         val manifest = build.manifest
         Logical.validate(manifest)
@@ -161,6 +161,10 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         verifyBackupMetadata(manifest)
         onProgress("Verified representation ${manifest.representationId} bytes=${text.toByteArray(Charsets.UTF_8).size}")
         if (legacy.readHead() != expectedHead) throw SnapshotStoreException("Snapshot head changed before publication")
+        if (!publishHead) {
+            onProgress("Staged logical snapshot ${manifest.snapshotId} representation=${manifest.representationId} for batch head publication")
+            return@synchronized newHead
+        }
         try {
             store.replaceTextStrict(legacy.headPath(), Chain.serializeHead(newHead))
             if (legacy.readHead() != newHead) throw SnapshotStoreException("Logical head read-back mismatch")

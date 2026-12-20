@@ -99,9 +99,56 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
     @Inject
     lateinit var snapshots: PackagesSnapshotRestoreUtil
 
+    private data class PackageRestoreBatch(
+        val tracker: com.xayah.core.util.PackageCrossTypeTracker,
+        var pinnedHeadLoaded: Boolean = false,
+        var pinnedHead: com.xayah.core.util.FileSnapshotChainUtil.SnapshotHead? = null,
+    )
+
+    private var currentRestoreBatch: PackageRestoreBatch? = null
+
+    override suspend fun onPackageRestoreStart(p: PackageEntity, t: TaskDetailPackageEntity) {
+        currentRestoreBatch = PackageRestoreBatch(
+            tracker = com.xayah.core.util.PackageCrossTypeTracker("restore", p.packageName, p.userId),
+        )
+    }
+
+    override fun shouldAbortRemainingRestoreTypes(t: TaskDetailPackageEntity): Boolean {
+        return currentRestoreBatch?.tracker?.hasFailure == true
+    }
+
+    override suspend fun onPackageRestoreEnd(p: PackageEntity, t: TaskDetailPackageEntity) {
+        val batch = currentRestoreBatch ?: return
+        currentRestoreBatch = null
+        if (!t.isSuccess && batch.tracker.hasFailure) {
+            val summary = batch.tracker.formatSummary()
+            log { summary }
+            t.update(dataType = DataType.PACKAGE_USER, log = "${t.userInfo.log}\n$summary".trim())
+        }
+    }
+
+    private fun recordRestoreOutcome(type: DataType, t: TaskDetailPackageEntity) {
+        val batch = currentRestoreBatch ?: return
+        val info = when (type) {
+            DataType.PACKAGE_APK -> t.apkInfo
+            DataType.PACKAGE_USER -> t.userInfo
+            DataType.PACKAGE_USER_DE -> t.userDeInfo
+            DataType.PACKAGE_DATA -> t.dataInfo
+            DataType.PACKAGE_OBB -> t.obbInfo
+            DataType.PACKAGE_MEDIA -> t.mediaInfo
+            else -> return
+        }
+        when (info.state) {
+            com.xayah.core.model.OperationState.ERROR -> batch.tracker.record(type.type, com.xayah.core.util.TypeCommitState.FAILED, info.log)
+            com.xayah.core.model.OperationState.SKIP -> batch.tracker.record(type.type, com.xayah.core.util.TypeCommitState.SKIPPED)
+            else -> batch.tracker.record(type.type, com.xayah.core.util.TypeCommitState.COMMITTED)
+        }
+    }
+
     override suspend fun restore(type: DataType, userId: Int, p: PackageEntity, t: TaskDetailPackageEntity, srcDir: String) {
         val phase = try { beginRestorePhase() } catch (error: Exception) {
             t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = error.message)
+            recordRestoreOutcome(type, t)
             t.update(processingIndex = t.processingIndex + 1)
             return
         }
@@ -115,6 +162,7 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
                 } else preferred
             } catch (e: java.io.IOException) {
                 t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = e.message)
+                recordRestoreOutcome(type, t)
                 t.update(processingIndex = t.processingIndex + 1)
                 return
             }
@@ -125,15 +173,38 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
                 throw error
             } catch (error: Exception) {
                 t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = error.message)
+                recordRestoreOutcome(type, t)
                 t.update(processingIndex = t.processingIndex + 1)
                 return
             }
-            if (dav != null && type != DataType.PACKAGE_APK &&
-                snapshots.tryRestore(dav, mRemotePath, remoteAppDir, userId, p, type, t)
-            ) {
-                t.update(dataType = type, progress = 1f)
-                t.update(processingIndex = t.processingIndex + 1)
-                return
+            if (dav != null && type != DataType.PACKAGE_APK) {
+                val batch = currentRestoreBatch
+                val pinnedHead = if (batch != null) {
+                    if (!batch.pinnedHeadLoaded) {
+                        batch.pinnedHead = try {
+                            snapshots.resolveRestoreHead(dav, mRemotePath, remoteAppDir, p)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = error.message)
+                            recordRestoreOutcome(type, t)
+                            t.update(processingIndex = t.processingIndex + 1)
+                            return
+                        }
+                        batch.pinnedHeadLoaded = true
+                    }
+                    batch.pinnedHead
+                } else null
+                if (snapshots.tryRestore(
+                        dav, mRemotePath, remoteAppDir, userId, p, type, t,
+                        pinnedHead = pinnedHead, hasPinnedHead = batch != null,
+                    )
+                ) {
+                    recordRestoreOutcome(type, t)
+                    t.update(dataType = type, progress = 1f)
+                    t.update(processingIndex = t.processingIndex + 1)
+                    return
+                }
             }
             mPackagesRestoreUtil.download(client = mClient, p = p, t = t, dataType = type, srcDir = remoteAppDir, dstDir = srcDir, cacheNamespace = "${mCloudEntity.name}|$remoteAppDir") { mP, mT, _, mPath ->
                 if (type == DataType.PACKAGE_APK) {
@@ -143,6 +214,7 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
                 }
             }
 
+            recordRestoreOutcome(type, t)
             t.update(dataType = type, progress = 1f)
             t.update(processingIndex = t.processingIndex + 1)
         } finally { if (phase) endRestorePhase() }

@@ -348,6 +348,7 @@ class SnapshotCommitCoordinator(
         uploads: Map<String, UploadObject>,
         expectedHeadId: String? = manifest.parentSnapshotId,
         previous: FileSnapshotChainUtil.SnapshotManifest? = null,
+        publishHead: Boolean = true,
         onProgress: (String) -> Unit = {},
     ): FileSnapshotChainUtil.SnapshotHead = synchronized(SNAPSHOT_STORE_LOCK) {
         val validation = FileSnapshotChainUtil.validateManifest(manifest)
@@ -422,6 +423,10 @@ class SnapshotCommitCoordinator(
         )
         val headValidation = FileSnapshotChainUtil.validateHead(newHead)
         if (!headValidation.ok) throw SnapshotStoreException("Invalid head: ${headValidation.errors.joinToString("; ")}")
+        if (!publishHead) {
+            onProgress("Staged snapshot ${manifest.snapshotId} for batch head publication")
+            return@synchronized newHead
+        }
         onProgress("Publishing snapshot head")
         try {
             store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(newHead))
@@ -440,6 +445,65 @@ class SnapshotCommitCoordinator(
             throw failure
         }
         onProgress("Committed head -> ${manifest.snapshotId}")
+        newHead
+    }
+
+    /**
+     * Atomically publishes multiple staged DataType updates into a single `head` transition.
+     * Ensures cross-DataType atomicity: either all updated DataTypes become visible together,
+     * or the previous `head` remains intact.
+     */
+    fun publishBatchHead(
+        expectedHead: FileSnapshotChainUtil.SnapshotHead?,
+        updates: List<PendingHeadUpdate>,
+        onProgress: (String) -> Unit = {},
+    ): FileSnapshotChainUtil.SnapshotHead = synchronized(SNAPSHOT_STORE_LOCK) {
+        if (updates.isEmpty()) {
+            return@synchronized expectedHead ?: FileSnapshotChainUtil.SnapshotHead(
+                schemaVersion = FileSnapshotChainUtil.SCHEMA_VERSION,
+                snapshots = emptyMap(),
+                representations = emptyMap(),
+            )
+        }
+        val oldHead = readHead()
+        if (oldHead != expectedHead) {
+            throw SnapshotStoreException("Snapshot head changed before batch publication")
+        }
+        val nextSnapshots = LinkedHashMap(oldHead?.snapshots ?: emptyMap())
+        val nextRepresentations = LinkedHashMap(oldHead?.representations ?: emptyMap())
+        for (update in updates) {
+            nextSnapshots[update.dataType] = update.snapshotId
+            if (update.representationId != null) {
+                nextRepresentations[update.dataType] = update.representationId
+            } else {
+                nextRepresentations.remove(update.dataType)
+            }
+        }
+        val newHead = FileSnapshotChainUtil.SnapshotHead(
+            schemaVersion = oldHead?.schemaVersion ?: FileSnapshotChainUtil.SCHEMA_VERSION,
+            snapshots = nextSnapshots,
+            representations = nextRepresentations,
+        )
+        val headValidation = FileSnapshotChainUtil.validateHead(newHead)
+        if (!headValidation.ok) throw SnapshotStoreException("Invalid batch head: ${headValidation.errors.joinToString("; ")}")
+        onProgress("Publishing batch snapshot head (${updates.joinToString(",") { it.dataType }})")
+        try {
+            store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(newHead))
+            val headReadBack = readHead()
+                ?: throw SnapshotStoreException("Head missing after batch write: ${headPath()}")
+            if (headReadBack != newHead) {
+                throw SnapshotStoreException("Batch head read-back mismatch")
+            }
+        } catch (failure: Exception) {
+            try {
+                rollbackHeadIfSafe(newHead, oldHead, onProgress)
+            } catch (rollback: Exception) {
+                failure.addSuppressed(rollback)
+                onProgress("Batch head rollback deferred: ${rollback.message}; old objects/manifests remain available")
+            }
+            throw failure
+        }
+        onProgress("Committed batch head for ${updates.size} data types")
         newHead
     }
 
