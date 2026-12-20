@@ -429,7 +429,11 @@ class SnapshotCommitCoordinator(
         }
         onProgress("Publishing snapshot head")
         try {
-            store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(newHead))
+            store.replaceTextIfMatchStrict(
+                headPath(),
+                oldHead?.let(FileSnapshotChainUtil::serializeHead),
+                FileSnapshotChainUtil.serializeHead(newHead),
+            )
             val headReadBack = readHead()
                 ?: throw SnapshotStoreException("Head missing after write: ${headPath()}")
             if (headReadBack != newHead) {
@@ -488,7 +492,11 @@ class SnapshotCommitCoordinator(
         if (!headValidation.ok) throw SnapshotStoreException("Invalid batch head: ${headValidation.errors.joinToString("; ")}")
         onProgress("Publishing batch snapshot head (${updates.joinToString(",") { it.dataType }})")
         try {
-            store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(newHead))
+            store.replaceTextIfMatchStrict(
+                headPath(),
+                oldHead?.let(FileSnapshotChainUtil::serializeHead),
+                FileSnapshotChainUtil.serializeHead(newHead),
+            )
             val headReadBack = readHead()
                 ?: throw SnapshotStoreException("Head missing after batch write: ${headPath()}")
             if (headReadBack != newHead) {
@@ -522,7 +530,7 @@ class SnapshotCommitCoordinator(
         if (previous == null) {
             throw SnapshotStoreException("No previous head; preserve new metadata and publisher recovery record: ${headPath()}")
         }
-        store.replaceTextStrict(headPath(), FileSnapshotChainUtil.serializeHead(previous))
+        store.replaceTextIfMatchStrict(headPath(), actualText, FileSnapshotChainUtil.serializeHead(previous))
         if (readHead() != previous) throw SnapshotStoreException("Rollback head read-back mismatch: ${headPath()}")
         onProgress("Rolled back head; previous snapshots=${previous.snapshots.size}; no object/manifest deletion")
     }

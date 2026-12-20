@@ -434,7 +434,9 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
             val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
             SnapshotCommitCoordinator(dav, root).readHead()?.let { head ->
                 val pointer = "$dir/${FileSnapshotChainUtil.HEAD_FILE_NAME}"
-                dav.replaceTextStrict(pointer, FileSnapshotChainUtil.serializeHead(head))
+                val existing = dav.readTextStrict(pointer)
+                val serialized = FileSnapshotChainUtil.serializeHead(head)
+                dav.replaceTextIfMatchStrict(pointer, existing, serialized)
                 check(FileSnapshotChainUtil.parseHead(dav.readTextStrict(pointer)) == head)
             }
         }

@@ -90,7 +90,23 @@ internal class WebDavTextPublisher(
     }
 
     /** MOVE is attempted for compatibility; a verified direct PUT is the backend-independent fallback. */
-    fun replace(path: String, text: String) = synchronized(publicationLock) {
+    fun replace(path: String, text: String) = replaceInternal(path, text, enforceExpected = false, expectedOldText = null)
+
+    /**
+     * Compare-and-swap head publication.
+     * Rejects publication if the current remote head does not strictly match [expectedOldText].
+     * When the remote already exists and exposes a strong ETag, prefers conditional PUT with If-Match
+     * over unconditional MOVE Overwrite:T so concurrent external edits are never silently overwritten.
+     */
+    fun replaceIfMatch(path: String, expectedOldText: String?, newText: String) =
+        replaceInternal(path, newText, enforceExpected = true, expectedOldText = expectedOldText)
+
+    private fun replaceInternal(
+        path: String,
+        text: String,
+        enforceExpected: Boolean,
+        expectedOldText: String?,
+    ) = synchronized(publicationLock) {
         val normalized = normalize(path)
         if (!isValidHead(text) || text.toByteArray(Charsets.UTF_8).size > MAX_HEAD_BYTES) {
             throw IOException("无效/过大的head正文：$normalized")
@@ -98,6 +114,9 @@ internal class WebDavTextPublisher(
         settlePrevious(normalized, text)
         val old = get(normalized)
         if (old != null && !valid(old)) throw IOException("旧head不可解析，禁止覆盖：$normalized")
+        if (enforceExpected && !matches(old, expectedOldText)) {
+            throw IOException("head已被并发或外部修改（CAS不匹配），拒绝覆盖：$normalized")
+        }
         if (matches(old, text)) return@synchronized
         val record = Recovery(path = normalized, transactionId = UUID.randomUUID().toString(),
             oldText = old?.text(), oldSha256 = old?.text()?.let(::sha256), newText = text, newSha256 = sha256(text))
@@ -108,26 +127,32 @@ internal class WebDavTextPublisher(
         val temp = tempPath(record)
         var failure: IOException? = null
         try {
-            putNewVerified(temp, text, MAX_HEAD_BYTES)
             val beforeMove = get(normalized)
-            if (!matches(beforeMove, record.oldText)) throw IOException("MOVE前head已改变，拒绝覆盖：$normalized")
-            try {
-                writeHttp.newCall(request(temp).method("MOVE", null).header("Destination", url(normalized).toString())
-                    .header("Overwrite", "T").build()).execute().use { response ->
-                    if (response.code !in setOf(200, 201, 204)) throw httpFailure("MOVE", "$temp -> $normalized", response)
+            if (!matches(beforeMove, record.oldText)) throw IOException("写入前head已改变，拒绝覆盖：$normalized")
+            val preferConditionalPut = enforceExpected && beforeMove != null && beforeMove.etag != null
+            if (!preferConditionalPut) {
+                putNewVerified(temp, text, MAX_HEAD_BYTES)
+                val rechecked = get(normalized)
+                if (!matches(rechecked, record.oldText)) throw IOException("MOVE前head已改变，拒绝覆盖：$normalized")
+                val overwriteHeader = if (record.oldText == null) "F" else "T"
+                try {
+                    writeHttp.newCall(request(temp).method("MOVE", null).header("Destination", url(normalized).toString())
+                        .header("Overwrite", overwriteHeader).build()).execute().use { response ->
+                        if (response.code !in setOf(200, 201, 204)) throw httpFailure("MOVE", "$temp -> $normalized", response)
+                    }
+                } catch (moveFailure: IOException) {
+                    failure = moveFailure
+                    report("head发布 planId=${record.transactionId} MOVE失败，复核后尝试PUT：${moveFailure.message}")
                 }
-            } catch (moveFailure: IOException) {
-                failure = moveFailure
-                report("head发布 planId=${record.transactionId} MOVE失败，复核后尝试PUT：${moveFailure.message}")
+                val afterMove = get(normalized)
+                if (matches(afterMove, text)) {
+                    confirmed(record, serialized, "MOVE/响应复核")
+                    return@synchronized
+                }
+                if (!matches(afterMove, record.oldText)) throw IOException("MOVE后head既非旧正文也非新正文，禁止盲目PUT：$normalized", failure)
             }
-            var actual = get(normalized)
-            if (matches(actual, text)) {
-                confirmed(record, serialized, "MOVE/响应复核")
-                return@synchronized
-            }
-            if (!matches(actual, record.oldText)) throw IOException("MOVE后head既非旧正文也非新正文，禁止盲目PUT：$normalized", failure)
             // Strong ETags protect a capable backend. Others use the immediately checked old body under the same-phone gate.
-            actual = get(normalized)
+            var actual = get(normalized)
             if (!matches(actual, record.oldText)) throw IOException("PUT前head已改变，拒绝覆盖：$normalized")
             val put = request(normalized).put(text.toRequestBody(JSON))
             if (actual == null) put.header("If-None-Match", "*") else actual.etag?.let { put.header("If-Match", it) }
@@ -140,7 +165,7 @@ internal class WebDavTextPublisher(
             }
             actual = get(normalized)
             if (!matches(actual, text)) throw IOException("正式head PUT后读回校验失败：$normalized", failure)
-            confirmed(record, serialized, "PUT回退+精确读回")
+            confirmed(record, serialized, if (preferConditionalPut) "条件PUT(If-Match)+精确读回" else "PUT回退+精确读回")
         } catch (publicationFailure: IOException) {
             // A timeout can occur after a real commit. Confirm it before attempting any restoration.
             val readback = runCatching { get(normalized) }

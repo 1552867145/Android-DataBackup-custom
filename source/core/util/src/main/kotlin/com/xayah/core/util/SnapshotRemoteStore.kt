@@ -62,6 +62,19 @@ interface SnapshotRemoteStore {
      */
     fun replaceTextStrict(path: String, text: String)
 
+    /**
+     * Compare-and-swap 替换一个文本文件（仅用于可变 head 指针）。
+     * 仅当远端当前内容严格等于 [expectedText]（null 表示尚不存在）时才写入 [newText]；
+     * 若远端已被并发或外部改动，必须抛出异常拒绝静默覆盖。
+     */
+    fun replaceTextIfMatchStrict(path: String, expectedText: String?, newText: String) {
+        val current = readTextStrict(path)
+        if (current != expectedText) {
+            throw SnapshotStoreException("Head CAS mismatch for $path")
+        }
+        replaceTextStrict(path, newText)
+    }
+
     fun deleteFileStrict(path: String)
 
     fun deleteDirRecursivelyStrict(dir: String)

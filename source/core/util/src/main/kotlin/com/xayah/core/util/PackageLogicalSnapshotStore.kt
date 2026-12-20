@@ -193,7 +193,11 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             return@synchronized newHead
         }
         try {
-            store.replaceTextStrict(legacy.headPath(), Chain.serializeHead(newHead))
+            store.replaceTextIfMatchStrict(
+                legacy.headPath(),
+                expectedHead?.let(Chain::serializeHead),
+                Chain.serializeHead(newHead),
+            )
             if (legacy.readHead() != newHead) throw SnapshotStoreException("Logical head read-back mismatch")
             // Only metadata/layout checks: daily backup never re-downloads old object bytes.
             verifyBackupMetadata(manifest)

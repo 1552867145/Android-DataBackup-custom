@@ -480,4 +480,41 @@ class WebDavTextPublisherTest {
             }
         }
     }
+
+    @Test
+    fun replaceIfMatchRejectsConcurrentExternalModification() {
+        val remote = Remote(initial = third)
+        val failure = assertThrows(IOException::class.java) {
+            remote.publisher().replaceIfMatch(head, old, new)
+        }
+        assertTrue(failure.message!!.contains("CAS"))
+        assertEquals(third, remote.stored())
+        assertNull(remote.stored(remote.sidecar))
+    }
+
+    @Test
+    fun replaceIfMatchPrefersConditionalPutOverUnconditionalMoveWhenStrongEtagPresent() {
+        val remote = Remote(initial = old).apply {
+            move = Move.SUCCESS
+            strongEtag = true
+        }
+        remote.publisher().replaceIfMatch(head, old, new)
+        assertEquals(new, remote.stored())
+        assertTrue(remote.requests.none { it.method == "MOVE" })
+        val formalPut = remote.requests.single { it.method == "PUT" && it.url.encodedPath.endsWith("/.incremental-head.json") }
+        assertNotNull(formalPut.header("If-Match"))
+    }
+
+    @Test
+    fun replaceIfMatchFirstCreateUsesNoOverwriteMoveAndIfNoneMatchPut() {
+        val remote = Remote(initial = null).apply {
+            move = Move.FAIL
+        }
+        remote.publisher().replaceIfMatch(head, null, new)
+        assertEquals(new, remote.stored())
+        val moveReq = remote.requests.single { it.method == "MOVE" }
+        assertEquals("F", moveReq.header("Overwrite"))
+        val formalPut = remote.requests.single { it.method == "PUT" && it.url.encodedPath.endsWith("/.incremental-head.json") }
+        assertEquals("*", formalPut.header("If-None-Match"))
+    }
 }
