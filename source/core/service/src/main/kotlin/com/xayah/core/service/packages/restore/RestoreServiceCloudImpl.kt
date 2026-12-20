@@ -158,7 +158,9 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
             val remoteAppDir = try {
                 if (store != null && !store.existsStrict(preferred)) {
                     val alternate = if (mPkgOnlyDir) p.archivesRelativeDir else p.legacyArchivesRelativeDir
-                    "$mRemoteAppsDir/$alternate"
+                    val altPath = "$mRemoteAppsDir/$alternate"
+                    if (store.existsStrict(altPath)) altPath
+                    else throw java.io.IOException("Selected restore directory does not exist: $preferred")
                 } else preferred
             } catch (e: java.io.IOException) {
                 t.update(type, state = com.xayah.core.model.OperationState.ERROR, progress = 1f, log = e.message)
