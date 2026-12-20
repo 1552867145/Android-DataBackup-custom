@@ -37,6 +37,7 @@ import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
@@ -73,6 +74,18 @@ data class StrictFileTreeScanResult(
     val snapshotEntries: List<FileSnapshotChainUtil.SnapshotEntry>? = null,
 ) : Closeable {
     override fun close() { (snapshotEntries as? Closeable)?.close() }
+}
+
+internal fun <T> resumeIfActive(continuation: CancellableContinuation<T>, value: T): Boolean {
+    if (!continuation.isActive) return false
+    continuation.resume(value)
+    return true
+}
+
+internal fun <T> resumeWithExceptionIfActive(continuation: CancellableContinuation<T>, exception: Throwable): Boolean {
+    if (!continuation.isActive) return false
+    continuation.resumeWithException(exception)
+    return true
 }
 
 class RemoteRootService(private val context: Context) {
@@ -148,7 +161,7 @@ class RemoteRootService(private val context: Context) {
                     mConnection = object : ServiceConnection {
                         override fun onServiceConnected(name: ComponentName, service: IBinder) {
                             mService = IRemoteRootService.Stub.asInterface(service)
-                            if (continuation.context.isActive) continuation.resume(mService!!)
+                            resumeIfActive(continuation, mService!!)
                         }
 
                         override fun onServiceDisconnected(name: ComponentName) {
@@ -156,7 +169,7 @@ class RemoteRootService(private val context: Context) {
                             mConnection = null
                             val msg = "Service disconnected.${scanStatus()}"
                             log { msg }
-                            if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
+                            resumeWithExceptionIfActive(continuation, RemoteException(msg))
                         }
 
                         override fun onBindingDied(name: ComponentName) {
@@ -164,7 +177,7 @@ class RemoteRootService(private val context: Context) {
                             mConnection = null
                             val msg = "Binding died.${scanStatus()}"
                             log { msg }
-                            if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
+                            resumeWithExceptionIfActive(continuation, RemoteException(msg))
                         }
 
                         override fun onNullBinding(name: ComponentName) {
@@ -172,7 +185,7 @@ class RemoteRootService(private val context: Context) {
                             mConnection = null
                             val msg = "Null binding."
                             log { msg }
-                            if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
+                            resumeWithExceptionIfActive(continuation, RemoteException(msg))
                         }
                     }
                     RootService.bind(intent, mConnection!!)
