@@ -61,13 +61,24 @@ object NotificationUtil {
         }
     }
 
+    internal val ForegroundNotificationSmallIcon: Int
+        get() = R.mipmap.ic_launcher
+
+    internal fun buildForegroundNotificationBuilder(
+        context: Context,
+        pendingIntent: PendingIntent?,
+    ): NotificationCompat.Builder =
+        NotificationCompat.Builder(context, ForegroundServiceChannelId)
+            .setSmallIcon(ForegroundNotificationSmallIcon)
+            .setContentIntent(pendingIntent)
+
     fun getForegroundNotification(context: Context) = run {
-        val pendingIntent: PendingIntent = context.packageManager.getLaunchIntentForPackage(context.packageName).let { intent ->
+        val pendingIntent: PendingIntent? = context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { intent ->
             PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
         }
 
         createChannelIfNecessary(context)
-        NotificationCompat.Builder(context, ForegroundServiceChannelId).setContentIntent(pendingIntent).build()
+        buildForegroundNotificationBuilder(context, pendingIntent).build()
     }
 
     fun getProgressNotificationBuilder(context: Context) =
