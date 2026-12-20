@@ -267,10 +267,17 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         val next = requireNotNull(scan(src, type, current, false, stats, forced)) {
                             "Snapshot source disappeared during retry: source=$src type=${type.type} forcedPaths=$forced"
                         }
-                        // H12: release superseded scan indices immediately instead of accumulating across retries.
-                        ownedScans.forEach { old -> if (old !== next) root.releaseSnapshotScan(old) }
-                        ownedScans.clear()
-                        ownedScans.add(next)
+                        // H12: release superseded scan indices immediately while keeping `current` alive
+                        // so PackageSnapshotStableRetry.changedPaths(entries, refreshed) can diff them.
+                        ownedScans.removeAll { old ->
+                            if (old !== current && old !== next) {
+                                root.releaseSnapshotScan(old)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (ownedScans.none { it === next }) ownedScans.add(next)
                         PackageSnapshotPlan.validateTree(next, PackagesSnapshotRules.forType(type))
                         next
                     },
