@@ -138,7 +138,11 @@ object PackageSnapshotPacking {
             }
         }
         SnapshotTar.writePlan(list.outputStream(), members)
-        val (verified, md5) = verifyPartsAndDigest(root, partFiles, list, compressionType)
+        val (verified, md5) = try {
+            verifyPartsAndDigest(root, partFiles, list, compressionType)
+        } catch (e: IllegalArgumentException) {
+            return Result(packingFailure = IOException("Archive verification detected mid-pack change: ${e.message}", e))
+        }
         if (verified.changes.isNotEmpty()) return Result(changedPaths = verified.changes.mapTo(linkedSetOf()) { it.path })
 
         val plan = SplitUtil.validateStreamingArchivePlan(
