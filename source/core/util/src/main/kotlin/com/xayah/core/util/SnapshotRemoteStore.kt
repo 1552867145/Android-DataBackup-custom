@@ -87,4 +87,24 @@ interface SnapshotRemoteStore {
     fun deleteDirRecursivelyStrict(dir: String)
 
     fun mkdirsStrict(dir: String)
+
+    /**
+     * Optional transfer metrics hook for logging. Backends that do not track
+     * transfer counts/bytes return null.
+     */
+    fun measureTransfers(): (() -> String)? = null
+
+    /**
+     * Read-only maintenance reader for preview and GC restore guard.
+     * Unknown backends default to a generic read-only adapter over this store.
+     */
+    fun maintenanceReader(remote: String): PackageMaintenanceReadStore =
+        SnapshotRemoteStoreMaintenanceReader(this, remote)
+
+    /**
+     * Whether this backend is explicitly qualified for destructive maintenance (GC deletion).
+     * Unknown backends default to false (preview-only, no deletion).
+     */
+    val supportsMaintenanceDeletion: Boolean
+        get() = false
 }

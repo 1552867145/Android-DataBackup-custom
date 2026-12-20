@@ -48,7 +48,7 @@ import com.xayah.core.model.database.PackageUpdateEntity
 import com.xayah.core.model.database.asExternalModel
 import com.xayah.core.rootservice.parcelables.PathParcelable
 import com.xayah.core.network.client.CloudClient
-import com.xayah.core.network.client.WebDAVClientImpl
+import com.xayah.core.util.SnapshotRemoteStore
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.ConfigsPackageRestoreName
 import com.xayah.core.util.DateUtil
@@ -722,7 +722,7 @@ class AppsRepo @Inject constructor(
         cloudRepo.withClient(cloudName) { client, entity ->
             val remote = entity.remote
             // Restore scans alone read retirement state; daily backup GET behavior is unchanged.
-            val gcRestore = (client as? WebDAVClientImpl)?.let { PackageGcRestoreGuard(it.maintenanceReader(remote), remote) }
+            val gcRestore = (client as? SnapshotRemoteStore)?.let { PackageGcRestoreGuard(it.maintenanceReader(remote), remote) }
             val path = pathUtil.getCloudRemoteAppsDir(remote)
             if (client.exists(path)) {
                 val paths = client.walkFileTree(path)

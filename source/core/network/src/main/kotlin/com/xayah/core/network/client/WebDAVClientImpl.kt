@@ -77,7 +77,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         }
     }
 
-    fun measureTransfers(): () -> String {
+    override fun measureTransfers(): () -> String {
         val start = System.nanoTime()
         val get = getBytes.get()
         val put = putBytes.get()
@@ -436,7 +436,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     private fun authorizationHeader(): String = Credentials.basic(entity.user, entity.pass)
 
     /** Read-only packages metadata preview. Redirects cannot escape into an object GET. */
-    fun maintenanceReader(remote: String): PackageMaintenanceReadStore = WebDavMaintenanceReader(
+    override fun maintenanceReader(remote: String): PackageMaintenanceReadStore = WebDavMaintenanceReader(
         remote = remote,
         host = entity.host.toHttpUrl(),
         http = requireHttpClient().newBuilder().followRedirects(false).followSslRedirects(false).build(),

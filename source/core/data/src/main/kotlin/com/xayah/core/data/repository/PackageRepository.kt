@@ -9,7 +9,7 @@ import com.xayah.core.datastore.readReloadDumpApk
 import com.xayah.core.model.CompressionType
 import com.xayah.core.model.DataState
 import com.xayah.core.model.DataType
-import com.xayah.core.network.client.WebDAVClientImpl
+import com.xayah.core.util.SnapshotRemoteStore
 import com.xayah.core.util.SnapshotCommitCoordinator
 import com.xayah.core.model.OpType
 import com.xayah.core.model.SortType
@@ -1126,7 +1126,7 @@ class PackageRepository @Inject constructor(
                         }
 
                         // Snapshot-only data has no legacy tar in the package version directory.
-                        if (client is WebDAVClientImpl) {
+                        if (client is SnapshotRemoteStore) {
                             SnapshotCommitCoordinator(client, dir).readHead()?.snapshots?.keys?.forEach { key ->
                                 when (key) {
                                     DataType.PACKAGE_USER.type -> dataStates.userState = DataState.Selected

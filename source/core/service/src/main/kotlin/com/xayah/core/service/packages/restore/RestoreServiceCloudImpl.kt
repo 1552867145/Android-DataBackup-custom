@@ -14,7 +14,7 @@ import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.network.client.CloudClient
-import com.xayah.core.network.client.WebDAVClientImpl
+import com.xayah.core.util.SnapshotRemoteStore
 import com.xayah.core.service.util.PackagesSnapshotRestoreUtil
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.service.util.CommonBackupUtil
@@ -64,8 +64,8 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
                 mCloudEntity = e
                 mClient = c
             }
-            (mClient as? WebDAVClientImpl)?.let { dav ->
-                val lease = PackageMaintenanceGate.acquire(mContext.cacheDir, "WebDAV packages restore task ${mTaskEntity.id}")
+            (mClient as? SnapshotRemoteStore)?.let { store ->
+                val lease = PackageMaintenanceGate.acquire(mContext.cacheDir, "Snapshot packages restore task ${mTaskEntity.id}")
                 try {
                     synchronized(restoreStateLock) {
                         check(!restoreDestroyRequested && restoreLease == null) { "云端恢复已停止，拒绝重新启动" }
@@ -75,7 +75,7 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
                     lease.close()
                     throw error
                 }
-                gcRestore = PackageGcRestoreGuard(dav.maintenanceReader(mCloudEntity.remote), mCloudEntity.remote)
+                gcRestore = PackageGcRestoreGuard(store.maintenanceReader(mCloudEntity.remote), mCloudEntity.remote)
             }
 
             mRemotePath = mCloudEntity.remote
@@ -154,9 +154,9 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
         }
         try {
             val preferred = getRemoteAppDir(p)
-            val dav = mClient as? WebDAVClientImpl
+            val store = mClient as? SnapshotRemoteStore
             val remoteAppDir = try {
-                if (dav != null && !dav.existsStrict(preferred)) {
+                if (store != null && !store.existsStrict(preferred)) {
                     val alternate = if (mPkgOnlyDir) p.archivesRelativeDir else p.legacyArchivesRelativeDir
                     "$mRemoteAppsDir/$alternate"
                 } else preferred
@@ -177,12 +177,12 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
                 t.update(processingIndex = t.processingIndex + 1)
                 return
             }
-            if (dav != null && type != DataType.PACKAGE_APK) {
+            if (store != null && type != DataType.PACKAGE_APK) {
                 val batch = currentRestoreBatch
                 val pinnedHead = if (batch != null) {
                     if (!batch.pinnedHeadLoaded) {
                         batch.pinnedHead = try {
-                            snapshots.resolveRestoreHead(dav, mRemotePath, remoteAppDir, p)
+                            snapshots.resolveRestoreHead(store, mRemotePath, remoteAppDir, p)
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
@@ -196,7 +196,7 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
                     batch.pinnedHead
                 } else null
                 if (snapshots.tryRestore(
-                        dav, mRemotePath, remoteAppDir, userId, p, type, t,
+                        store, mRemotePath, remoteAppDir, userId, p, type, t,
                         pinnedHead = pinnedHead, hasPinnedHead = batch != null,
                     )
                 ) {
@@ -252,7 +252,7 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
     }
 
     private fun beginRestorePhase(): Boolean {
-        if (mClient !is WebDAVClientImpl) return false
+        if (mClient !is SnapshotRemoteStore) return false
         synchronized(restoreStateLock) {
             check(!restoreDestroyRequested && !restoreReleaseRequested && restoreLease != null) {
                 "云端恢复操作已停止，拒绝读取或安装备份对象"

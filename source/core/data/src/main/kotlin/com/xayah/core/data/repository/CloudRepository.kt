@@ -639,16 +639,18 @@ class CloudRepository @Inject constructor(
         ShellResult(code = code, input = listOf(), out = out)
     }
 
-    suspend fun verifyWebDavSnapshots(checkActive: () -> Unit): Long {
+    suspend fun verifyCloudSnapshots(checkActive: () -> Unit): Long {
         val name = context.readCloudActivatedAccountName().first()
-        check(queryByName(name)?.type == com.xayah.core.model.CloudType.WEBDAV) { "No active WebDAV account" }
         var checked = 0L
         withClient(name) { client, entity ->
-            check(client is com.xayah.core.util.SnapshotRemoteStore)
-            checked = com.xayah.core.util.SnapshotCommitCoordinator.verifyAllPackages(client, entity.remote, checkActive)
+            val store = client as? com.xayah.core.util.SnapshotRemoteStore
+                ?: error("Active cloud account '$name' does not support snapshot storage")
+            checked = com.xayah.core.util.SnapshotCommitCoordinator.verifyAllPackages(store, entity.remote, checkActive)
         }
         return checked
     }
+
+    suspend fun verifyWebDavSnapshots(checkActive: () -> Unit): Long = verifyCloudSnapshots(checkActive)
 
     suspend fun getClient(name: String? = null): Pair<CloudClient, CloudEntity> {
         val entity = queryByName(name ?: context.readCloudActivatedAccountName().first())

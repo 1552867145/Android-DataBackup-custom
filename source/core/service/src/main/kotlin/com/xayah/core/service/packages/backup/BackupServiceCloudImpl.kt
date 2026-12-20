@@ -18,7 +18,7 @@ import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.model.util.get
 import com.xayah.core.network.client.CloudClient
-import com.xayah.core.network.client.WebDAVClientImpl
+import com.xayah.core.util.SnapshotRemoteStore
 import com.xayah.core.service.util.PackagesSnapshotBackupUtil
 import com.xayah.core.util.FileSnapshotChainUtil
 import com.xayah.core.util.SnapshotCommitCoordinator
@@ -79,11 +79,11 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
                 mCloudEntity = e
                 mClient = c
             }
-            if (mClient is WebDAVClientImpl) {
+            if (mClient is SnapshotRemoteStore) {
                 phase = beginMaintenancePhase(requireLease = false)
-                val lease = PackageMaintenanceGate.acquire(mContext.cacheDir, "WebDAV packages backup task ${mTaskEntity.id}")
+                val lease = PackageMaintenanceGate.acquire(mContext.cacheDir, "Snapshot packages backup task ${mTaskEntity.id}")
                 synchronized(maintenanceStateLock) { maintenanceLease = lease }
-                log { "Local maintenance gate acquired for WebDAV packages backup." }
+                log { "Local maintenance gate acquired for snapshot packages backup." }
             }
 
             mRemotePath = mCloudEntity.remote
@@ -100,7 +100,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         } catch (e: Throwable) {
             maintenanceInitializationFailure = e.message ?: e.javaClass.simpleName
             releaseMaintenanceLease()
-            if (::mClient.isInitialized && mClient is WebDAVClientImpl) runCatching { mClient.disconnect() }
+            if (::mClient.isInitialized && mClient is SnapshotRemoteStore) runCatching { mClient.disconnect() }
             throw e
         } finally {
             if (phase) endMaintenancePhase()
@@ -111,10 +111,10 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         if (!::mClient.isInitialized && maintenanceInitializationFailure != null) {
             error("Cloud target initialization failed: $maintenanceInitializationFailure")
         }
-        if (::mClient.isInitialized && mClient is WebDAVClientImpl) {
+        if (::mClient.isInitialized && mClient is SnapshotRemoteStore) {
             synchronized(maintenanceStateLock) {
                 check(!maintenanceDestroyRequested && maintenanceLease != null) {
-                    "WebDAV packages backup blocked: local maintenance gate is not held or service was stopped. ${maintenanceInitializationFailure.orEmpty()}"
+                    "Snapshot packages backup blocked: local maintenance gate is not held or service was stopped. ${maintenanceInitializationFailure.orEmpty()}"
                 }
             }
         }
@@ -208,7 +208,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         if (requireLease && !::mClient.isInitialized && maintenanceInitializationFailure != null) {
             error("Cloud target initialization failed: $maintenanceInitializationFailure")
         }
-        if (!::mClient.isInitialized || mClient !is WebDAVClientImpl) return false
+        if (!::mClient.isInitialized || mClient !is SnapshotRemoteStore) return false
         synchronized(maintenanceStateLock) {
             check(!maintenanceDestroyRequested) { "WebDAV packages backup service was stopped" }
             if (requireLease) requireMaintenanceLease()
@@ -258,17 +258,17 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     override val mRemoteIncremental: Boolean = true
     override fun startPackageMetrics(): (() -> String)? {
         snapshots.clearPreflight()
-        return (mClient as? WebDAVClientImpl)?.measureTransfers()
+        return (mClient as? SnapshotRemoteStore)?.measureTransfers()
     }
-    override val usePackageSnapshots: Boolean get() = mClient is WebDAVClientImpl
+    override val usePackageSnapshots: Boolean get() = mClient is SnapshotRemoteStore
 
     @Inject
     lateinit var snapshots: PackagesSnapshotBackupUtil
 
     override suspend fun allRemoteUnchanged(p: PackageEntity, unchanged: Set<DataType>): Boolean {
-        val dav = mClient as? WebDAVClientImpl ?: return super.allRemoteUnchanged(p, unchanged)
+        val store = mClient as? SnapshotRemoteStore ?: return super.allRemoteUnchanged(p, unchanged)
         if (with(mPackagesBackupUtil) { p.getDataSelected(DataType.PACKAGE_APK) } && DataType.PACKAGE_APK !in unchanged) return false
-        return snapshots.allUnchanged(dav, mRemotePath, p)
+        return snapshots.allUnchanged(store, mRemotePath, p)
     }
 
     override suspend fun resolveMainBackupDir(existingMain: PackageEntity): String? {
@@ -317,8 +317,8 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     private var currentBackupBatch: PackageBackupBatch? = null
 
     override suspend fun onPackageBackupStart(p: PackageEntity) {
-        val dav = mClient as? WebDAVClientImpl
-        val expectedHead = dav?.let {
+        val store = mClient as? SnapshotRemoteStore
+        val expectedHead = store?.let {
             val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
             SnapshotCommitCoordinator(it, root).readHead()
         }
@@ -334,14 +334,14 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     override suspend fun onPackageBackupCommit(p: PackageEntity, t: TaskDetailPackageEntity): Boolean {
         val batch = currentBackupBatch ?: return true
-        val dav = mClient as? WebDAVClientImpl ?: return true
+        val store = mClient as? SnapshotRemoteStore ?: return true
         if (batch.pendingUpdates.isEmpty()) {
             batch.tracker.markStagedAsCommitted()
             return true
         }
         return try {
             val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
-            SnapshotCommitCoordinator(dav, root).publishBatchHead(batch.expectedHead, batch.pendingUpdates)
+            SnapshotCommitCoordinator(store, root).publishBatchHead(batch.expectedHead, batch.pendingUpdates)
             batch.tracker.markStagedAsCommitted()
             true
         } catch (cancelled: CancellationException) {
@@ -368,9 +368,9 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     override suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String, ctx: IncrementalContext) {
         val batch = currentBackupBatch
-        val dav = mClient as? WebDAVClientImpl
-        if (dav != null && type != DataType.PACKAGE_APK) {
-            val pending = snapshots.backup(dav, mRemotePath, p, type, t, deferHeadPublish = batch != null)
+        val store = mClient as? SnapshotRemoteStore
+        if (store != null && type != DataType.PACKAGE_APK) {
+            val pending = snapshots.backup(store, mRemotePath, p, type, t, deferHeadPublish = batch != null)
             val state = t.get(type).state
             when {
                 state == OperationState.ERROR -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.FAILED, t.get(type).log)
@@ -427,17 +427,17 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     override suspend fun onConfigSaved(path: String, archivesRelativeDir: String, p: PackageEntity): Boolean {
         val dir = getRemoteAppDir(archivesRelativeDir)
-        val dav = mClient as? WebDAVClientImpl
-        if (dav != null) {
+        val store = mClient as? SnapshotRemoteStore
+        if (store != null) {
             // The version pointer follows the config when the user preserves a backup.
             // Older preserved directories without it must never follow the current head.
             val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
-            SnapshotCommitCoordinator(dav, root).readHead()?.let { head ->
+            SnapshotCommitCoordinator(store, root).readHead()?.let { head ->
                 val pointer = "$dir/${FileSnapshotChainUtil.HEAD_FILE_NAME}"
-                val existing = dav.readTextStrict(pointer)
+                val existing = store.readTextStrict(pointer)
                 val serialized = FileSnapshotChainUtil.serializeHead(head)
-                dav.replaceTextIfMatchStrict(pointer, existing, serialized)
-                check(FileSnapshotChainUtil.parseHead(dav.readTextStrict(pointer)) == head)
+                store.replaceTextIfMatchStrict(pointer, existing, serialized)
+                check(FileSnapshotChainUtil.parseHead(store.readTextStrict(pointer)) == head)
             }
         }
         return mCloudRepo.upload(client = mClient, src = path, dstDir = dir).isSuccess
