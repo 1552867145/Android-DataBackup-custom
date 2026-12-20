@@ -813,9 +813,12 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
 
     override fun deleteDirRecursivelyStrict(dir: String) {
         val normalized = normalizedRemotePath(dir)
+        require(normalized.isNotEmpty() && normalized != "/" && normalized.split('/').none { it == ".." || it == "." }) {
+            "Refusing to recursively delete root or unsafe remote path: '$dir'"
+        }
         val entries = listEntriesStrict(normalized) ?: return
         entries.forEach { entry ->
-            val child = if (normalized.isEmpty()) entry.name else "$normalized/${entry.name}"
+            val child = "$normalized/${entry.name}"
             if (entry.isDirectory) deleteDirRecursivelyStrict(child) else deleteFileStrict(child)
         }
         val request = davRequest(path = normalized, method = "DELETE")
