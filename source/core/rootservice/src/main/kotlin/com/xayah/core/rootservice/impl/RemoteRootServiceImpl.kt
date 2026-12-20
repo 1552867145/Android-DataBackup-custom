@@ -180,7 +180,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     }
 
     override fun deleteRecursively(path: String): Boolean = synchronized(lock) {
-        tryOn(block = { File(path).deleteRecursively() }, onException = { false })
+        tryOn(block = { deletePathStrictInternal(path) }, onException = { false })
     }
 
     override fun listFilePaths(path: String, listFiles: Boolean, listDirs: Boolean): List<String> = synchronized(lock) {
@@ -612,7 +612,10 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                     throw IOException("Invalid metadata path: ${entry.path}")
                 }
                 requireNoSymlinkParents(File(entry.path))
-                val mode = Os.lstat(entry.path).st_mode
+                val targetFile = File(entry.path)
+                requireNoSymlinkParents(targetFile)
+                val stat = Os.lstat(entry.path)
+                val mode = stat.st_mode
                 require(when (entry.type) {
                     SnapshotEntryParcelable.TYPE_DIR -> OsConstants.S_ISDIR(mode)
                     SnapshotEntryParcelable.TYPE_FILE -> OsConstants.S_ISREG(mode)
@@ -623,23 +626,49 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                 require(entry.mtime in PackageSnapshotTreeValidation.MIN_MTIME_SECONDS..PackageSnapshotTreeValidation.MAX_MTIME_SECONDS) {
                     "Invalid metadata mtime seconds: path=${entry.path} actual=${entry.mtime} expected=${PackageSnapshotTreeValidation.MIN_MTIME_SECONDS}..${PackageSnapshotTreeValidation.MAX_MTIME_SECONDS}"
                 }
-                if (entry.type == SnapshotEntryParcelable.TYPE_SYMLINK && entry.symlinkTarget != null) {
-                    val actualTarget = Os.readlink(entry.path)
-                    require(actualTarget == entry.symlinkTarget) {
-                        "Snapshot metadata link mismatch: path=${entry.path} expectedTarget=${entry.symlinkTarget} actualTarget=$actualTarget"
-                    }
-                }
-                if (entry.uid >= 0 && entry.gid >= 0) {
-                    Os.lchown(entry.path, entry.uid, entry.gid)
-                }
-                if (entry.type != SnapshotEntryParcelable.TYPE_SYMLINK && entry.mode >= 0) {
-                    Os.chmod(entry.path, entry.mode and 0xFFF)
-                }
                 val link = entry.type == SnapshotEntryParcelable.TYPE_SYMLINK
-                // File.setLastModified rejects negative values; touch accepts POSIX pre-epoch seconds.
-                // touch -h changes the link itself without following an absolute or dangling target.
-                if (link || entry.mtime < 0L || !File(entry.path).setLastModified(entry.mtime * 1000L)) {
-                    applyFileMtime(entry.path, entry.mtime, symlink = link)
+                if (link) {
+                    if (entry.symlinkTarget != null) {
+                        val actualTarget = Os.readlink(entry.path)
+                        require(actualTarget == entry.symlinkTarget) {
+                            "Snapshot metadata link mismatch: path=${entry.path} expectedTarget=${entry.symlinkTarget} actualTarget=$actualTarget"
+                        }
+                    }
+                    if (entry.uid >= 0 && entry.gid >= 0) {
+                        Os.lchown(entry.path, entry.uid, entry.gid)
+                    }
+                    applyFileMtime(entry.path, entry.mtime, symlink = true)
+                } else {
+                    val openFlags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
+                    val fd = Os.open(entry.path, openFlags, 0)
+                    try {
+                        val fstat = Os.fstat(fd)
+                        require(fstat.st_dev == stat.st_dev && fstat.st_ino == stat.st_ino) {
+                            "Snapshot metadata identity changed during open: path=${entry.path}"
+                        }
+                        if (entry.type == SnapshotEntryParcelable.TYPE_DIR) {
+                            require(OsConstants.S_ISDIR(fstat.st_mode)) { "Expected directory fd: path=${entry.path}" }
+                        } else {
+                            require(OsConstants.S_ISREG(fstat.st_mode)) { "Expected regular file fd: path=${entry.path}" }
+                        }
+                        if (entry.uid >= 0 && entry.gid >= 0) {
+                            Os.fchown(fd, entry.uid, entry.gid)
+                        }
+                        if (entry.mode >= 0) {
+                            Os.fchmod(fd, entry.mode and 0xFFF)
+                        }
+                    } finally {
+                        runCatching { Os.close(fd) }
+                    }
+                    // Re-verify identity before applying mtime to narrow TOCTOU window.
+                    val postStat = Os.lstat(entry.path)
+                    require(postStat.st_dev == stat.st_dev && postStat.st_ino == stat.st_ino) {
+                        "Snapshot metadata identity changed before mtime: path=${entry.path}"
+                    }
+                    // File.setLastModified rejects negative values; touch accepts POSIX pre-epoch seconds.
+                    if (entry.mtime < 0L || !targetFile.setLastModified(entry.mtime * 1000L)) {
+                        applyFileMtime(entry.path, entry.mtime, symlink = false)
+                    }
                 }
             }
             true
@@ -799,13 +828,31 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         }
         return try {
             if (OsConstants.S_ISDIR(stat.st_mode)) {
-                val children = file.listFiles() ?: return false
-                children.forEach { child ->
-                    if (!deletePathStrictInternal(child.absolutePath)) return false
+                // Pin directory with O_NOFOLLOW and verify (dev, ino, S_ISDIR) to prevent symlink swap TOCTOU.
+                val dirFd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW, 0)
+                val children = try {
+                    val fstat = Os.fstat(dirFd)
+                    if (!OsConstants.S_ISDIR(fstat.st_mode) || fstat.st_dev != stat.st_dev || fstat.st_ino != stat.st_ino) {
+                        return false
+                    }
+                    file.list() ?: return false
+                } finally {
+                    runCatching { Os.close(dirFd) }
+                }
+                for (name in children) {
+                    if (name == "." || name == "..") continue
+                    // Re-verify parent directory identity before recursing into each child.
+                    val checkStat = Os.lstat(file.path)
+                    if (!OsConstants.S_ISDIR(checkStat.st_mode) || checkStat.st_dev != stat.st_dev || checkStat.st_ino != stat.st_ino) {
+                        return false
+                    }
+                    if (!deletePathStrictInternal(File(file, name).path)) return false
                 }
             }
             Os.remove(file.path)
             true
+        } catch (e: ErrnoException) {
+            e.errno == OsConstants.ENOENT
         } catch (_: Throwable) {
             false
         }
