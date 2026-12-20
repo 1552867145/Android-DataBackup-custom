@@ -170,4 +170,19 @@ class SplitUtilTest {
         expectIllegal { SplitUtil.validateArchivePlan(file, listOf(a, b), thresholdBytes = 10) }
         expectIllegal { SplitUtil.validateArchivePlan(file, listOf(a), thresholdBytes = 10) }
     }
+
+    @Test
+    fun `validateStreamingArchivePlan accepts split parts without monolithic archive file`() {
+        val bytes = "abcdefghij".toByteArray()
+        val archiveFile = File(folder.root, archive)
+        // Monolithic archive file does NOT exist on disk
+        val a = writePart("$archive.part.aaa", bytes.copyOfRange(0, 5))
+        val b = writePart("$archive.part.aab", bytes.copyOfRange(5, 10))
+
+        val plan = SplitUtil.validateStreamingArchivePlan(archiveFile, listOf(a, b), thresholdBytes = 5)
+        assertEquals(10L, plan.totalSize)
+        assertEquals(2, plan.parts.size)
+        assertEquals(md5(bytes), plan.md5)
+        assertEquals("${md5(bytes)}  $archive", plan.sidecarText)
+    }
 }

@@ -121,6 +121,55 @@ object SplitUtil {
     }
 
     /**
+     * 流式分卷场景下的产物校验：不要求磁盘上同时存在完整的 [archive] 文件，
+     * 避免 52GB 完整归档与 52GB 分卷并存导致 ~110GB 磁盘暂存峰值。
+     */
+    fun validateStreamingArchivePlan(
+        archive: File,
+        partPaths: List<String>,
+        thresholdBytes: Long,
+        precomputedMd5: String? = null,
+    ): ValidatedArchivePlan {
+        val archiveName = archive.name
+        val partFiles = partPaths.map { File(it) }
+        require(partFiles.isNotEmpty()) { "Streaming archive has no parts: ${archive.path}" }
+        partFiles.forEach { part ->
+            require(part.isFile) { "Missing archive part: ${part.path}" }
+            require(part.length() > 0L) { "Archive part is empty: ${part.path}" }
+        }
+        val totalSize = partFiles.sumOf { it.length() }
+        require(totalSize > 0L) { "Archive is empty: ${archive.path}" }
+        val expectSplit = shouldSplit(totalSize, thresholdBytes)
+
+        if (expectSplit) {
+            require(partFiles.size >= 2) { "Split archive has fewer than 2 parts: ${archive.path}" }
+            val names = partFiles.map { it.name }
+            require(names.size == names.toSet().size) { "Duplicate split part name" }
+            require(names == names.sorted()) { "Split parts are not in strict lexical order" }
+            require(names.all { isPartOf(it, archiveName) }) { "Invalid split part name" }
+            names.forEachIndexed { index, name ->
+                val ordinal = name.takeLast(SUFFIX_LEN).fold(0) { value, c -> value * 26 + (c - 'a') }
+                require(index == ordinal) { "Missing split part before $name" }
+            }
+        } else {
+            require(partFiles.size == 1 && partFiles.single().absoluteFile == archive.absoluteFile) {
+                "Unsplit archive must contain exactly the full archive"
+            }
+        }
+
+        val md5 = precomputedMd5 ?: SnapshotCommitCoordinator.combinedMd5(partFiles)
+        return ValidatedArchivePlan(
+            archive = archive,
+            archiveName = archiveName,
+            partFiles = partFiles,
+            parts = partFiles.map { FileSnapshotChainUtil.ObjectPart(name = it.name, size = it.length()) },
+            totalSize = totalSize,
+            md5 = md5,
+            sidecarText = "$md5  $archiveName",
+        )
+    }
+
+    /**
      * 按顺序把分卷合并成 [dst]（逐字节还原），返回是否成功（长度等于各卷之和）。
      *
      * 用 Kotlin 流拼接、不走 `sh -c "cat … > dst"`：App 的 shell 包装会在命令尾部追加

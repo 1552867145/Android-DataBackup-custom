@@ -8,8 +8,12 @@ import com.xayah.core.util.SnapshotTar
 import com.xayah.core.util.SplitUtil
 import com.xayah.core.util.SymbolUtil.shellQuote
 import com.xayah.core.util.command.BaseUtil
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 
 /** The production packer is also used by the fixed-directory Android acceptance fixture. */
 object PackageSnapshotPacking {
@@ -38,6 +42,45 @@ object PackageSnapshotPacking {
             "if [ \"\$tar_rc\" -ne 0 ]; then exit \"\$tar_rc\"; fi; exit \"\$comp_rc\")"
     }
 
+    /**
+     * 流式分卷打包命令：`tar [| compressor] | split -b <threshold> -a 3 - <archive>.part.`
+     * 避免完整归档（~52GB）与分卷（~52GB）在本地磁盘同时存在导致 ~110GB 暂存峰值。
+     */
+    internal fun buildStreamingSplitPackCommand(
+        source: String,
+        listPath: String,
+        archivePath: String,
+        compressor: String,
+        splitThreshold: Long,
+        tarStatusPath: String,
+        compStatusPath: String,
+    ): String {
+        if (splitThreshold <= 0L) {
+            return buildPackCommand(source, listPath, archivePath, compressor, tarStatusPath)
+        }
+        val tarCmd = "tar --format=gnu --hard-dereference --no-recursion -cf - -C " +
+            "${shellQuote(source)} --null -T ${shellQuote(listPath)}"
+        val splitCmd = "split -b $splitThreshold -a 3 - ${shellQuote("$archivePath${SplitUtil.PART_INFIX}")}"
+        val tarStatus = shellQuote(tarStatusPath)
+        if (compressor.isEmpty()) {
+            return "(rm -f $tarStatus && ($tarCmd; rc=\$?; printf '%s\\n' \"\$rc\" > $tarStatus; exit \"\$rc\") " +
+                "| $splitCmd; split_rc=\$?; " +
+                "tar_rc=\$(cat $tarStatus 2>/dev/null || echo 1); rm -f $tarStatus; " +
+                "if [ \"\$tar_rc\" -ne 0 ]; then exit \"\$tar_rc\"; fi; exit \"\$split_rc\")"
+        }
+        val compStatus = shellQuote(compStatusPath)
+        return "(rm -f $tarStatus $compStatus && " +
+            "($tarCmd; rc=\$?; printf '%s\\n' \"\$rc\" > $tarStatus; exit \"\$rc\") " +
+            "| ($compressor; rc=\$?; printf '%s\\n' \"\$rc\" > $compStatus; exit \"\$rc\") " +
+            "| $splitCmd; split_rc=\$?; " +
+            "tar_rc=\$(cat $tarStatus 2>/dev/null || echo 1); " +
+            "comp_rc=\$(cat $compStatus 2>/dev/null || echo 1); " +
+            "rm -f $tarStatus $compStatus; " +
+            "if [ \"\$tar_rc\" -ne 0 ]; then exit \"\$tar_rc\"; fi; " +
+            "if [ \"\$comp_rc\" -ne 0 ]; then exit \"\$comp_rc\"; fi; " +
+            "exit \"\$split_rc\")"
+    }
+
     suspend fun pack(
         root: RemoteRootService, directory: File, source: String, files: List<Chain.SnapshotEntry>,
         objectId: String, archiveName: String, compressionType: String, compressor: String,
@@ -52,7 +95,16 @@ object PackageSnapshotPacking {
             }
         }
         val tarStatus = File(directory, "tar.exit")
-        val command = buildPackCommand(source, list.path, archive.path, compressor, tarStatus.path)
+        val compStatus = File(directory, "comp.exit")
+        val command = buildStreamingSplitPackCommand(
+            source = source,
+            listPath = list.path,
+            archivePath = archive.path,
+            compressor = compressor,
+            splitThreshold = splitThreshold,
+            tarStatusPath = tarStatus.path,
+            compStatusPath = compStatus.path,
+        )
         val result = BaseUtil.executeWithTimeout(
             command,
             timeoutMs = com.xayah.core.util.ExecutionTimeoutUtil.LONG_SHELL_TIMEOUT_MS,
@@ -60,6 +112,22 @@ object PackageSnapshotPacking {
         if (!result.isSuccess) return Result(packingFailure = IOException(
             "Snapshot tar failed $description object=$objectId source=$source archive=${archive.path} " +
                 "exit=${result.code} output=${result.outString.take(2000)}"))
+
+        val partPaths = if (splitThreshold > 0L) {
+            val rawParts = SplitUtil.listParts(archive.path)
+            if (rawParts.size == 1 && !SplitUtil.shouldSplit(File(rawParts[0]).length(), splitThreshold)) {
+                val single = File(rawParts[0])
+                check(single.renameTo(archive)) {
+                    "Failed to rename single split part ${single.path} to ${archive.path}"
+                }
+                listOf(archive.path)
+            } else {
+                rawParts
+            }
+        } else {
+            listOf(archive.path)
+        }
+        val partFiles = partPaths.map { File(it) }
 
         val members = object : AbstractList<SnapshotTar.Member>() {
             override val size: Int get() = files.size
@@ -70,22 +138,63 @@ object PackageSnapshotPacking {
             }
         }
         SnapshotTar.writePlan(list.outputStream(), members)
-        val verified = ParcelFileDescriptor.open(archive, ParcelFileDescriptor.MODE_READ_ONLY).use { input ->
-            ParcelFileDescriptor.open(list, ParcelFileDescriptor.MODE_READ_ONLY).use { expected ->
-                root.verifySnapshotArchive(input, expected, compressionType)
-            }
-        }
+        val (verified, md5) = verifyPartsAndDigest(root, partFiles, list, compressionType)
         if (verified.changes.isNotEmpty()) return Result(changedPaths = verified.changes.mapTo(linkedSetOf()) { it.path })
 
-        val paths = if (SplitUtil.shouldSplit(archive.length(), splitThreshold)) {
-            val split = SplitUtil.split(archive.path, splitThreshold)
-            check(split.isSuccess) { "Snapshot split failed object=$objectId archive=${archive.path} actualSize=${archive.length()} threshold=$splitThreshold output=${split.outString.take(2000)}" }
-            SplitUtil.listParts(archive.path)
-        } else listOf(archive.path)
-        val plan = SplitUtil.validateArchivePlan(archive, paths, splitThreshold)
+        val plan = SplitUtil.validateStreamingArchivePlan(
+            archive = archive,
+            partPaths = partPaths,
+            thresholdBytes = splitThreshold,
+            precomputedMd5 = md5,
+        )
         return Result(upload = SnapshotCommitCoordinator.UploadObject(
             Chain.SnapshotObject(objectId, archive.name, plan.md5, plan.totalSize, plan.parts),
             plan.partFiles.associateBy { it.name }, plan.sidecarText,
         ))
+    }
+
+    /**
+     * 将分卷按序通过管道流式送入 [RemoteRootService.verifySnapshotArchive] 校验，
+     * 并在同一遍读取中计算整体 MD5，避免二次重读 52GB 分卷。
+     */
+    private suspend fun verifyPartsAndDigest(
+        root: RemoteRootService,
+        partFiles: List<File>,
+        planFile: File,
+        compressionType: String,
+    ): Pair<SnapshotTar.VerificationResult, String> = coroutineScope {
+        val pipe = ParcelFileDescriptor.createPipe()
+        val readEnd = pipe[0]
+        val writeEnd = pipe[1]
+        val writer = async(Dispatchers.IO) {
+            val digest = MessageDigest.getInstance("MD5")
+            val buffer = ByteArray(256 * 1024)
+            ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
+                for (part in partFiles) {
+                    part.inputStream().use { input ->
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n <= 0) break
+                            digest.update(buffer, 0, n)
+                            out.write(buffer, 0, n)
+                        }
+                    }
+                }
+                out.flush()
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }
+        val verified = try {
+            readEnd.use { input ->
+                ParcelFileDescriptor.open(planFile, ParcelFileDescriptor.MODE_READ_ONLY).use { expected ->
+                    root.verifySnapshotArchive(input, expected, compressionType)
+                }
+            }
+        } catch (t: Throwable) {
+            writer.cancel()
+            runCatching { writeEnd.close() }
+            throw t
+        }
+        verified to writer.await()
     }
 }

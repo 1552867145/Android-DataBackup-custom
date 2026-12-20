@@ -49,4 +49,34 @@ class PackageSnapshotPackingTest {
         assertEquals(0, exitCode)
         assertFalse(status.exists())
     }
+
+    @Test
+    fun `streaming split pipeline writes parts directly without creating monolithic archive`() {
+        val dir = Files.createTempDirectory("pack-stream-split").toFile().apply { deleteOnExit() }
+        val src = File(dir, "src").apply { mkdirs() }
+        File(src, "big.bin").writeBytes(ByteArray(12 * 1024) { (it % 251).toByte() })
+        val list = File(dir, "paths").apply {
+            writeBytes("big.bin\u0000".toByteArray(Charsets.UTF_8))
+        }
+        val archive = File(dir, "out.tar.zst")
+        val tarStatus = File(dir, "tar.exit")
+        val compStatus = File(dir, "comp.exit")
+
+        val cmd = PackageSnapshotPacking.buildStreamingSplitPackCommand(
+            source = src.path,
+            listPath = list.path,
+            archivePath = archive.path,
+            compressor = "cat",
+            splitThreshold = 4096L,
+            tarStatusPath = tarStatus.path,
+            compStatusPath = compStatus.path,
+        )
+        val exitCode = runSh(cmd)
+        assertEquals(0, exitCode)
+        assertFalse("Monolithic archive must not be created", archive.exists())
+        val parts = com.xayah.core.util.SplitUtil.listParts(archive.path)
+        assertEquals(true, parts.size >= 3)
+        assertFalse(tarStatus.exists())
+        assertFalse(compStatus.exists())
+    }
 }
