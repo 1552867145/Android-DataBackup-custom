@@ -233,7 +233,7 @@ internal class PackagesSnapshotRestoreUtil @Inject constructor(
                         log = "Verified and restored snapshot $id representation=${representationId ?: "v1"} downloadedObjectBytes=$chainBytes", content = "100%")
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     if (keepStage) error("${e.message}. Recovery directory: $stage")
                     throw e
                 } finally {
@@ -241,7 +241,7 @@ internal class PackagesSnapshotRestoreUtil @Inject constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 task.updateInfo(type, OperationState.ERROR, log = "Snapshot restore: ${e.message ?: e.javaClass.simpleName}")
             }
             true
@@ -285,9 +285,14 @@ internal class PackagesSnapshotRestoreUtil @Inject constructor(
                 coordinator.verifyObjectRemote(obj, compression, sink) { _, _ -> job.ensureActive() }
             }
             reader.await()
+        } catch (e: Throwable) {
+            runCatching { output.close() }
+            runCatching { input.close() }
+            reader.cancel()
+            throw e
         } finally {
-            input.close()
-            output.close()
+            runCatching { input.close() }
+            runCatching { output.close() }
         }
     }
 }
