@@ -66,7 +66,7 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
         val maintenanceListed = list("$root/maintenance", rootHasMaintenance)
         require(maintenanceListed == null || rootHasMaintenance) { "根目录列表漏报 maintenance 目录，列表可能截断" }
         val maintenance = maintenanceListed.orEmpty()
-        require(maintenance.all { !it.isDirectory && (it.name == "catalog.json" || it.name == "gc-state.json" || it.name.matches(Regex("gc-[A-Za-z0-9._-]{1,128}[.]json")) || it.name.startsWith("rebase-") && it.name.endsWith(".json")) }) { "未知维护记录，完整图中止" }
+        require(maintenance.all { !it.isDirectory && (it.name == "catalog.json" || it.name == PackageRemoteMaintenanceLock.LOCK_FILE_NAME || it.name == "gc-state.json" || it.name.matches(Regex("gc-[A-Za-z0-9._-]{1,128}[.]json")) || it.name.startsWith("rebase-") && it.name.endsWith(".json")) }) { "未知维护记录，完整图中止" }
         val stateEntry = maintenance.singleOrNull { it.name == "gc-state.json" }
         val stateText = stateEntry?.let { text("$root/maintenance/${it.name}", it.size, 64L * 1024 * 1024) }
         val state = stateText?.let(PackageGcCoordinator::parseState) ?: PackageGcCoordinator.State(scope = root)

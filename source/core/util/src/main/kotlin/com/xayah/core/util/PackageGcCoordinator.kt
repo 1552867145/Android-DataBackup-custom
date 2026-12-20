@@ -13,6 +13,8 @@ interface PackageGcStore : PackageMaintenanceReadStore {
     fun replaceState(path: String, expectedText: String?, text: String)
     /** Called only after a durable, expired per-file purge intent; 404 reconciliation is idempotent. */
     fun deleteFile(path: String, expectedSize: Long)
+    /** Optional remote mutual exclusion lock for GC execution (H17). */
+    fun acquireRemoteLock(scope: String, reason: String): AutoCloseable = AutoCloseable {}
 }
 
 /** Manual original-location quarantine. Every deletion needs an older mark and a fresh full graph. */
@@ -193,10 +195,12 @@ class PackageGcCoordinator(
         var failedPath = plan.scope
         fun result(status: String, reasons: List<String> = emptyList()) = Result(plan.planId, status, marked, removedObjects,
             removedFiles, cancelled, state.retiredSnapshotIds.size, state.retiredVersionDirs.size, uploaded, downloaded, reasons)
+        var remoteLock: AutoCloseable? = null
         try {
             writer.requireIsolation()
             require(plan.complete && plan.executionAllowed) { "计划未通过完整图/隔离能力，零删除" }
             require(plan.scope == FileSnapshotChainUtil.packagesRoot(plan.request.preview.remote, plan.request.preview.packageName, plan.request.preview.userId))
+            remoteLock = writer.acquireRemoteLock(plan.scope, "gc:${plan.action}:${plan.planId}")
             val journal = Journal(planId = plan.planId, action = plan.action.name, scope = plan.scope, graphDigest = plan.graphDigest,
                 createdAt = plan.createdAt, graceMillis = plan.request.graceMillis, retirementSnapshotIds = plan.retirementSnapshotIds,
                 retirementVersionDirs = plan.retirementVersionDirs, quarantine = plan.quarantine, purge = plan.purge, cancelledObjectIds = plan.cancelledObjectIds,
@@ -284,6 +288,7 @@ class PackageGcCoordinator(
             return result("COMMITTED")
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { return result(if (removedFiles > 0) "PARTIAL" else "ABORTED", listOf("$failedPath：${e.message ?: e.javaClass.simpleName}")) }
+        finally { runCatching { remoteLock?.close() } }
     }
 
     private fun readText(path: String): String? = store.openMetadata(path)?.use { input ->

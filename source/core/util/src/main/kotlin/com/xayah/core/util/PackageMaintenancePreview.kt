@@ -166,10 +166,10 @@ class PackageMaintenancePreview(
         if (maintenanceEntries.any { it.name == "gc-state.json" || it.name.startsWith("gc-") }) {
             return PackageGcCoordinator(store, checkActive).prepare(PackageGcCoordinator.Request(r), planId = planId).asPreview()
         }
-        require(maintenanceEntries.all { !it.isDirectory && (it.name == "catalog.json" || it.name.startsWith("rebase-") && it.name.endsWith(".json")) }) {
+        require(maintenanceEntries.all { !it.isDirectory && (it.name == "catalog.json" || it.name == PackageRemoteMaintenanceLock.LOCK_FILE_NAME || it.name.startsWith("rebase-") && it.name.endsWith(".json")) }) {
             "未知维护记录，不能完整计算引用图"
         }
-        val journals = maintenanceEntries.filter { it.name != "catalog.json" }.map { entry ->
+        val journals = maintenanceEntries.filter { it.name != "catalog.json" && it.name != PackageRemoteMaintenanceLock.LOCK_FILE_NAME }.map { entry ->
             val read = metadata("$root/maintenance/${entry.name}", entry.size, r.maxManifestBytes, budget) { it.readText() }
             val journal = PackageRebaseCoordinator(store).parseJournal(read.first)
             require(journal.scope == root && entry.name == "rebase-${journal.planId}-${journal.state.lowercase()}.json") { "维护记录作用域/状态不符" }
