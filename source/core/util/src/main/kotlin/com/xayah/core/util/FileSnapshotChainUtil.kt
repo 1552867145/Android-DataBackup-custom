@@ -333,16 +333,17 @@ object FileSnapshotChainUtil {
     fun parseManifest(text: String?): SnapshotManifest? = text?.reader()?.use(::readManifest)
 
     // 逐条解析完整文件树，避免大型应用在内存中同时保留整份 JSON 树和所有条目。
-    fun readManifest(reader: Reader): SnapshotManifest? = runCatching {
-        val input = JsonReader(reader)
-        val root = JsonObject()
-        val entries = mutableListOf<SnapshotEntry>()
-        val fields = mutableSetOf<String>()
-        input.beginObject()
-        while (input.hasNext()) {
-            val name = input.nextName()
-            if (!fields.add(name)) return null
-            if (name == "entries") {
+    fun readManifest(reader: Reader): SnapshotManifest? {
+        val input = JsonReader(reader).apply { isLenient = false }
+        return try {
+            val root = JsonObject()
+            val entries = mutableListOf<SnapshotEntry>()
+            val fields = mutableSetOf<String>()
+            input.beginObject()
+            while (input.hasNext()) {
+                val name = input.nextName()
+                if (!fields.add(name)) return null
+                if (name == "entries") {
                 input.beginArray()
                 while (input.hasNext()) {
                     entries += JsonParser.parseReader(input).asObjectOrNull()?.toSnapshotEntry() ?: return null
@@ -370,8 +371,15 @@ object FileSnapshotChainUtil {
                 it.asStringOrNull() ?: error("Invalid ancestor id")
             } else null,
         )
-        manifest.takeIf { validateManifest(it).ok }
-    }.getOrNull()
+            manifest.takeIf { validateManifest(it).ok }
+        } catch (_: com.google.gson.stream.MalformedJsonException) {
+            null
+        } catch (io: java.io.IOException) {
+            throw io
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun serializeHead(head: SnapshotHead): String {
         require(validateHead(head).ok) { "Invalid snapshot head" }
