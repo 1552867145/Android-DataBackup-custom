@@ -71,7 +71,14 @@ internal class ScheduledBackupWorker @AssistedInject constructor(
         BaseUtil.initializeEnvironment(appContext)
 
         val result = runCatching {
-            if (scope.includeApps) appsRepo.activateAllForBackup()
+            if (scope.includeApps) {
+                val selected = schedule?.selectedPackages.orEmpty()
+                if (selected.isEmpty()) {
+                    appsRepo.activateAllForBackup()
+                } else {
+                    appsRepo.activatePackagesForBackup(selected)
+                }
+            }
             if (scope.includeFiles) filesRepo.activateAllForBackup()
 
             if (scope.includeApps) {

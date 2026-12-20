@@ -1,9 +1,12 @@
 ﻿package com.xayah.feature.main.settings.schedules
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.xayah.core.data.repository.AppsRepo
 import com.xayah.core.data.repository.ScheduleRepository
+import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.ScheduleEntity
 import com.xayah.core.util.launchOnDefault
 import com.xayah.core.work.WorkManagerInitializer
@@ -11,6 +14,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 
@@ -18,8 +22,19 @@ import javax.inject.Inject
 class SchedulesViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val scheduleRepo: ScheduleRepository,
+    appsRepo: AppsRepo,
 ) : ViewModel() {
     val schedules: StateFlow<List<ScheduleEntity>> = scheduleRepo.queryAllFlow()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val backupApps: StateFlow<List<PackageEntity>> = appsRepo.queryBackupAppsFlow()
+        .map { list ->
+            list.sortedWith(
+                compareBy<PackageEntity> { (it.packageInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 }
+                    .thenBy { it.packageInfo.label.lowercase() }
+                    .thenBy { it.userId }
+            )
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** 新增/编辑：计算并持久化 nextTriggerAt 后入队（REPLACE 幂等）。 */

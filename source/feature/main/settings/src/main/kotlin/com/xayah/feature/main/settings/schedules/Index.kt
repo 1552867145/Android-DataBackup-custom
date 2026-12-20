@@ -1,12 +1,16 @@
 package com.xayah.feature.main.settings.schedules
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.ExperimentalAnimationApi
@@ -17,6 +21,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -40,11 +45,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.model.ScheduleFrequency
+import com.xayah.core.model.SchedulePackageSelector
 import com.xayah.core.model.ScheduleScope
+import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.ScheduleEntity
+import com.xayah.core.model.includeApps
 import com.xayah.core.ui.component.InnerBottomSpacer
 import com.xayah.core.ui.component.InnerTopSpacer
 import com.xayah.core.ui.material3.Card
@@ -68,6 +77,7 @@ fun PageSchedules(viewModel: SchedulesViewModel = hiltViewModel()) {
     val context = LocalContext.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val schedules by viewModel.schedules.collectAsStateWithLifecycle()
+    val backupApps by viewModel.backupApps.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<ScheduleEntity?>(null) }
     var showSheet by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<ScheduleEntity?>(null) }
@@ -126,6 +136,7 @@ fun PageSchedules(viewModel: SchedulesViewModel = hiltViewModel()) {
     if (showSheet) {
         ScheduleFormSheet(
             initial = editing,
+            backupApps = backupApps,
             onDismiss = { showSheet = false },
             onConfirm = { schedule ->
                 viewModel.save(schedule)
@@ -179,10 +190,15 @@ private fun buildScheduleName(context: android.content.Context, schedule: Schedu
 @Composable
 private fun scopeLabel(schedule: ScheduleEntity): String {
     val context = LocalContext.current
-    return when (schedule.scope) {
+    val base = when (schedule.scope) {
         ScheduleScope.APPS_ALL -> context.getString(R.string.schedule_scope_apps)
         ScheduleScope.APPS_ALL_FILES -> context.getString(R.string.schedule_scope_apps_files)
         ScheduleScope.FILES_ONLY -> context.getString(R.string.schedule_scope_files)
+    }
+    return if (schedule.includeApps && schedule.selectedPackages.isNotEmpty()) {
+        "$base (${schedule.selectedPackages.size})"
+    } else {
+        base
     }
 }
 
@@ -241,6 +257,7 @@ private fun ScheduleCard(
 @Composable
 private fun ScheduleFormSheet(
     initial: ScheduleEntity?,
+    backupApps: List<PackageEntity>,
     onDismiss: () -> Unit,
     onConfirm: (ScheduleEntity) -> Unit,
 ) {
@@ -249,6 +266,8 @@ private fun ScheduleFormSheet(
     var dayOfWeek by remember { mutableStateOf(initial?.dayOfWeek ?: 1) }
     var dayOfMonth by remember { mutableStateOf(initial?.dayOfMonth ?: 1) }
     var scope by remember { mutableStateOf(initial?.scope ?: ScheduleScope.APPS_ALL) }
+    var selectedPackages by remember { mutableStateOf(initial?.selectedPackages.orEmpty().toSet()) }
+    var showAppPicker by remember { mutableStateOf(false) }
     var requireCharging by remember { mutableStateOf(initial?.requireCharging ?: false) }
     var requireBatteryNotLow by remember { mutableStateOf(initial?.requireBatteryNotLow ?: false) }
     var requireUnmetered by remember { mutableStateOf(initial?.requireUnmetered ?: false) }
@@ -330,6 +349,25 @@ private fun ScheduleFormSheet(
                 )
             }
 
+            if (scope.includeApps) {
+                Row(horizontalArrangement = Arrangement.spacedBy(SizeTokens.Level8)) {
+                    FilterChip(
+                        selected = selectedPackages.isEmpty(),
+                        onClick = { selectedPackages = emptySet() },
+                        label = { Text(text = "全部第三方应用") }
+                    )
+                    FilterChip(
+                        selected = selectedPackages.isNotEmpty(),
+                        onClick = { showAppPicker = true },
+                        label = {
+                            Text(
+                                text = if (selectedPackages.isEmpty()) "指定应用…" else "指定应用 (${selectedPackages.size})"
+                            )
+                        }
+                    )
+                }
+            }
+
             Text(text = stringResource(id = R.string.schedule_conditions), fontWeight = FontWeight.Bold)
             ConditionRow(label = stringResource(id = R.string.require_charging), checked = requireCharging) { requireCharging = it }
             ConditionRow(label = stringResource(id = R.string.require_battery_not_low), checked = requireBatteryNotLow) { requireBatteryNotLow = it }
@@ -348,6 +386,7 @@ private fun ScheduleFormSheet(
                         dayOfWeek = if (frequency == ScheduleFrequency.WEEKLY) dayOfWeek else null,
                         dayOfMonth = if (frequency == ScheduleFrequency.MONTHLY) dayOfMonth else null,
                         scope = scope,
+                        selectedPackages = if (scope.includeApps) SchedulePackageSelector.normalize(selectedPackages) else emptyList(),
                         requireCharging = requireCharging,
                         requireBatteryNotLow = requireBatteryNotLow,
                         requireUnmetered = requireUnmetered,
@@ -360,6 +399,76 @@ private fun ScheduleFormSheet(
                 }
             )
         }
+    }
+
+    if (showAppPicker) {
+        var draft by remember(selectedPackages) { mutableStateOf(selectedPackages) }
+        AlertDialog(
+            onDismissRequest = { showAppPicker = false },
+            title = { Text(text = "选择定时备份应用 (${draft.size})") },
+            text = {
+                if (backupApps.isEmpty()) {
+                    Text(text = "暂无已扫描的备份应用，请先在应用列表刷新。")
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(SizeTokens.Level4),
+                    ) {
+                        items(backupApps, key = { "${it.packageName}@${it.userId}" }) { app ->
+                            val key = SchedulePackageSelector.keyOf(app.packageName, app.userId)
+                            val checked = key in draft || app.packageName in draft
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        draft = if (checked) {
+                                            draft - key - app.packageName
+                                        } else {
+                                            draft + key
+                                        }
+                                    }
+                                    .padding(vertical = SizeTokens.Level4),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        draft = if (isChecked) {
+                                            draft + key
+                                        } else {
+                                            draft - key - app.packageName
+                                        }
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    val userSuffix = if (app.userId != 0) " (User ${app.userId})" else ""
+                                    Text(text = "${app.packageInfo.label}$userSuffix", fontWeight = FontWeight.Medium)
+                                    Text(
+                                        text = app.packageName,
+                                        color = ThemedColorSchemeKeyTokens.Outline.value,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    selectedPackages = draft
+                    showAppPicker = false
+                }) {
+                    Text(text = stringResource(id = R.string.confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAppPicker = false }) {
+                    Text(text = stringResource(id = R.string.cancel))
+                }
+            },
+        )
     }
 }
 

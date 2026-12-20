@@ -28,7 +28,7 @@ import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 
 @Database(
-    version = 10,
+    version = 11,
     exportSchema = true,
     entities = [
         PackageEntity::class,
@@ -57,6 +57,8 @@ import com.xayah.core.model.database.TaskEntity
         AutoMigration(from = 8, to = 9),
         // v9 → v10 是备注表主键变更，Room 的自动迁移不支持（会当成「新增列」而失败），
         // 改由 ManualMigrations.MIGRATION_9_10 手写重建该表（见 DatabaseMigration.kt）。
+        // v10 → v11：ScheduleEntity 新增 selectedPackages 列（默认值 "[]"）
+        AutoMigration(from = 10, to = 11),
     ]
 )
 @TypeConverters(StringListConverters::class)

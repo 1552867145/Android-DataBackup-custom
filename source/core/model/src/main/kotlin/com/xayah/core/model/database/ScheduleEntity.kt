@@ -1,5 +1,6 @@
 package com.xayah.core.model.database
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.xayah.core.model.ScheduleFrequency
@@ -25,6 +26,12 @@ data class ScheduleEntity(
     /** 1-31，MONTHLY 时有效；目标月缺日（如 31 号遇 2 月）自动取当月最后一天 */
     val dayOfMonth: Int? = null,
     val scope: ScheduleScope,
+    /**
+     * 定时备份指定的应用范围（支持 `packageName` 或 `packageName@userId`）。
+     * 空列表表示全量（全部第三方应用）。
+     */
+    @ColumnInfo(defaultValue = "[]")
+    val selectedPackages: List<String> = emptyList(),
     val requireCharging: Boolean = false,
     val requireBatteryNotLow: Boolean = false,
     val requireUnmetered: Boolean = false,

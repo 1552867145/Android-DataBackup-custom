@@ -231,6 +231,30 @@ class AppsRepo @Inject constructor(
     }
 
     /**
+     * 定时备份按指定应用范围激活：先清空备份侧旧勾选，再仅激活匹配 [selectedPackages] 的应用。
+     * [selectedPackages] 为空时退回 [activateAllForBackup]（全量第三方应用）。
+     */
+    suspend fun activatePackagesForBackup(selectedPackages: List<String>) {
+        if (selectedPackages.isEmpty()) {
+            activateAllForBackup()
+            return
+        }
+        val allApps = appsDao.queryPackages(OpType.BACKUP, blocked = false)
+        if (allApps.isNotEmpty()) {
+            appsDao.activateByIds(allApps.map { it.id }, false)
+        }
+        val matched = allApps.filter {
+            com.xayah.core.model.SchedulePackageSelector.matches(it.packageName, it.userId, selectedPackages)
+        }
+        if (matched.isNotEmpty()) {
+            appsDao.activateByIds(matched.map { it.id }, true)
+        }
+    }
+
+    fun queryBackupAppsFlow(): Flow<List<PackageEntity>> =
+        appsDao.queryPackagesFlow(OpType.BACKUP, blocked = false)
+
+    /**
      * 一键恢复用：全选当前备份源内的应用。
      *
      * 与备份侧不同，这里**不排除系统应用** —— 恢复记录本来就来自用户备份过的归档，
