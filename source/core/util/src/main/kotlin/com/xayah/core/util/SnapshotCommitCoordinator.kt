@@ -55,7 +55,7 @@ class SnapshotCommitCoordinator(
     fun readManifest(snapshotId: String): FileSnapshotChainUtil.SnapshotManifest? {
         val path = manifestPath(snapshotId)
         val input = store.openInputStreamStrict(path) ?: return null
-        val manifest = input.bufferedReader().use(FileSnapshotChainUtil::readManifest)
+        val manifest = ManifestCompression.openDecodedReader(input).buffered().use(FileSnapshotChainUtil::readManifest)
         if (manifest == null || manifest.snapshotId != snapshotId) throw SnapshotStoreException("Invalid snapshot manifest: $path")
         return manifest
     }
@@ -419,7 +419,9 @@ class SnapshotCommitCoordinator(
             }
             onProgress("Reused identical committed manifest ${manifest.snapshotId}")
         } else {
-            store.writeNewTextStreamStrict(manifestRemotePath) { FileSnapshotChainUtil.writeManifest(manifest, it) }
+            store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
+                ManifestCompression.writeCompressedUtf8(out) { FileSnapshotChainUtil.writeManifest(manifest, it) }
+            }
             // WebDAV writeNewTextStreamStrict verifies Content-Length with PROPFIND/HEAD. Check publication
             // without downloading a second, potentially very large, copy of the new manifest.
             if (!store.existsStrict(manifestRemotePath)) throw SnapshotStoreException("Missing new manifest")
@@ -715,9 +717,9 @@ class SnapshotGarbageCollector(
             }
             val id = entry.name.removeSuffix(".json")
             val path = "${snapshotsDir()}/${entry.name}"
-            val text = store.readTextStrict(path)
+            val input = store.openInputStreamStrict(path)
                 ?: throw SnapshotStoreException("Snapshot manifest vanished: $path")
-            val manifest = FileSnapshotChainUtil.parseManifest(text)
+            val manifest = ManifestCompression.openDecodedReader(input).buffered().use(FileSnapshotChainUtil::readManifest)
                 ?: throw SnapshotStoreException("Corrupt snapshot manifest, abort GC: $path")
             if (manifest.snapshotId != id) throw SnapshotStoreException("Snapshot manifest id mismatch: $path")
             manifests += manifest

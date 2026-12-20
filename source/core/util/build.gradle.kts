@@ -31,4 +31,8 @@ dependencies {
 
     // Work manager
     implementation(libs.androidx.work.runtime.ktx)
+
+    // Zstandard compression for snapshot manifests
+    implementation("com.github.luben:zstd-jni:1.5.6-4@aar")
+    testImplementation("com.github.luben:zstd-jni:1.5.6-4")
 }

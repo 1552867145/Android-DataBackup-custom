@@ -46,6 +46,20 @@ class SnapshotCommitCoordinatorTest {
         override fun readTextStrict(path: String): String? = files[norm(path)]?.also { reads += path }?.toString(Charsets.UTF_8)
         override fun openInputStreamStrict(path: String): InputStream? =
             files[norm(path)]?.let { reads += path; ByteArrayInputStream(it) }
+        override fun writeNewBytesStreamStrict(
+            path: String,
+            contentType: String,
+            producer: (java.io.OutputStream) -> Unit,
+        ) {
+            val out = java.io.ByteArrayOutputStream()
+            producer(out)
+            val p = norm(path)
+            if (existsStrict(p)) throw IOException("already exists: $p")
+            mkdirsStrict(parent(p))
+            check("write:$p")
+            files[p] = out.toByteArray()
+        }
+
         override fun writeNewTextStrict(path: String, text: String) {
             val p = norm(path)
             if (existsStrict(p)) throw IOException("already exists: $p")
@@ -111,17 +125,20 @@ class SnapshotCommitCoordinatorTest {
         var interruptWriter = false
         val streamPaths = mutableListOf<String>()
         val store = object : SnapshotRemoteStore by backing {
-            override fun writeNewTextStreamStrict(path: String, producer: (Writer) -> Unit) {
+            override fun writeNewBytesStreamStrict(
+                path: String,
+                contentType: String,
+                producer: (java.io.OutputStream) -> Unit,
+            ) {
                 streamPaths += path
-                if (!interruptWriter) return backing.writeNewTextStreamStrict(path, producer)
-                producer(object : Writer() {
+                if (!interruptWriter) return backing.writeNewBytesStreamStrict(path, contentType, producer)
+                producer(object : java.io.OutputStream() {
                     private var written = 0
-                    override fun write(buffer: CharArray, offset: Int, count: Int) {
-                        written += count
-                        if (written >= 800) throw IOException("injected manifest file write failure")
+                    override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        written += len
+                        if (written >= 50) throw IOException("injected manifest file write failure")
                     }
-                    override fun flush() = Unit
-                    override fun close() = Unit
                 })
                 fail("expected the producer to exceed the failure threshold")
             }

@@ -461,8 +461,7 @@ class PackageMaintenancePreview(
             }
             override fun close() = input.close()
         }
-        val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
-        val result = InputStreamReader(counted, decoder).use(parse)
+        val result = ManifestCompression.openDecodedReader(counted, strictUtf8 = true).use(parse)
         require(count == expectedSize) { "元数据截断/列表大小不符：$path $count/$expectedSize" }
         return result to digest.digest().joinToString("") { "%02x".format(it) }
     }

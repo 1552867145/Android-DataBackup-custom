@@ -2,8 +2,10 @@ package com.xayah.core.util
 
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.StringWriter
 import java.io.Writer
+import java.nio.file.Files
 
 /**
  * 文件级增量快照的严格远端存储抽象。
@@ -51,6 +53,31 @@ interface SnapshotRemoteStore {
         val writer = StringWriter()
         producer(writer)
         writeNewTextStrict(path, writer.toString())
+    }
+
+    /**
+     * Produce immutable binary bytes (e.g. zstd-compressed manifest) without materializing
+     * the whole payload in memory. Backends may override to stream directly; the default
+     * spools to a temp file named after [path] and delegates to [uploadNewFileStrict].
+     */
+    fun writeNewBytesStreamStrict(
+        path: String,
+        contentType: String = "application/octet-stream",
+        producer: (OutputStream) -> Unit,
+    ) {
+        val normalized = path.trimEnd('/')
+        val name = normalized.substringAfterLast('/')
+        val parent = normalized.substringBeforeLast('/', "")
+        require(name.isNotEmpty()) { "Invalid remote path: $path" }
+        val tempDir = Files.createTempDirectory("snapshot-bytes-").toFile()
+        val spool = File(tempDir, name)
+        try {
+            spool.outputStream().buffered(64 * 1024).use(producer)
+            uploadNewFileStrict(spool, parent)
+        } finally {
+            runCatching { spool.delete() }
+            runCatching { tempDir.delete() }
+        }
     }
 
     /** 将本地文件上传到 remoteDir（远端文件名取 localFile.name）；目标已存在时必须失败。 */

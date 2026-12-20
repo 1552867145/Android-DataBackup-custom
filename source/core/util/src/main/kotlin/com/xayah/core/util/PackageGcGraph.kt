@@ -53,8 +53,7 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
                 }
                 override fun close() = input.close()
             }
-            val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
-            val value = InputStreamReader(counted, decoder).use(parse)
+            val value = ManifestCompression.openDecodedReader(counted, strictUtf8 = true).use(parse)
             require(count == size) { "清单大小与目录不符：$path $count/$size" }
             observations[path] = Observation(path, size, md.digest().joinToString("") { "%02x".format(it) })
             return value
