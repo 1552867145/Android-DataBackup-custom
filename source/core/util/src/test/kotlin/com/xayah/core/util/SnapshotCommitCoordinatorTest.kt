@@ -16,7 +16,7 @@ import java.nio.file.Files
 import java.security.MessageDigest
 
 class SnapshotCommitCoordinatorTest {
-    private class FakeStore : SnapshotRemoteStore {
+    private open class FakeStore : SnapshotRemoteStore {
         val files = mutableMapOf<String, ByteArray>()
         val dirs = mutableSetOf<String>()
         val ops = mutableListOf<String>()
@@ -718,5 +718,49 @@ class SnapshotCommitCoordinatorTest {
         } catch (e: SnapshotStoreException) {
             assertTrue(e.message!!.contains("different content"))
         }
+    }
+
+    @Test
+    fun `commit does not hold global SNAPSHOT_STORE_LOCK or other package lock during upload`() {
+        val store = object : FakeStore() {
+            var otherLockAcquiredDuringUpload = false
+            override fun uploadNewFileStrict(localFile: File, remoteDir: String, onUploading: (Long, Long) -> Unit) {
+                val t = Thread {
+                    synchronized(SnapshotCommitCoordinator.SNAPSHOT_STORE_LOCK) {
+                        synchronized(SnapshotCommitCoordinator.lockFor("/other-pkg")) {
+                            otherLockAcquiredDuringUpload = true
+                        }
+                    }
+                }
+                t.start()
+                t.join(2000)
+                super.uploadNewFileStrict(localFile, remoteDir, onUploading)
+            }
+        }
+        val coordinator = SnapshotCommitCoordinator(store, "/pkg-a")
+        val p = tempFile("base.tar", "payload")
+        val o1 = obj("s1_base", "base.tar", p.name to p)
+        val upload = SnapshotCommitCoordinator.UploadObject(o1, mapOf(p.name to p), "${o1.md5}\n", preverifiedMd5 = true)
+        coordinator.commit(manifest("s1", o1), mapOf("s1_base" to upload))
+        assertTrue("Other package lock must not be blocked during upload", store.otherLockAcquiredDuringUpload)
+    }
+
+    @Test
+    fun `uploadObject skips redundant full-file MD5 read when preverifiedMd5 is true`() {
+        val store = FakeStore()
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val p = tempFile("base.tar", "payload")
+        val fakeMd5 = "0123456789abcdef0123456789abcdef"
+        val o1 = FileSnapshotChainUtil.SnapshotObject(
+            objectId = "s1_base",
+            archiveName = "base.tar",
+            md5 = fakeMd5,
+            totalSize = p.length(),
+            parts = listOf(FileSnapshotChainUtil.ObjectPart(p.name, p.length())),
+        )
+        // With preverifiedMd5 = true, uploadObject trusts the preverified MD5 and still validates size & sidecar.
+        val upload = SnapshotCommitCoordinator.UploadObject(o1, mapOf(p.name to p), "$fakeMd5\n", preverifiedMd5 = true)
+        coordinator.uploadObject(o1, upload) {}
+        assertTrue(store.existsStrict("/remote/objects/s1_base/${p.name}"))
     }
 }

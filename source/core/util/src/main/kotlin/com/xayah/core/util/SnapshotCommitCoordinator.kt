@@ -3,8 +3,10 @@ package com.xayah.core.util
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 class SnapshotStoreException(message: String) : IOException(message)
 
@@ -27,6 +29,8 @@ class SnapshotCommitCoordinator(
         val partFiles: Map<String, File>,
         /** `.md5` sidecar 文本，允许 `md5sum` 的 `<hash>  <name>` 形式 */
         val md5Text: String,
+        /** 调用方已在打包校验阶段单遍流式计算并核对过 MD5，上传前不再全量重读分卷。 */
+        val preverifiedMd5: Boolean = false,
     )
 
     private fun join(vararg parts: String): String {
@@ -350,7 +354,7 @@ class SnapshotCommitCoordinator(
         previous: FileSnapshotChainUtil.SnapshotManifest? = null,
         publishHead: Boolean = true,
         onProgress: (String) -> Unit = {},
-    ): FileSnapshotChainUtil.SnapshotHead = synchronized(SNAPSHOT_STORE_LOCK) {
+    ): FileSnapshotChainUtil.SnapshotHead {
         val validation = FileSnapshotChainUtil.validateManifest(manifest)
         if (!validation.ok) throw SnapshotStoreException("Invalid manifest: ${validation.errors.joinToString("; ")}")
 
@@ -422,50 +426,52 @@ class SnapshotCommitCoordinator(
             onProgress("Committed manifest ${manifest.snapshotId}")
         }
 
-        val oldHead = readHead()
-        if (oldHead?.snapshots?.get(manifest.dataType) == manifest.snapshotId &&
-            oldHead.representations[manifest.dataType] == null
-        ) {
-            onProgress("Snapshot ${manifest.snapshotId} already published in head (idempotent)")
-            return@synchronized oldHead
-        }
-        if (oldHead?.snapshots?.get(manifest.dataType) != expectedHeadId) {
-            throw SnapshotStoreException("Snapshot head changed during backup")
-        }
-        val newHead = FileSnapshotChainUtil.SnapshotHead(
-            schemaVersion = oldHead?.schemaVersion ?: FileSnapshotChainUtil.SCHEMA_VERSION,
-            snapshots = (oldHead?.snapshots ?: emptyMap()) + (manifest.dataType to manifest.snapshotId),
-            representations = (oldHead?.representations ?: emptyMap()) - manifest.dataType,
-        )
-        val headValidation = FileSnapshotChainUtil.validateHead(newHead)
-        if (!headValidation.ok) throw SnapshotStoreException("Invalid head: ${headValidation.errors.joinToString("; ")}")
-        if (!publishHead) {
-            onProgress("Staged snapshot ${manifest.snapshotId} for batch head publication")
-            return@synchronized newHead
-        }
-        onProgress("Publishing snapshot head")
-        try {
-            store.replaceTextIfMatchStrict(
-                headPath(),
-                oldHead?.let(FileSnapshotChainUtil::serializeHead),
-                FileSnapshotChainUtil.serializeHead(newHead),
+        return synchronized(lockFor(baseDir)) {
+            val oldHead = readHead()
+            if (oldHead?.snapshots?.get(manifest.dataType) == manifest.snapshotId &&
+                oldHead.representations[manifest.dataType] == null
+            ) {
+                onProgress("Snapshot ${manifest.snapshotId} already published in head (idempotent)")
+                return@synchronized oldHead
+            }
+            if (oldHead?.snapshots?.get(manifest.dataType) != expectedHeadId) {
+                throw SnapshotStoreException("Snapshot head changed during backup")
+            }
+            val newHead = FileSnapshotChainUtil.SnapshotHead(
+                schemaVersion = oldHead?.schemaVersion ?: FileSnapshotChainUtil.SCHEMA_VERSION,
+                snapshots = (oldHead?.snapshots ?: emptyMap()) + (manifest.dataType to manifest.snapshotId),
+                representations = (oldHead?.representations ?: emptyMap()) - manifest.dataType,
             )
-            val headReadBack = readHead()
-                ?: throw SnapshotStoreException("Head missing after write: ${headPath()}")
-            if (headReadBack != newHead) {
-                throw SnapshotStoreException("Head read-back mismatch for dataType=${manifest.dataType}")
+            val headValidation = FileSnapshotChainUtil.validateHead(newHead)
+            if (!headValidation.ok) throw SnapshotStoreException("Invalid head: ${headValidation.errors.joinToString("; ")}")
+            if (!publishHead) {
+                onProgress("Staged snapshot ${manifest.snapshotId} for batch head publication")
+                return@synchronized newHead
             }
-        } catch (failure: Exception) {
+            onProgress("Publishing snapshot head")
             try {
-                rollbackHeadIfSafe(newHead, oldHead, onProgress)
-            } catch (rollback: Exception) {
-                failure.addSuppressed(rollback)
-                onProgress("Head rollback deferred: ${rollback.message}; old objects/manifests remain available")
+                store.replaceTextIfMatchStrict(
+                    headPath(),
+                    oldHead?.let(FileSnapshotChainUtil::serializeHead),
+                    FileSnapshotChainUtil.serializeHead(newHead),
+                )
+                val headReadBack = readHead()
+                    ?: throw SnapshotStoreException("Head missing after write: ${headPath()}")
+                if (headReadBack != newHead) {
+                    throw SnapshotStoreException("Head read-back mismatch for dataType=${manifest.dataType}")
+                }
+            } catch (failure: Exception) {
+                try {
+                    rollbackHeadIfSafe(newHead, oldHead, onProgress)
+                } catch (rollback: Exception) {
+                    failure.addSuppressed(rollback)
+                    onProgress("Head rollback deferred: ${rollback.message}; old objects/manifests remain available")
+                }
+                throw failure
             }
-            throw failure
+            onProgress("Committed head -> ${manifest.snapshotId}")
+            newHead
         }
-        onProgress("Committed head -> ${manifest.snapshotId}")
-        newHead
     }
 
     /**
@@ -477,7 +483,7 @@ class SnapshotCommitCoordinator(
         expectedHead: FileSnapshotChainUtil.SnapshotHead?,
         updates: List<PendingHeadUpdate>,
         onProgress: (String) -> Unit = {},
-    ): FileSnapshotChainUtil.SnapshotHead = synchronized(SNAPSHOT_STORE_LOCK) {
+    ): FileSnapshotChainUtil.SnapshotHead = synchronized(lockFor(baseDir)) {
         if (updates.isEmpty()) {
             return@synchronized expectedHead ?: FileSnapshotChainUtil.SnapshotHead(
                 schemaVersion = FileSnapshotChainUtil.SCHEMA_VERSION,
@@ -571,9 +577,11 @@ class SnapshotCommitCoordinator(
             }
             file
         }
-        val localMd5 = combinedMd5(orderedFiles)
-        if (!localMd5.equals(obj.md5, ignoreCase = true)) {
-            throw SnapshotStoreException("Local object md5 mismatch for ${obj.objectId}: $localMd5 != ${obj.md5}")
+        if (!upload.preverifiedMd5) {
+            val localMd5 = combinedMd5(orderedFiles)
+            if (!localMd5.equals(obj.md5, ignoreCase = true)) {
+                throw SnapshotStoreException("Local object md5 mismatch for ${obj.objectId}: $localMd5 != ${obj.md5}")
+            }
         }
         val sidecarMd5 = FileSnapshotChainUtil.md5Token(upload.md5Text)
         if (sidecarMd5 == null || !sidecarMd5.equals(obj.md5, ignoreCase = true)) {
@@ -595,6 +603,10 @@ class SnapshotCommitCoordinator(
 
     companion object {
         internal val SNAPSHOT_STORE_LOCK = Any()
+        private val rootLocks = ConcurrentHashMap<String, Any>()
+
+        /** 按包根目录细化 head 发布临界区锁，避免长耗时对象上传阻塞其他包或维护操作。 */
+        internal fun lockFor(baseDir: String): Any = rootLocks.computeIfAbsent(baseDir.trimEnd('/')) { Any() }
 
         /** Read-only weekly audit. Resolve only direct package/user children under the selected root. */
         fun verifyAllPackages(store: SnapshotRemoteStore, remote: String, checkActive: () -> Unit = {}): Long {
@@ -628,6 +640,9 @@ class SnapshotCommitCoordinator(
             files.forEach { file ->
                 FileInputStream(file).use { input ->
                     while (true) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedIOException("MD5 calculation interrupted")
+                        }
                         val read = input.read(buffer)
                         if (read <= 0) break
                         digest.update(buffer, 0, read)

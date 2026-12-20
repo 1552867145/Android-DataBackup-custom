@@ -149,7 +149,7 @@ object PackageSnapshotPacking {
         )
         return Result(upload = SnapshotCommitCoordinator.UploadObject(
             Chain.SnapshotObject(objectId, archive.name, plan.md5, plan.totalSize, plan.parts),
-            plan.partFiles.associateBy { it.name }, plan.sidecarText,
+            plan.partFiles.associateBy { it.name }, plan.sidecarText, preverifiedMd5 = true,
         ))
     }
 

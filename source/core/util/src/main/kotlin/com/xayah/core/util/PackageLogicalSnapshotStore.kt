@@ -76,7 +76,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
     fun commitAdvance(
         build: Logical.Build, uploads: Map<String, SnapshotCommitCoordinator.UploadObject>, expectedHead: Chain.SnapshotHead,
         previous: Logical.Manifest, publishHead: Boolean = true, onProgress: (String) -> Unit = {},
-    ): Chain.SnapshotHead = synchronized(SnapshotCommitCoordinator.SNAPSHOT_STORE_LOCK) {
+    ): Chain.SnapshotHead {
         val manifest = build.manifest
         Logical.validate(manifest)
         Logical.validate(previous)
@@ -103,7 +103,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             if (existing != manifest) throw SnapshotStoreException("Committed representation differs from retry")
             verifyBackupMetadata(manifest)
             onProgress("Reused committed logical advance ${manifest.representationId}")
-            return@synchronized newHead
+            return newHead
         }
         if (atStart != expectedHead) throw SnapshotStoreException("Snapshot head changed before logical advance")
         verifyBackupMetadata(previous)
@@ -187,32 +187,34 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         if (readRepresentation(manifest.representationId) != manifest) throw SnapshotStoreException("Representation read-back mismatch: $path")
         verifyBackupMetadata(manifest)
         onProgress("Verified representation ${manifest.representationId} bytes=$manifestBytes")
-        if (legacy.readHead() != expectedHead) throw SnapshotStoreException("Snapshot head changed before publication")
-        if (!publishHead) {
-            onProgress("Staged logical snapshot ${manifest.snapshotId} representation=${manifest.representationId} for batch head publication")
-            return@synchronized newHead
-        }
-        try {
-            store.replaceTextIfMatchStrict(
-                legacy.headPath(),
-                expectedHead?.let(Chain::serializeHead),
-                Chain.serializeHead(newHead),
-            )
-            if (legacy.readHead() != newHead) throw SnapshotStoreException("Logical head read-back mismatch")
-            // Only metadata/layout checks: daily backup never re-downloads old object bytes.
-            verifyBackupMetadata(manifest)
-        } catch (failure: Exception) {
-            try {
-                legacy.rollbackHeadIfSafe(newHead, expectedHead, onProgress)
-                onProgress("Rolled back logical head after ${failure.message}")
-            } catch (rollback: Exception) {
-                failure.addSuppressed(rollback)
-                onProgress("Head rollback failed: ${rollback.message}; old representations remain available")
+        return synchronized(SnapshotCommitCoordinator.lockFor(baseDir)) {
+            if (legacy.readHead() != expectedHead) throw SnapshotStoreException("Snapshot head changed before publication")
+            if (!publishHead) {
+                onProgress("Staged logical snapshot ${manifest.snapshotId} representation=${manifest.representationId} for batch head publication")
+                return@synchronized newHead
             }
-            throw failure
+            try {
+                store.replaceTextIfMatchStrict(
+                    legacy.headPath(),
+                    expectedHead?.let(Chain::serializeHead),
+                    Chain.serializeHead(newHead),
+                )
+                if (legacy.readHead() != newHead) throw SnapshotStoreException("Logical head read-back mismatch")
+                // Only metadata/layout checks: daily backup never re-downloads old object bytes.
+                verifyBackupMetadata(manifest)
+            } catch (failure: Exception) {
+                try {
+                    legacy.rollbackHeadIfSafe(newHead, expectedHead, onProgress)
+                    onProgress("Rolled back logical head after ${failure.message}")
+                } catch (rollback: Exception) {
+                    failure.addSuppressed(rollback)
+                    onProgress("Head rollback failed: ${rollback.message}; old representations remain available")
+                }
+                throw failure
+            }
+            onProgress("Committed logical snapshot ${manifest.snapshotId} representation=${manifest.representationId}")
+            newHead
         }
-        onProgress("Committed logical snapshot ${manifest.snapshotId} representation=${manifest.representationId}")
-        newHead
     }
 
     private fun listing(dir: String): Map<String, SnapshotRemoteStore.RemoteEntry> {
