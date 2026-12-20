@@ -14,6 +14,7 @@ internal class DiskSnapshotHashLookup private constructor(private val file: File
         throw failure
     }
     private var closed = false
+    private var degraded = false
 
     init {
         try {
@@ -62,22 +63,28 @@ internal class DiskSnapshotHashLookup private constructor(private val file: File
     }
 
     override fun lookup(path: String, size: Long, mtime: Long, dev: Long, inode: Long, nanos: Long): String? {
-        if (dev < 0L || inode <= 0L) return null
-        database.rawQuery("SELECT size,mtime,dev,inode,nanos,hash FROM fingerprints WHERE path=? LIMIT 1", arrayOf(path)).use { cursor ->
-            if (cursor.moveToFirst()) {
-                return if (cursor.getLong(0) == size && cursor.getLong(1) == mtime &&
-                    cursor.getLong(2) == dev && cursor.getLong(3) == inode &&
-                    (cursor.getLong(4) < 0L || cursor.getLong(4) == nanos)) cursor.getString(5) else null
+        if (degraded || closed || dev < 0L || inode <= 0L) return null
+        return try {
+            database.rawQuery("SELECT size,mtime,dev,inode,nanos,hash FROM fingerprints WHERE path=? LIMIT 1", arrayOf(path)).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    return if (cursor.getLong(0) == size && cursor.getLong(1) == mtime &&
+                        cursor.getLong(2) == dev && cursor.getLong(3) == inode &&
+                        (cursor.getLong(4) < 0L || cursor.getLong(4) == nanos)) cursor.getString(5) else null
+                }
             }
-        }
-        database.rawQuery("SELECT size,mtime,nanos,hash FROM fingerprints WHERE dev=? AND inode=? LIMIT 2", arrayOf(dev.toString(), inode.toString())).use { cursor ->
-            if (!cursor.moveToFirst()) return null
-            val matching = cursor.getLong(0) == size && cursor.getLong(1) == mtime &&
-                (cursor.getLong(2) < 0L || cursor.getLong(2) == nanos)
-            val hash = cursor.getString(3)
-            // Multiple hard-link names make identity reuse ambiguous, exactly as the old index.
-            if (cursor.moveToNext()) return null
-            return if (matching) hash else null
+            database.rawQuery("SELECT size,mtime,nanos,hash FROM fingerprints WHERE dev=? AND inode=? LIMIT 2", arrayOf(dev.toString(), inode.toString())).use { cursor ->
+                if (!cursor.moveToFirst()) return null
+                val matching = cursor.getLong(0) == size && cursor.getLong(1) == mtime &&
+                    (cursor.getLong(2) < 0L || cursor.getLong(2) == nanos)
+                val hash = cursor.getString(3)
+                // Multiple hard-link names make identity reuse ambiguous, exactly as the old index.
+                if (cursor.moveToNext()) return null
+                if (matching) hash else null
+            }
+        } catch (_: android.database.sqlite.SQLiteException) {
+            // M16: degrade gracefully to full SHA-256 recomputation if the ephemeral index is corrupted.
+            degraded = true
+            null
         }
     }
 
