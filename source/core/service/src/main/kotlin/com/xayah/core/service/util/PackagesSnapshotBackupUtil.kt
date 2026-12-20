@@ -49,10 +49,17 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
         val entries: List<Chain.SnapshotEntry>?,
         val stats: Stats,
     )
-    private val preflight = mutableMapOf<DataType, Prepared>()
+    private data class PreflightKey(val packageName: String, val userId: Int, val type: DataType)
+    private val preflight = mutableMapOf<PreflightKey, Prepared>()
     fun clearPreflight() {
         try { preflight.values.forEach { root.releaseSnapshotScan(it.entries) } }
         finally { preflight.clear() }
+    }
+
+    private fun summarizePaths(paths: Collection<String>, limit: Int = 50): String {
+        if (paths.size <= limit) return paths.sorted().toString()
+        val head = paths.asSequence().sorted().take(limit).toList()
+        return "$head ... (+${paths.size - limit} more)"
     }
 
     private suspend fun scan(
@@ -117,7 +124,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 if (previous == null && logical == null && type == DataType.PACKAGE_USER) return false
                 stage = "preflight-scan-source"
                 val entries = scan(source, type, logical?.entries ?: previous?.entries, strict, stats)
-                preflight[type] = Prepared(previous, logical, entries, stats)
+                preflight[PreflightKey(p.packageName, p.userId, type)] = Prepared(previous, logical, entries, stats)
                 if (entries == null) continue
                 stage = "preflight-plan-tree"
                 if (logical != null) {
@@ -133,7 +140,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
             true
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             LogUtil.log { "PackagesSnapshotBackupUtil" to snapshotBackupFailureLog(p.packageName, p.userId,
                 selectedType?.type ?: "preflight", "preflight", stage, source, e) + "\n$stats" }
             throw e
@@ -184,7 +191,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 val rootDir = Chain.packagesRoot(remote, p.packageName, p.userId)
                 val coordinator = SnapshotCommitCoordinator(store, rootDir)
                 val logicalStore = PackageLogicalSnapshotStore(store, rootDir)
-                val cached = preflight.remove(type)
+                val cached = preflight.remove(PreflightKey(p.packageName, p.userId, type))
                 cached?.entries?.let { ownedScans.add(it) }
                 stage = "read-head"
                 val head = coordinator.readHead()
@@ -271,7 +278,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         val text = "Snapshot retry package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id " +
                             "retry=${event.retry}/${event.limit} attempt=${event.attempt} exhausted=${event.exhausted} reason=${event.reason} changedEntries=${event.changedPaths.size} " +
                             "changedFiles=${event.changedFilePaths.size} " +
-                            "paths=${event.changedPaths.sorted()} forcedHashCount=${event.forcedHashPaths.size} forcedHashPaths=${event.forcedHashPaths.sorted()}"
+                            "paths=${summarizePaths(event.changedPaths)} forcedHashCount=${event.forcedHashPaths.size} forcedHashPaths=${summarizePaths(event.forcedHashPaths)}"
                         LogUtil.log { "PackagesSnapshotBackupUtil" to text }
                         task.updateInfo(type, OperationState.PROCESSING, log = text, content = "retry ${event.retry}/${event.limit}")
                     },
@@ -340,7 +347,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 val failure = snapshotBackupFailureLog(p.packageName, p.userId, type.type, id, stage, source, e) + "\n$stats"
                 LogUtil.log { "PackagesSnapshotBackupUtil" to failure }
                 task.updateInfo(type, OperationState.ERROR, log = failure, content = "")
