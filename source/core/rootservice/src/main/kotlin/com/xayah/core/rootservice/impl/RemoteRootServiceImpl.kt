@@ -189,16 +189,17 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
 
     private fun writeToParcel(block: (Parcel) -> Unit): ParcelFileDescriptor {
         val parcel = Parcel.obtain()
-        parcel.setDataPosition(0)
-        block(parcel)
-        val tmpFile = File.createTempFile("databackup-parcel-", ".tmp", context.cacheDir)
-        tmpFile.delete()
-        tmpFile.createNewFile()
-        tmpFile.writeBytes(parcel.marshall())
-        val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_WRITE)
-        tmpFile.delete()
-        parcel.recycle()
-        return pfd
+        var tmpFile: File? = null
+        try {
+            parcel.setDataPosition(0)
+            block(parcel)
+            tmpFile = File.createTempFile("databackup-parcel-", ".tmp", context.cacheDir)
+            tmpFile.writeBytes(parcel.marshall())
+            return ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_WRITE)
+        } finally {
+            tmpFile?.delete()
+            parcel.recycle()
+        }
     }
 
     private fun writeJsonResult(value: Any?): ParcelFileDescriptor {
@@ -894,7 +895,12 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                 }
                 when (compressionType) {
                     "TAR" -> SnapshotTar.extract(source, expected, tree)
-                    "ZSTD", "LZ4" -> SnapshotDecompressor.decompress(File(context.filesDir, "bin/zstd"), source) { SnapshotTar.extract(it, expected, tree) }
+                    "ZSTD" -> SnapshotDecompressor.decompress(File(context.filesDir, "bin/zstd"), source) { SnapshotTar.extract(it, expected, tree) }
+                    "LZ4" -> {
+                        val lz4Bin = File(context.filesDir, "bin/lz4")
+                        val decompressor = if (lz4Bin.isFile && lz4Bin.canExecute()) lz4Bin else File(context.filesDir, "bin/zstd")
+                        SnapshotDecompressor.decompress(decompressor, source) { SnapshotTar.extract(it, expected, tree) }
+                    }
                     else -> error("Unsupported snapshot compression: actual=$compressionType")
                 }
                 true
