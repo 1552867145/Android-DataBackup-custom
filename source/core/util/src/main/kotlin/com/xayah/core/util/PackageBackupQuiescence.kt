@@ -18,6 +18,8 @@ data class PackageBackupQuiescenceReport(
 class PackageBackupQuiescence(
     private val token: String, val packageName: String, val userId: Int, val uid: Int,
     private val exclusiveUid: Boolean, private val control: ProcessControl,
+    private val leaseTtlMs: Long = DEFAULT_LEASE_TTL_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
     private val event: (String) -> Unit = {},
 ) {
     interface ProcessControl {
@@ -28,6 +30,7 @@ class PackageBackupQuiescence(
     }
 
     @Volatile private var active = true
+    @Volatile private var lastLeaseRenewMs: Long = clockMs()
     private var failure: String? = null
     private var before = emptyList<BackupProcessIdentity>()
     private var remaining = emptyList<BackupProcessIdentity>()
@@ -98,6 +101,7 @@ class PackageBackupQuiescence(
     }
 
     @Synchronized fun begin(): PackageBackupQuiescenceReport = attempt {
+        lastLeaseRenewMs = clockMs()
         before = current()
         originalIdentities = before.map { it.pid to it.startTime }.toSet()
         record("begin exclusiveUid=$exclusiveUid before=${before.map { "${it.pid}:${it.uid}:${it.name}@${it.startTime}" }}")
@@ -107,8 +111,16 @@ class PackageBackupQuiescence(
         report()
     }
 
-    @Synchronized fun verify(): PackageBackupQuiescenceReport = attempt {
+    fun renewLease() {
+        lastLeaseRenewMs = clockMs()
+    }
+
+    fun isLeaseExpired(): Boolean =
+        leaseTtlMs > 0L && (clockMs() - lastLeaseRenewMs) > leaseTtlMs
+
+    @Synchronized fun verify(renewLease: Boolean = false): PackageBackupQuiescenceReport = attempt {
         check(active) { "Quiescence guard closed: package=$packageName user=$userId" }
+        if (renewLease) lastLeaseRenewMs = clockMs()
         settle(initial = false)
         report()
     }
@@ -121,7 +133,7 @@ class PackageBackupQuiescence(
      * Leaves the guard ACTIVE so the caller can safely retry the scan.
      */
     @Synchronized fun verifyNoRestartSince(baseline: Int): PackageBackupQuiescenceReport {
-        val currentReport = verify()
+        val currentReport = verify(renewLease = true)
         if (currentReport.restartedProcesses > baseline) {
             record("scan invalidated by restart before=$baseline after=${currentReport.restartedProcesses}")
             throw IllegalStateException(
@@ -134,6 +146,7 @@ class PackageBackupQuiescence(
 
     companion object {
         const val RESTARTED_ERROR_MARKER = "SNAPSHOT_QUIESCENCE_RESTARTED"
+        const val DEFAULT_LEASE_TTL_MS: Long = 30L * 60L * 1000L
 
         fun isRestartedError(error: String?): Boolean =
             error != null && RESTARTED_ERROR_MARKER in error

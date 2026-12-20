@@ -152,4 +152,40 @@ class PackageBackupQuiescenceTest {
         assertEquals("ACTIVE", okReport.state)
         assertEquals(2, okReport.restartedProcesses)
     }
+
+    @Test
+    fun `lease expires after TTL without client renewal and extends on renewal`() {
+        var now = 1_000L
+        val control = Control(emptyList())
+        val guard = PackageBackupQuiescence(
+            token = "lease-test",
+            packageName = "com.tencent.mm",
+            userId = 0,
+            uid = 10123,
+            exclusiveUid = true,
+            control = control,
+            leaseTtlMs = 5_000L,
+            clockMs = { now },
+        )
+        guard.begin()
+        assertFalse(guard.isLeaseExpired())
+
+        // Watchdog verify(renewLease = false) does not extend lease
+        now = 5_500L
+        guard.verify(renewLease = false)
+        assertFalse(guard.isLeaseExpired())
+
+        now = 6_500L
+        assertTrue(guard.isLeaseExpired())
+
+        // Explicit client activity renews lease
+        guard.verify(renewLease = true)
+        assertFalse(guard.isLeaseExpired())
+
+        now = 11_000L
+        assertFalse(guard.isLeaseExpired())
+
+        now = 12_000L
+        assertTrue(guard.isLeaseExpired())
+    }
 }

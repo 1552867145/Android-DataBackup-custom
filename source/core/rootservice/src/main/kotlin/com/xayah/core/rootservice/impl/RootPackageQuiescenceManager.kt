@@ -16,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Root-owned polling has no enabled/suspended package state to leave behind on process death. */
 internal class RootPackageQuiescenceManager(
@@ -31,8 +32,9 @@ internal class RootPackageQuiescenceManager(
         var task: ScheduledFuture<*>? = null,
     )
     private val sessions = ConcurrentHashMap<String, Session>()
-    private val executor = Executors.newSingleThreadScheduledExecutor { task ->
-        Thread(task, "PackageBackupWatchdog").apply { isDaemon = true }
+    private val watchdogThreadId = AtomicInteger(1)
+    private val executor = Executors.newScheduledThreadPool(4) { task ->
+        Thread(task, "PackageBackupWatchdog-${watchdogThreadId.getAndIncrement()}").apply { isDaemon = true }
     }
 
     private fun identity(pid: Int, packageMap: Map<Int, Set<String>>, userIdFilter: Int? = null): BackupProcessIdentity? {
@@ -102,7 +104,12 @@ internal class RootPackageQuiescenceManager(
             synchronized(session) {
                 check(owner.isBinderAlive && sessions[token] === session) { "Backup guard owner died during stop verification" }
                 session.task = executor.scheduleWithFixedDelay({
-                    try { guard.verify() } catch (failure: Throwable) {
+                    if (!owner.isBinderAlive || guard.isLeaseExpired()) {
+                        Log.w("SnapshotRoot", "Backup watchdog lease expired or owner dead: package=$packageName user=$userId")
+                        finish(token)
+                        return@scheduleWithFixedDelay
+                    }
+                    try { guard.verify(renewLease = false) } catch (failure: Throwable) {
                         synchronized(session) { session.task?.cancel(false) }
                         if (sessions[token] === session) Log.e("SnapshotRoot", "Backup watchdog failed: package=$packageName user=$userId", failure)
                     }
@@ -117,9 +124,9 @@ internal class RootPackageQuiescenceManager(
     }
 
     fun assert(packageName: String, userId: Int): PackageBackupQuiescenceReport? =
-        sessions.values.firstOrNull { it.packageName == packageName && it.userId == userId }?.guard?.verify()
+        sessions.values.firstOrNull { it.packageName == packageName && it.userId == userId }?.guard?.verify(renewLease = true)
 
-    fun assertAll() { sessions.values.forEach { it.guard.verify() } }
+    fun assertAll() { sessions.values.forEach { it.guard.verify(renewLease = true) } }
 
     fun restartCounts(): Map<String, Int> =
         sessions.entries.associate { (token, session) -> token to session.guard.restartedCount() }
