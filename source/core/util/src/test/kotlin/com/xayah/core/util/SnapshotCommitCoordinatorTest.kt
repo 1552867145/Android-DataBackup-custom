@@ -546,6 +546,40 @@ class SnapshotCommitCoordinatorTest {
     }
 
     @Test
+    fun `legacy gc aborts with zero deletions when head or snapshots are missing`() {
+        val store = FakeStore()
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val p1 = tempFile("base1.tar", "base1")
+        val o1 = obj("s1_base", "base1.tar", p1.name to p1)
+        coordinator.commit(manifest("s1", o1), mapOf("s1_base" to SnapshotCommitCoordinator.UploadObject(o1, mapOf(p1.name to p1), "${o1.md5}\n")))
+        val gc = SnapshotGarbageCollector(store, "/remote")
+
+        // 1. Missing head -> zero deletion
+        val savedHead = store.files.remove(coordinator.headPath())!!
+        store.ops.clear()
+        try {
+            gc.collect()
+            fail("expected missing head failure")
+        } catch (_: SnapshotStoreException) {
+        }
+        assertTrue(store.ops.none { it.startsWith("delete") })
+        assertTrue(store.dirs.contains("/remote/objects/s1_base"))
+
+        // 2. Missing snapshots dir -> zero deletion
+        store.files[coordinator.headPath()] = savedHead
+        store.files.keys.removeIf { it.startsWith("/remote/snapshots/") }
+        store.dirs.remove("/remote/snapshots")
+        store.ops.clear()
+        try {
+            gc.collect()
+            fail("expected missing snapshots dir failure")
+        } catch (_: SnapshotStoreException) {
+        }
+        assertTrue(store.ops.none { it.startsWith("delete") })
+        assertTrue(store.dirs.contains("/remote/objects/s1_base"))
+    }
+
+    @Test
     fun `verifyRemoteChain validates objects from every manifest in the chain`() {
         val store = FakeStore()
         val coordinator = SnapshotCommitCoordinator(store, "/remote")

@@ -586,33 +586,43 @@ class SnapshotGarbageCollector(
     private fun headPath(): String = join(FileSnapshotChainUtil.headRelativePath())
 
     fun collect(): Result = synchronized(SnapshotCommitCoordinator.SNAPSHOT_STORE_LOCK) {
-        val manifests = mutableListOf<FileSnapshotChainUtil.SnapshotManifest>()
-        val snapshotEntries = store.listEntriesStrict(snapshotsDir())
-        if (snapshotEntries != null) {
-            snapshotEntries.forEach { entry ->
-                if (entry.isDirectory || !entry.name.endsWith(".json")) {
-                    throw SnapshotStoreException("Unexpected entry in snapshots dir: ${entry.name}")
-                }
-                val id = entry.name.removeSuffix(".json")
-                val path = "${snapshotsDir()}/${entry.name}"
-                val text = store.readTextStrict(path)
-                    ?: throw SnapshotStoreException("Snapshot manifest vanished: $path")
-                val manifest = FileSnapshotChainUtil.parseManifest(text)
-                    ?: throw SnapshotStoreException("Corrupt snapshot manifest, abort GC: $path")
-                if (manifest.snapshotId != id) throw SnapshotStoreException("Snapshot manifest id mismatch: $path")
-                manifests += manifest
-            }
+        val headText = store.readTextStrict(headPath())
+            ?: throw SnapshotStoreException("Missing head, abort GC with zero deletion: ${headPath()}")
+        val head = FileSnapshotChainUtil.parseHead(headText)
+            ?: throw SnapshotStoreException("Corrupt head, abort GC")
+        if (head.representations.isNotEmpty()) {
+            throw SnapshotStoreException("Legacy GC cannot collect logical snapshots; abort zero deletion")
+        }
+        if (head.snapshots.isEmpty()) {
+            throw SnapshotStoreException("Empty head snapshots, abort GC with zero deletion: ${headPath()}")
+        }
+        val representationsEntries = store.listEntriesStrict(join("representations"))
+        if (!representationsEntries.isNullOrEmpty()) {
+            throw SnapshotStoreException("Legacy GC cannot collect repository with representations; abort zero deletion")
         }
 
-        val headText = store.readTextStrict(headPath())
-        if (headText != null) {
-            val head = FileSnapshotChainUtil.parseHead(headText)
-                ?: throw SnapshotStoreException("Corrupt head, abort GC")
-            if (head.representations.isNotEmpty()) throw SnapshotStoreException("Legacy GC cannot collect logical snapshots; abort zero deletion")
-            val known = manifests.map { it.snapshotId }.toSet()
-            head.snapshots.forEach { (type, id) ->
-                if (id !in known) throw SnapshotStoreException("Head references missing manifest for $type -> $id, abort GC")
+        val manifests = mutableListOf<FileSnapshotChainUtil.SnapshotManifest>()
+        val snapshotEntries = store.listEntriesStrict(snapshotsDir())
+        if (snapshotEntries.isNullOrEmpty()) {
+            throw SnapshotStoreException("Missing or empty snapshots dir, abort GC with zero deletion: ${snapshotsDir()}")
+        }
+        snapshotEntries.forEach { entry ->
+            if (entry.isDirectory || !entry.name.endsWith(".json")) {
+                throw SnapshotStoreException("Unexpected entry in snapshots dir: ${entry.name}")
             }
+            val id = entry.name.removeSuffix(".json")
+            val path = "${snapshotsDir()}/${entry.name}"
+            val text = store.readTextStrict(path)
+                ?: throw SnapshotStoreException("Snapshot manifest vanished: $path")
+            val manifest = FileSnapshotChainUtil.parseManifest(text)
+                ?: throw SnapshotStoreException("Corrupt snapshot manifest, abort GC: $path")
+            if (manifest.snapshotId != id) throw SnapshotStoreException("Snapshot manifest id mismatch: $path")
+            manifests += manifest
+        }
+
+        val known = manifests.map { it.snapshotId }.toSet()
+        head.snapshots.forEach { (type, id) ->
+            if (id !in known) throw SnapshotStoreException("Head references missing manifest for $type -> $id, abort GC")
         }
 
         val objectEntries = store.listEntriesStrict(objectsDir())
