@@ -69,8 +69,8 @@ internal class WebDavTextPublisher(
         val current = try {
             get(normalized)
         } catch (failure: IOException) {
-            pending(record, "正式head读取失败，使用已保存旧根：${failure.message}")
-            return@synchronized record.oldText
+            pending(record, "正式head读取失败，拒绝静默回退旧根：${failure.message}")
+            throw failure
         }
         when {
             matches(current, record.newText) -> record.newText

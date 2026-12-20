@@ -282,12 +282,14 @@ class WebDavTextPublisherTest {
         remote.assertNoFormalDelete()
     }
 
-    @Test fun unreadableReadbackKeepsOldRootForFreshPublisher() {
+    @Test fun unreadableReadbackFailsExplicitlyInsteadOfFallingBackToOldRoot() {
         val remote = Remote().apply { failHeadReadAfterWrite = true }
         assertThrows(IOException::class.java) { remote.publisher().replace(head, new) }
         assertEquals(new, remote.stored())
-        assertEquals(old, remote.publisher().read(head))
+        assertThrows(IOException::class.java) { remote.publisher().read(head) }
         assertTrue(remote.files.containsKey(remote.sidecar))
+        remote.failHeadReadAfterWrite = false
+        assertEquals(new, remote.publisher().read(head))
         remote.assertNoFormalDelete()
     }
 
