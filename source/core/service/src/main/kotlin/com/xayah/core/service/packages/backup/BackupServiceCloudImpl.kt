@@ -438,6 +438,13 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
                 val serialized = FileSnapshotChainUtil.serializeHead(head)
                 store.replaceTextIfMatchStrict(pointer, existing, serialized)
                 check(FileSnapshotChainUtil.parseHead(store.readTextStrict(pointer)) == head)
+                com.xayah.core.util.PackageMaintenanceCatalog.registerVersionDir(
+                    store = store,
+                    remote = mRemotePath,
+                    packageName = p.packageName,
+                    userId = p.userId,
+                    versionDir = dir,
+                )
             }
         }
         return mCloudRepo.upload(client = mClient, src = path, dstDir = dir).isSuccess

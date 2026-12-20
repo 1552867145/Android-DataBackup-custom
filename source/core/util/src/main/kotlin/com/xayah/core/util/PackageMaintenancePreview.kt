@@ -159,7 +159,10 @@ class PackageMaintenancePreview(
         // Read journals before representations: an interrupted metadata PUT can leave a complete
         // JSON without its checksum/catalog. Only an exact recorded, inactive document may be
         // treated as an orphan. A document ever committed is always verified as retained history.
-        val maintenanceEntries = if (rootEntries.any { it.name == "maintenance" }) list("$root/maintenance", true).orEmpty() else emptyList()
+        val rootHasMaintenance = rootEntries.any { it.name == "maintenance" }
+        val maintenanceListed = list("$root/maintenance", rootHasMaintenance)
+        require(maintenanceListed == null || rootHasMaintenance) { "根目录列表漏报 maintenance 目录，列表可能截断" }
+        val maintenanceEntries = maintenanceListed.orEmpty()
         if (maintenanceEntries.any { it.name == "gc-state.json" || it.name.startsWith("gc-") }) {
             return PackageGcCoordinator(store, checkActive).prepare(PackageGcCoordinator.Request(r), planId = planId).asPreview()
         }
@@ -260,7 +263,7 @@ class PackageMaintenancePreview(
         var catalogDigest: String? = null
         val catalogRetired = mutableSetOf<String>()
         val registeredVersions = r.registeredVersionDirs.toMutableSet()
-        if (rootEntries.any { it.name == "maintenance" }) {
+        if (maintenanceEntries.isNotEmpty()) {
             val entries = maintenanceEntries
             for (journal in journals) {
                 // This stage retains old roots even for a committed transaction; retirement is a later explicit operation.

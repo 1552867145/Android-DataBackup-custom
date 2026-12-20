@@ -62,7 +62,10 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
         fun text(path: String, size: Long, limit: Long = r.maxManifestBytes) = metadata(path, size, limit) { it.readText() }
         val rootEntries = list(root, true).orEmpty()
         SnapshotHeadPublicationGuard.requireSettled(store, "$root/${FileSnapshotChainUtil.HEAD_FILE_NAME}")
-        val maintenance = list("$root/maintenance", rootEntries.any { it.name == "maintenance" }).orEmpty()
+        val rootHasMaintenance = rootEntries.any { it.name == "maintenance" }
+        val maintenanceListed = list("$root/maintenance", rootHasMaintenance)
+        require(maintenanceListed == null || rootHasMaintenance) { "根目录列表漏报 maintenance 目录，列表可能截断" }
+        val maintenance = maintenanceListed.orEmpty()
         require(maintenance.all { !it.isDirectory && (it.name == "catalog.json" || it.name == "gc-state.json" || it.name.matches(Regex("gc-[A-Za-z0-9._-]{1,128}[.]json")) || it.name.startsWith("rebase-") && it.name.endsWith(".json")) }) { "未知维护记录，完整图中止" }
         val stateEntry = maintenance.singleOrNull { it.name == "gc-state.json" }
         val stateText = stateEntry?.let { text("$root/maintenance/${it.name}", it.size, 64L * 1024 * 1024) }
@@ -178,13 +181,19 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
         }
         val versionDirs = linkedSetOf<String>()
         val apps = "${r.remote.trimEnd('/')}/apps"
-        for (app in list(apps).orEmpty()) {
+        val appsListed = list(apps).orEmpty()
+        var sawExactPackageDir = false
+        for (app in appsListed) {
             if (app.name != r.packageName && !app.name.endsWith("_${r.packageName}")) continue
+            if (app.name == r.packageName) sawExactPackageDir = true
             require(app.isDirectory)
             val appDir = "$apps/${app.name}"
-            for (version in list(appDir, true).orEmpty()) {
-                val user = "user_${r.userId}"
+            val user = "user_${r.userId}"
+            val appVersions = list(appDir, true).orEmpty()
+            var sawCurrentUserDir = false
+            for (version in appVersions) {
                 if (version.name != user && !version.name.startsWith("$user@")) continue
+                if (version.name == user) sawCurrentUserDir = true
                 require(version.isDirectory && (version.name == user || version.name.matches(Regex("$user@[0-9]+")))) { "历史版本目录异常" }
                 val dir = "$appDir/${version.name}"
                 versionDirs += dir
@@ -200,10 +209,17 @@ internal class PackageGcGraph(private val store: PackageMaintenanceReadStore, pr
                 require(entries.isEmpty() || h != null) { "历史版本缺head：$dir" }
                 if (h != null) head("$dir/${h.name}", h, dir)
             }
+            if (!sawCurrentUserDir) {
+                require(list("$appDir/$user") == null) { "应用版本目录列表漏报 $user，列表可能截断，零删除" }
+            }
         }
+        if (!sawExactPackageDir) {
+            require(list("$apps/${r.packageName}") == null) { "apps 目录列表漏报 ${r.packageName}，列表可能截断，零删除" }
+        }
+        val normalizedVersionDirs = versionDirs.map { it.trim('/') }.toSet()
         val protectedIds = r.protectedSnapshotIds + state.protectedSnapshotIds + catalogProtected + catalogPending + pendingRebases.flatMap { it.snapshotIds }
         val protectedVersions = request.protectedVersionDirs + state.protectedVersionDirs
-        require((r.registeredVersionDirs + catalogVersions + state.retiredVersionDirs + protectedVersions).all { it in versionDirs }) { "登记/保护/退役版本目录缺失" }
+        require((r.registeredVersionDirs + catalogVersions + state.retiredVersionDirs + protectedVersions).all { it.trim('/') in normalizedVersionDirs }) { "登记/保护/退役版本目录缺失" }
         require((r.registeredSnapshotIds + catalogRegistered + protectedIds + catalogRetired + state.retiredSnapshotIds).all { it in allIds }) { "登记/保护/退役清单缺失" }
         fun legacyClosure(roots: Set<String>): Set<String> {
             val kept = linkedSetOf<String>()
