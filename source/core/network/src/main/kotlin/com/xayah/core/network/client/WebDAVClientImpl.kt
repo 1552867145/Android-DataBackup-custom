@@ -826,7 +826,48 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     override fun replaceTextIfMatchStrict(path: String, expectedText: String?, newText: String) {
         val normalized = normalizedRemotePath(path)
         mkdirsStrict(parentRemotePath(normalized))
-        headPublisher().replaceIfMatch(normalized, expectedText, newText)
+        if (normalized.substringAfterLast('/') == FileSnapshotChainUtil.HEAD_FILE_NAME) {
+            headPublisher().replaceIfMatch(normalized, expectedText, newText)
+            return
+        }
+        replaceNonHeadTextIfMatchStrict(normalized, expectedText, newText)
+    }
+
+    private fun replaceNonHeadTextIfMatchStrict(normalized: String, expectedText: String?, newText: String) {
+        val client = requireStrictWriteClient()
+        var currentEtag: String? = null
+        val currentText = client.newCall(davRequest(path = normalized, method = "GET")).execute().use { response ->
+            when (response.code) {
+                404 -> null
+                200 -> {
+                    currentEtag = response.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                    response.body?.string() ?: ""
+                }
+                else -> throw httpFailure("GET", normalized, response)
+            }
+        }
+        if (currentText != expectedText) {
+            throw IOException("CAS mismatch for $normalized: remote content changed concurrently")
+        }
+        val headers = LinkedHashMap<String, String>()
+        if (expectedText == null) {
+            headers["If-None-Match"] = "*"
+        } else if (currentEtag != null) {
+            headers["If-Match"] = currentEtag!!
+        }
+        val body = newText.toByteArray(Charsets.UTF_8)
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = davRequest(path = normalized, method = "PUT", headers = headers, body = body)
+        client.newCall(request).execute().use { response ->
+            if (response.code == 412) {
+                throw IOException("CAS precondition failed (412) for $normalized")
+            }
+            if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
+        }
+        val verified = readTextStrict(normalized)
+        if (verified != newText) {
+            throw IOException("Read-back verification mismatch after PUT for $normalized")
+        }
     }
 
     override fun settlePendingHeadRecoveryStrict(headPath: String): Boolean {
