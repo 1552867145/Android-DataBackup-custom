@@ -313,7 +313,7 @@ class SnapshotCommitCoordinatorTest {
     }
 
     @Test
-    fun `unreferenced incomplete object is removed and reuploaded on retry`() {
+    fun `unreferenced existing object is rejected without deleting remote data`() {
         val store = FakeStore()
         val coordinator = SnapshotCommitCoordinator(store, "/remote")
         val p1 = tempFile("user.tar.part.aa", "one")
@@ -324,16 +324,19 @@ class SnapshotCommitCoordinatorTest {
         store.files["$dir/${p1.name}"] = "one".toByteArray()
         store.ops.clear()
 
-        coordinator.commit(
-            manifest("s1", o),
-            mapOf("s1_base" to SnapshotCommitCoordinator.UploadObject(o, mapOf(p1.name to p1, p2.name to p2), "${o.md5}\n")),
-        )
+        try {
+            coordinator.commit(
+                manifest("s1", o),
+                mapOf("s1_base" to SnapshotCommitCoordinator.UploadObject(o, mapOf(p1.name to p1, p2.name to p2), "${o.md5}\n")),
+            )
+            fail("expected existing unreferenced object failure")
+        } catch (e: SnapshotStoreException) {
+            assertTrue(e.message.orEmpty().contains("Unreferenced remote object"))
+        }
 
-        assertEquals("s1", coordinator.readHead()?.snapshots?.get("user"))
-        assertTrue(store.ops.any { it == "deleteDir:$dir" })
-        assertEquals(p1.readBytes().toList(), store.files.getValue("$dir/${p1.name}").toList())
-        assertEquals(p2.readBytes().toList(), store.files.getValue("$dir/${p2.name}").toList())
-        coordinator.verifyRemoteChain("s1")
+        assertNull(coordinator.readHead())
+        assertTrue(store.ops.none { it.startsWith("delete") || it.startsWith("upload:") || it.startsWith("write:") || it.startsWith("replace:") })
+        assertEquals("one".toByteArray().toList(), store.files.getValue("$dir/${p1.name}").toList())
     }
 
     @Test

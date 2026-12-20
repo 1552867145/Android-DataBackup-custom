@@ -392,13 +392,9 @@ class SnapshotCommitCoordinator(
                     onProgress("Reuse referenced object ${obj.objectId}")
                 }
                 else -> {
-                    val upload = uploads[obj.objectId]
-                        ?: throw SnapshotStoreException(
-                            "Unreferenced remote object exists but no upload was provided: ${obj.objectId}"
-                        )
-                    onProgress("Removing unreferenced stale object ${obj.objectId}")
-                    store.deleteDirRecursivelyStrict(dir)
-                    uploadObject(obj, upload, onProgress)
+                    throw SnapshotStoreException(
+                        "Unreferenced remote object already exists; refusing to delete or overwrite: ${obj.objectId}"
+                    )
                 }
             }
         }
