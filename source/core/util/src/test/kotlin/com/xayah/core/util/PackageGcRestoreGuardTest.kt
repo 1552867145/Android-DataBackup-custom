@@ -102,12 +102,16 @@ class PackageGcRestoreGuardTest {
         put(store)
         expectFailure { PackageGcRestoreGuard(store, remote, 8).requireActiveVersion(pkg, 0, current) }
     }
-    @Test fun transportFailureIsCachedAndNeverBecomesMissingState() {
+    @Test fun transportFailureIsNotCachedAndCanRecoverOnRetry() {
         val store = Store(); store.failure = IOException("interrupted response")
         val guard = PackageGcRestoreGuard(store, remote)
         expectFailure { guard.requireActiveVersion(pkg, 0, history) }
         expectFailure { guard.requireActiveVersion(pkg, 0, current) }
-        assertEquals(1, store.opens.size)
+        assertEquals(2, store.opens.size)
+        store.failure = null
+        put(store, state(emptySet()))
+        guard.requireActiveVersion(pkg, 0, current)
+        assertEquals(3, store.opens.size)
     }
     @Test fun freshRestoreTaskSeesReactivationAndLabelPathsAreSupported() {
         val store = Store(); val labelled = "$remote/apps/微信_$pkg/user_0@100"

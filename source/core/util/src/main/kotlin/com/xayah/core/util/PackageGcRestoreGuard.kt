@@ -12,19 +12,36 @@ class PackageGcRestoreGuard(
     private val maxStateBytes: Int = PackageGcCoordinator.MAX_GC_STATE_BYTES.toInt(),
 ) {
     private val remoteRoot = remote.trim('/')
-    private val states = mutableMapOf<Pair<String, Int>, Result<PackageGcCoordinator.State?>>()
+    private val states = mutableMapOf<Pair<String, Int>, CachedState>()
+
+    private data class CachedState(val state: PackageGcCoordinator.State?)
 
     init {
         require(maxStateBytes > 0)
         require(remoteRoot.isEmpty() || safePath(remoteRoot)) { "GC恢复记录远端路径无效" }
     }
 
+    fun invalidate(packageName: String, userId: Int) {
+        synchronized(states) { states.remove(packageName to userId) }
+    }
+
+    fun clearCache() {
+        synchronized(states) { states.clear() }
+    }
+
     fun isRetiredVersion(packageName: String, userId: Int, versionDir: String): Boolean {
         val directory = versionDir.trim('/')
         requireVersionDirectory(packageName, userId, directory, historicalOnly = false)
-        val state = synchronized(states) {
-            states.getOrPut(packageName to userId) { runCatching { load(packageName, userId) } }
-        }.getOrThrow() ?: return false
+        val key = packageName to userId
+        val cached = synchronized(states) { states[key] }
+        val state = if (cached != null) {
+            cached.state
+        } else {
+            // Perform network I/O outside the lock and never cache transient failures (R-5/M23).
+            val loaded = load(packageName, userId)
+            synchronized(states) { states[key] = CachedState(loaded) }
+            loaded
+        } ?: return false
         return directory in state.retiredVersionDirs
     }
 

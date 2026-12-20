@@ -231,8 +231,13 @@ class PackageGcCoordinator(
                 val old = state.objects.associateBy { it.objectId }
                 val records = old.toMutableMap()
                 plan.cancelledObjectIds.forEach { id -> require(id in fresh.referencedObjectIds); records.remove(id); cancelled++ }
+                val freshCandidates = fresh.candidates.associateBy { it.objectId }
                 for (record in plan.quarantine) {
                     require(record.objectId !in fresh.referencedObjectIds)
+                    val freshCandidate = freshCandidates[record.objectId]
+                    require(freshCandidate != null && freshCandidate.files == record.files && freshCandidate.size == record.size) {
+                        "隔离候选与最新完整图不符：${record.objectId}"
+                    }
                     if (record.objectId !in records) {
                         records[record.objectId] = record.copy(markedAt = now, purgeAfter = Math.addExact(now, plan.request.graceMillis), planId = plan.planId)
                         marked++
