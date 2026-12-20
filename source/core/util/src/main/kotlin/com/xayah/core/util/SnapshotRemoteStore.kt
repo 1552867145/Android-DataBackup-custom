@@ -75,6 +75,13 @@ interface SnapshotRemoteStore {
         replaceTextStrict(path, newText)
     }
 
+    /**
+     * 合规清理已可安全结案的 head 发布残留恢复记录。
+     * 返回 true 表示存在残留记录且已清理完成；返回 false 表示无残留记录。
+     * 若远端状态存在冲突或不可安全结案，必须抛出异常，绝不盲目删除。
+     */
+    fun settlePendingHeadRecoveryStrict(headPath: String): Boolean = false
+
     fun deleteFileStrict(path: String)
 
     fun deleteDirRecursivelyStrict(dir: String)

@@ -789,6 +789,11 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         headPublisher().replaceIfMatch(normalized, expectedText, newText)
     }
 
+    override fun settlePendingHeadRecoveryStrict(headPath: String): Boolean {
+        val normalized = normalizedRemotePath(headPath)
+        return headPublisher().settleRecovery(normalized)
+    }
+
     private fun headPublisher() = WebDavTextPublisher(
         http = requireHttpClient().newBuilder().followRedirects(false).followSslRedirects(false).build(),
         url = { getPath(it).toHttpUrl() },

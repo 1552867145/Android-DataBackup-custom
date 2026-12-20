@@ -111,7 +111,7 @@ internal class WebDavTextPublisher(
         if (!isValidHead(text) || text.toByteArray(Charsets.UTF_8).size > MAX_HEAD_BYTES) {
             throw IOException("无效/过大的head正文：$normalized")
         }
-        settlePrevious(normalized, text)
+        settlePrevious(normalized, text, enforceExpected, expectedOldText)
         val old = get(normalized)
         if (old != null && !valid(old)) throw IOException("旧head不可解析，禁止覆盖：$normalized")
         if (enforceExpected && !matches(old, expectedOldText)) {
@@ -293,7 +293,41 @@ internal class WebDavTextPublisher(
         }
     }
 
-    private fun settlePrevious(path: String, desired: String) {
+    /**
+     * 合规清理已可安全结案的残留恢复记录，供后续备份或维护前调用。
+     * 仅在正式 head 已确认提交、保持旧根或可安全恢复半写旧根时清理恢复记录；
+     * 若存在第三方冲突或未知损坏则抛错拒绝清理。
+     */
+    fun settleRecovery(path: String): Boolean = synchronized(publicationLock) {
+        val normalized = normalize(path)
+        val (record, serialized) = recovery(normalized) ?: return@synchronized false
+        val current = get(normalized)
+        when {
+            matches(current, record.newText) -> {
+                confirmed(record, serialized, "显式合规清理（已提交）")
+                requireSidecarRemoved(normalized)
+                true
+            }
+            matches(current, record.oldText) || restoreOwnedPartial(record, current) -> {
+                cleanup(record, serialized)
+                requireSidecarRemoved(normalized)
+                true
+            }
+            resumeInitialPartial(record, current) -> {
+                confirmed(record, serialized, "显式合规清理（首次发布原事务完成）")
+                requireSidecarRemoved(normalized)
+                true
+            }
+            else -> throw IOException("存在未解决head事务 ${record.transactionId}，禁止清理恢复记录：$normalized")
+        }
+    }
+
+    private fun settlePrevious(
+        path: String,
+        desired: String,
+        enforceExpected: Boolean,
+        expectedOldText: String?,
+    ) {
         val (record, serialized) = recovery(path) ?: return
         val current = get(path)
         when {
@@ -301,6 +335,8 @@ internal class WebDavTextPublisher(
                 confirmed(record, serialized, "重启后发现已提交")
                 if (desired == record.newText) return
                 requireSidecarRemoved(path)
+                // If the caller already observed the committed head via CAS, allow the next backup to proceed.
+                if (enforceExpected && expectedOldText == record.newText) return
                 // A coordinator may compensate after its post-commit metadata verification fails.
                 // Only the exact persisted previous body is an allowed rollback; a new UUID still requires refresh.
                 if (desired == record.oldText) return
@@ -314,6 +350,7 @@ internal class WebDavTextPublisher(
                 confirmed(record, serialized, "首次发布中断后完成原事务")
                 if (desired == record.newText) return
                 requireSidecarRemoved(path)
+                if (enforceExpected && expectedOldText == record.newText) return
                 throw IOException("首次head中断事务已完成，请刷新快照后重试：$path")
             }
             else -> throw IOException("存在未解决head事务 ${record.transactionId}，旧根仍保留，禁止覆盖：$path")
@@ -370,7 +407,15 @@ internal class WebDavTextPublisher(
             val path = SnapshotHeadPublicationGuard.recoveryPath(record.path)
             val stored = get(path, MAX_RECOVERY_BYTES) ?: return@runCatching
             if (!matches(stored, serialized)) throw IOException("恢复记录已改变，拒绝清理：$path")
-            delete(path, stored.etag)
+            try {
+                delete(path, stored.etag)
+            } catch (conditionalFailure: IOException) {
+                if (stored.etag == null) throw conditionalFailure
+                // Some WebDAV servers reject DELETE with If-Match; re-verify exact body before fallback DELETE.
+                val rechecked = get(path, MAX_RECOVERY_BYTES) ?: return@runCatching
+                if (!matches(rechecked, serialized)) throw IOException("恢复记录已改变，拒绝降级清理：$path", conditionalFailure)
+                delete(path, null)
+            }
             if (get(path, MAX_RECOVERY_BYTES) != null) throw IOException("恢复记录删除后仍存在：$path")
         }.onFailure { report("head发布 planId=${record.transactionId} 恢复记录清理失败（不推翻已确认提交）：${it.message}") }
     }

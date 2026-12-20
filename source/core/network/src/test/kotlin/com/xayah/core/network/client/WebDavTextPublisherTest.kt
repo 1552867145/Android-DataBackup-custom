@@ -517,4 +517,32 @@ class WebDavTextPublisherTest {
         val formalPut = remote.requests.single { it.method == "PUT" && it.url.encodedPath.endsWith("/.incremental-head.json") }
         assertEquals("*", formalPut.header("If-None-Match"))
     }
+
+    @Test
+    fun pendingConfirmedRecoveryDoesNotBlockSubsequentCasBackup() {
+        val remote = Remote(initial = old).apply { failCleanup = true }
+        remote.publisher().replaceIfMatch(head, old, new)
+        assertEquals(new, remote.stored())
+        assertTrue(remote.files.containsKey(remote.sidecar))
+
+        // Cleanup recovers; next backup observed `new` and publishes `third` via CAS.
+        remote.failCleanup = false
+        remote.publisher().replaceIfMatch(head, new, third)
+        assertEquals(third, remote.stored())
+        assertFalse(remote.files.containsKey(remote.sidecar))
+        remote.assertNoFormalDelete()
+    }
+
+    @Test
+    fun settleRecoveryCleansPendingConfirmedRecordAndReturnsTrue() {
+        val remote = Remote(initial = old).apply { failCleanup = true }
+        remote.publisher().replaceIfMatch(head, old, new)
+        assertTrue(remote.files.containsKey(remote.sidecar))
+
+        remote.failCleanup = false
+        assertTrue(remote.publisher().settleRecovery(head))
+        assertFalse(remote.files.containsKey(remote.sidecar))
+        assertFalse(remote.publisher().settleRecovery(head))
+        assertEquals(new, remote.stored())
+    }
 }
