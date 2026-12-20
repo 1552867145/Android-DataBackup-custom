@@ -604,10 +604,26 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         }
     }
 
+    private fun requireStrictWriteClient(upload: Boolean = false): OkHttpClient =
+        requireHttpClient(upload = upload).newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
+    private fun decodeHrefSegments(raw: String): List<String> {
+        val path = runCatching { java.net.URI(raw).rawPath }.getOrNull() ?: raw
+        return path.split('/').filter { it.isNotEmpty() }.map { segment ->
+            runCatching { java.net.URLDecoder.decode(segment, "UTF-8") }.getOrDefault(segment)
+        }
+    }
+
     private fun probeEntry(path: String): DavResponse? {
         val responses = propfind(path, 0) ?: return null
-        return responses.firstOrNull()
-            ?: throw IOException("WebDAV PROPFIND returned no entry for existing path: $path")
+        val expectedSegments = decodeHrefSegments(getPath(path))
+        val matched = responses.firstOrNull { decodeHrefSegments(it.href) == expectedSegments }
+            ?: if (responses.size == 1 && expectedSegments.isEmpty()) responses.first() else null
+        return matched
+            ?: throw IOException("WebDAV PROPFIND returned no matching href for path: $path")
     }
 
     private fun remoteSizeStrict(path: String): Long? {
@@ -623,11 +639,19 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     }
 
     private fun requireRemoteSize(path: String, expected: Long) {
-        val actual = remoteSizeStrict(path)
-            ?: throw IOException("Remote file disappeared after write: $path")
-        if (actual != expected) {
-            throw IOException("Remote file size mismatch for $path: actual=$actual expected=$expected")
+        var lastActual: Long? = null
+        val delays = longArrayOf(200L, 500L, 1000L)
+        for (attempt in 0..delays.size) {
+            lastActual = remoteSizeStrict(path)
+            if (lastActual == expected) return
+            if (attempt < delays.size) {
+                Thread.sleep(delays[attempt])
+            }
         }
+        if (lastActual == null) {
+            throw IOException("Remote file disappeared after write: $path")
+        }
+        throw IOException("Remote file size mismatch for $path: actual=$lastActual expected=$expected")
     }
 
     private fun putNewBytes(path: String, bytes: ByteArray, contentType: String) {
@@ -640,7 +664,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
             headers = mapOf("If-None-Match" to "*"),
         )
         // PUT 失败（包括 412 或响应丢失）不能证明文件属于本次请求，禁止删除目标。
-        requireHttpClient().newCall(request).execute().use { response ->
+        requireStrictWriteClient().newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
         }
         requireRemoteSize(normalized, bytes.size.toLong())
@@ -745,7 +769,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
                 headers = mapOf("If-None-Match" to "*"),
             )
             // An ambiguous PUT result never authorizes deleting the immutable target.
-            requireHttpClient(upload = true).newCall(request).execute().use { response ->
+            requireStrictWriteClient(upload = true).newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
             }
             requireRemoteSize(normalized, spool.length())
@@ -763,18 +787,34 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         val dir = normalizedRemotePath(remoteDir)
         val remotePath = if (dir.isEmpty()) localFile.name else "$dir/${localFile.name}"
         mkdirsStrict(dir)
-        if (existsStrict(remotePath)) throw IOException("Remote file already exists: $remotePath")
-        val request = davRequest(
-            path = remotePath,
-            method = "PUT",
-            body = CountingFileRequestBody(localFile, null) { written, total -> onUploading(written, total) },
-            headers = mapOf("If-None-Match" to "*"),
-        )
-        // PUT 失败（包括 412 或响应丢失）不能证明文件属于本次请求，禁止删除目标。
-        requireHttpClient(upload = true).newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw httpFailure("PUT", remotePath, response)
+        val delays = longArrayOf(500L, 1500L)
+        var lastError: IOException? = null
+        for (attempt in 0..delays.size) {
+            if (existsStrict(remotePath)) throw IOException("Remote file already exists: $remotePath")
+            val request = davRequest(
+                path = remotePath,
+                method = "PUT",
+                body = CountingFileRequestBody(localFile, null) { written, total -> onUploading(written, total) },
+                headers = mapOf("If-None-Match" to "*"),
+            )
+            try {
+                // PUT 失败（包括 412 或响应丢失）不能证明文件属于本次请求，禁止删除目标。
+                requireStrictWriteClient(upload = true).newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val err = httpFailure("PUT", remotePath, response)
+                        if (response.code !in 500..599 && response.code != 429) throw err
+                        throw err
+                    }
+                }
+                requireRemoteSize(remotePath, localFile.length())
+                return
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt >= delays.size || existsStrict(remotePath)) throw e
+                Thread.sleep(delays[attempt])
+            }
         }
-        requireRemoteSize(remotePath, localFile.length())
+        throw lastError ?: IOException("Upload failed for $remotePath")
     }
 
     override fun replaceTextStrict(path: String, text: String) {
@@ -805,7 +845,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     override fun deleteFileStrict(path: String) {
         val normalized = normalizedRemotePath(path)
         val request = davRequest(path = normalized, method = "DELETE")
-        requireHttpClient().newCall(request).execute().use { response ->
+        requireStrictWriteClient().newCall(request).execute().use { response ->
             if (response.code == 404) return
             if (!response.isSuccessful) throw httpFailure("DELETE", normalized, response)
         }
@@ -822,7 +862,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
             if (entry.isDirectory) deleteDirRecursivelyStrict(child) else deleteFileStrict(child)
         }
         val request = davRequest(path = normalized, method = "DELETE")
-        requireHttpClient().newCall(request).execute().use { response ->
+        requireStrictWriteClient().newCall(request).execute().use { response ->
             if (response.code == 404) return
             if (!response.isSuccessful) throw httpFailure("DELETE", normalized, response)
         }
@@ -840,7 +880,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
                     method = "MKCOL",
                     body = ByteArray(0).toRequestBody(null),
                 )
-                requireHttpClient().newCall(request).execute().use { response ->
+                requireStrictWriteClient().newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
                         // 并发创建时 MKCOL 可能返回 405；只有再次严格确认目录已存在才接受。
                         if (response.code != 405 || !existsStrict(current)) {
