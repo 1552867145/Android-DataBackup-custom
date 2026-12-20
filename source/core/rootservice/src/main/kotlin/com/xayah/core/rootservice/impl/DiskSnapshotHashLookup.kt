@@ -1,18 +1,28 @@
 package com.xayah.core.rootservice.impl
 
 import android.database.sqlite.SQLiteDatabase
+import android.util.Log
 import com.xayah.core.util.SnapshotHashIndex
 import com.xayah.core.util.SnapshotHashLookup
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 
-/** Ephemeral disk index with a fixed 4 MiB SQLite page cache; no per-tree HashMaps. */
-internal class DiskSnapshotHashLookup private constructor(private val file: File) : SnapshotHashLookup, Closeable {
-    private val database = try { SQLiteDatabase.openOrCreateDatabase(file, null) } catch (failure: Throwable) {
-        try { SQLiteDatabase.deleteDatabase(file) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
-        throw failure
-    }
+/**
+ * Closeable hash lookup used by RootService snapshot scans.
+ *
+ * Prefers an ephemeral SQLite disk index with a fixed 4 MiB page cache (no per-tree HashMaps).
+ * On Android 13+ RootService processes where [SQLiteDatabase.openOrCreateDatabase] fails
+ * (e.g. AMS throws SecurityException when SQLiteCompatibilityWalFlags queries Settings.Global),
+ * degrades gracefully to a bounded in-memory index, or to full SHA-256 recomputation if the
+ * record count exceeds the in-memory cap or if loading fails.
+ */
+internal interface CloseableSnapshotHashLookup : SnapshotHashLookup, Closeable
+
+internal class DiskSnapshotHashLookup private constructor(
+    private val file: File,
+    private val database: SQLiteDatabase,
+) : CloseableSnapshotHashLookup {
     private var closed = false
     private var degraded = false
 
@@ -94,30 +104,135 @@ internal class DiskSnapshotHashLookup private constructor(private val file: File
             try {
                 database.close()
             } finally {
-                SQLiteDatabase.deleteDatabase(file)
+                deleteDatabaseQuietly(file)
             }
         }
     }
 
     companion object {
+        private const val TAG = "SnapshotHashLookup"
         private const val PREFIX = "databackup-scan-index-"
-        /** Call only while the Root scan lock is held: no active scan index can be removed. */
-        fun cleanAbandoned(directory: File) {
-            directory.listFiles { _, name -> name.startsWith(PREFIX) }?.forEach { SQLiteDatabase.deleteDatabase(it) }
+        internal const val DEFAULT_MAX_IN_MEMORY_FALLBACK_RECORDS = 50_000
+
+        private val EMPTY_CLOSEABLE: CloseableSnapshotHashLookup = object : CloseableSnapshotHashLookup {
+            override fun lookup(path: String, size: Long, mtime: Long, dev: Long, inode: Long, nanos: Long): String? = null
+            override fun close() = Unit
         }
 
-        fun read(directory: File, input: InputStream, progress: (Long) -> Unit): DiskSnapshotHashLookup {
-            val file = File.createTempFile(PREFIX, ".db", directory)
-            var index: DiskSnapshotHashLookup? = null
-            try {
-                index = DiskSnapshotHashLookup(file)
-                index.load(input, progress)
-                return index
+        private fun deleteDatabaseQuietly(file: File) {
+            runCatching { SQLiteDatabase.deleteDatabase(file) }
+            runCatching { file.delete() }
+            runCatching { File("${file.path}-journal").delete() }
+            runCatching { File("${file.path}-wal").delete() }
+            runCatching { File("${file.path}-shm").delete() }
+        }
+
+        /** Call only while the Root scan lock is held: no active scan index can be removed. */
+        fun cleanAbandoned(directory: File) {
+            directory.listFiles { _, name -> name.startsWith(PREFIX) }?.forEach { deleteDatabaseQuietly(it) }
+        }
+
+        fun read(directory: File, input: InputStream, progress: (Long) -> Unit): CloseableSnapshotHashLookup =
+            readInternal(
+                directory = directory,
+                input = input,
+                progress = progress,
+                maxInMemoryRecords = DEFAULT_MAX_IN_MEMORY_FALLBACK_RECORDS,
+                openDatabase = { file -> SQLiteDatabase.openOrCreateDatabase(file, null) },
+            )
+
+        internal fun readInternal(
+            directory: File,
+            input: InputStream,
+            progress: (Long) -> Unit,
+            maxInMemoryRecords: Int = DEFAULT_MAX_IN_MEMORY_FALLBACK_RECORDS,
+            openDatabase: (File) -> SQLiteDatabase,
+        ): CloseableSnapshotHashLookup {
+            val file = try {
+                File.createTempFile(PREFIX, ".db", directory)
             } catch (failure: Throwable) {
-                try { index?.close() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
-                try { SQLiteDatabase.deleteDatabase(file) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
-                throw failure
+                logWarn("Failed to create temp SQLite index file; falling back to bounded in-memory lookup", failure)
+                return readBoundedInMemory(input, progress, maxInMemoryRecords)
+            }
+
+            val index = try {
+                val db = openDatabase(file)
+                DiskSnapshotHashLookup(file, db)
+            } catch (failure: Throwable) {
+                deleteDatabaseQuietly(file)
+                logWarn("Failed to open SQLite snapshot hash index; falling back to bounded in-memory lookup", failure)
+                return readBoundedInMemory(input, progress, maxInMemoryRecords)
+            }
+
+            return try {
+                index.load(input, progress)
+                index
+            } catch (failure: Throwable) {
+                runCatching { index.close() }
+                deleteDatabaseQuietly(file)
+                logWarn("Failed to load SQLite snapshot hash index; degrading to full SHA-256 recomputation", failure)
+                EMPTY_CLOSEABLE
             }
         }
+
+        internal fun readBoundedInMemory(
+            input: InputStream,
+            progress: (Long) -> Unit,
+            maxRecords: Int = DEFAULT_MAX_IN_MEMORY_FALLBACK_RECORDS,
+        ): CloseableSnapshotHashLookup {
+            val byPath = HashMap<String, SnapshotHashIndex.Record>()
+            val byIdentity = HashMap<Pair<Long, Long>, SnapshotHashIndex.Record?>()
+            var records = 0L
+            var overflowed = false
+            return try {
+                SnapshotHashIndex.readRecords(input) { record ->
+                    records++
+                    if (!overflowed) {
+                        if (records > maxRecords) {
+                            overflowed = true
+                            byPath.clear()
+                            byIdentity.clear()
+                        } else {
+                            byPath[record.path] = record
+                            val identity = record.dev to record.inode
+                            byIdentity[identity] = if (identity in byIdentity) null else record
+                        }
+                    }
+                    if (records % 1000L == 0L) progress(records)
+                }
+                progress(records)
+                if (overflowed) {
+                    logWarn("In-memory fallback hash index exceeded cap ($maxRecords records); degrading to full SHA-256 recomputation", null)
+                    EMPTY_CLOSEABLE
+                } else {
+                    BoundedInMemoryLookup(byPath, byIdentity)
+                }
+            } catch (failure: Throwable) {
+                logWarn("Failed to read fallback hash index; degrading to full SHA-256 recomputation", failure)
+                EMPTY_CLOSEABLE
+            }
+        }
+
+        private fun logWarn(message: String, failure: Throwable?) {
+            runCatching {
+                if (failure != null) Log.w(TAG, message, failure) else Log.w(TAG, message)
+            }
+        }
+    }
+
+    private class BoundedInMemoryLookup(
+        private val byPath: Map<String, SnapshotHashIndex.Record>,
+        private val byIdentity: Map<Pair<Long, Long>, SnapshotHashIndex.Record?>,
+    ) : CloseableSnapshotHashLookup {
+        override fun lookup(path: String, size: Long, mtime: Long, dev: Long, inode: Long, nanos: Long): String? {
+            if (dev < 0L || inode <= 0L) return null
+            val old = byPath[path] ?: byIdentity[dev to inode] ?: return null
+            return old.hash.takeIf {
+                old.dev == dev && old.inode == inode && old.size == size && old.mtime == mtime &&
+                    (old.nanos < 0L || old.nanos == nanos)
+            }
+        }
+
+        override fun close() = Unit
     }
 }

@@ -517,7 +517,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         }
         var descriptor: ParcelFileDescriptor? = null
         var output: CountingScanOutput? = null
-        var index: DiskSnapshotHashLookup? = null
+        var index: CloseableSnapshotHashLookup? = null
         var scanner: SnapshotFileScanner? = null
         var ok = true
         var error: String? = null
