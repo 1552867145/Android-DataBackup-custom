@@ -40,13 +40,14 @@ object SplitUtil {
         thresholdBytes > 0L && archiveBytes > thresholdBytes
 
     /** 按 [bytes] 字节/卷切分 [src]，分卷落在同目录（名前缀 `<src>.part.`） */
-    suspend fun split(src: String, bytes: Long): ShellResult = BaseUtil.execute(
+    suspend fun split(src: String, bytes: Long): ShellResult = BaseUtil.executeWithTimeout(
         "split",
         "-b", bytes.toString(),
         "-a", SUFFIX_LEN.toString(),
         src,
         "$src$PART_INFIX",
         log = false,
+        timeoutMs = ExecutionTimeoutUtil.LONG_SHELL_TIMEOUT_MS,
     )
 
     /** 列出该归档在本地同目录下的分卷，按名字排序（== 按字节顺序） */

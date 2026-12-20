@@ -53,7 +53,10 @@ object PackageSnapshotPacking {
         }
         val tarStatus = File(directory, "tar.exit")
         val command = buildPackCommand(source, list.path, archive.path, compressor, tarStatus.path)
-        val result = BaseUtil.execute(command)
+        val result = BaseUtil.executeWithTimeout(
+            command,
+            timeoutMs = com.xayah.core.util.ExecutionTimeoutUtil.LONG_SHELL_TIMEOUT_MS,
+        )
         if (!result.isSuccess) return Result(packingFailure = IOException(
             "Snapshot tar failed $description object=$objectId source=$source archive=${archive.path} " +
                 "exit=${result.code} output=${result.outString.take(2000)}"))

@@ -90,23 +90,51 @@ object BaseUtil {
         }
     }
 
-    suspend fun execute(vararg args: String, shell: Shell? = null, log: Boolean = true): ShellResult = withIOContext {
+    suspend fun execute(
+        vararg args: String,
+        shell: Shell? = null,
+        log: Boolean = true,
+    ): ShellResult = executeWithTimeout(
+        args = args,
+        shell = shell,
+        log = log,
+        timeoutMs = com.xayah.core.util.ExecutionTimeoutUtil.DEFAULT_SHELL_TIMEOUT_MS,
+    )
+
+    suspend fun executeWithTimeout(
+        vararg args: String,
+        shell: Shell? = null,
+        log: Boolean = true,
+        timeoutMs: Long = com.xayah.core.util.ExecutionTimeoutUtil.DEFAULT_SHELL_TIMEOUT_MS,
+    ): ShellResult = withIOContext {
         val shellResult = ShellResult(code = -1, input = args.toList().trim(), out = listOf())
 
         if (log) {
             log { TAG_SHELL_IN to shellResult.inputString }
         }
 
-        if (shell == null) {
-            Shell.cmd(shellResult.inputString).exec().also { result ->
-                shellResult.code = result.code
-                shellResult.out = result.out
-            }
-        } else {
-            val outList = mutableListOf<String>()
-            shell.newJob().to(outList, outList).add(shellResult.inputString).exec().also { result ->
-                shellResult.code = result.code
-                shellResult.out = outList
+        com.xayah.core.util.ExecutionTimeoutUtil.runBlockingCancellable(
+            timeoutMs = timeoutMs,
+            operation = "shell:${shellResult.inputString.take(80)}",
+            onCancel = {
+                if (shell != null) {
+                    runCatching { shell.close() }
+                } else {
+                    runCatching { Shell.getCachedShell()?.close() }
+                }
+            },
+        ) {
+            if (shell == null) {
+                Shell.cmd(shellResult.inputString).exec().also { result ->
+                    shellResult.code = result.code
+                    shellResult.out = result.out
+                }
+            } else {
+                val outList = mutableListOf<String>()
+                shell.newJob().to(outList, outList).add(shellResult.inputString).exec().also { result ->
+                    shellResult.code = result.code
+                    shellResult.out = outList
+                }
             }
         }
 
@@ -120,24 +148,20 @@ object BaseUtil {
     }
 
     suspend fun execute(vararg args: String, shell: Shell, log: Boolean = true, timeout: Long): ShellResult = withIOContext {
-        var shellResult = ShellResult(code = -1, input = args.toList().trim(), out = listOf())
-
-        val job = launch {
-            shellResult = execute(args = args, shell = shell, log = log)
-        }
-        delay(50)
-        runCatching {
-            if (timeout != -1L) {
-                shell.waitAndClose(timeout, TimeUnit.SECONDS)
+        val timeoutMs = if (timeout > 0L) TimeUnit.SECONDS.toMillis(timeout) else com.xayah.core.util.ExecutionTimeoutUtil.DEFAULT_SHELL_TIMEOUT_MS
+        try {
+            val result = executeWithTimeout(args = args, shell = shell, log = log, timeoutMs = timeoutMs)
+            runCatching { shell.waitAndClose(5, TimeUnit.SECONDS) }
+            result
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            log("Execution timeout or cancelled: ${e.message}")
+            runCatching { shell.close() }
+            if (e.cause is kotlinx.coroutines.TimeoutCancellationException) {
+                ShellResult(code = -1, input = args.toList().trim(), out = listOf("Execution timeout"))
             } else {
-                shell.waitAndClose()
+                throw e
             }
-        }.onFailure {
-            log("Execution timeout.")
         }
-        job.join()
-
-        shellResult
     }
 
     suspend fun kill(context: Context, vararg keys: String) {

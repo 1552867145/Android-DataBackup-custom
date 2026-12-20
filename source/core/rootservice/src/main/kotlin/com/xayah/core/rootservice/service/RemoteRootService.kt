@@ -413,7 +413,7 @@ class RemoteRootService(private val context: Context) {
         readJsonResult(getService().snapshotScanDiagnostics, SnapshotScanDiagnostics::class.java)
     }
 
-    private suspend fun withScanDiagnostics(path: String, scan: (IRemoteRootService) -> StrictFileTreeScanResult): StrictFileTreeScanResult =
+    private suspend fun withScanDiagnostics(path: String, scan: suspend (IRemoteRootService) -> StrictFileTreeScanResult): StrictFileTreeScanResult =
         withContext(Dispatchers.IO) {
             try {
                 coroutineScope {
@@ -443,8 +443,22 @@ class RemoteRootService(private val context: Context) {
             }
         }
 
+    private suspend fun <T> withBinderTimeout(
+        operation: String,
+        timeoutMs: Long = com.xayah.core.util.ExecutionTimeoutUtil.DEFAULT_BINDER_TIMEOUT_MS,
+        onCancel: (() -> Unit)? = null,
+        block: () -> T,
+    ): T = com.xayah.core.util.ExecutionTimeoutUtil.runBlockingCancellable(
+        timeoutMs = timeoutMs,
+        operation = "binder:$operation",
+        onCancel = onCancel,
+        block = block,
+    )
+
     suspend fun scanFileTreeStrict(path: String): StrictFileTreeScanResult = withScanDiagnostics(path) {
-        readStrictFileTreeScanResult(it.scanFileTreeStrict(path))
+        withBinderTimeout("scanFileTreeStrict", com.xayah.core.util.ExecutionTimeoutUtil.LONG_BINDER_TIMEOUT_MS) {
+            readStrictFileTreeScanResult(it.scanFileTreeStrict(path))
+        }
     }
 
     suspend fun scanFileTreeStrictWithFilters(
@@ -458,9 +472,15 @@ class RemoteRootService(private val context: Context) {
         try {
             if (indexFile != null) SnapshotHashIndex.write(indexFile.outputStream(), previous, forceHashPaths)
             indexFile?.let { ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) }.use { fd ->
-                readStrictFileTreeScanResult(service.scanFileTreeStrictWithFilters(
-                    path, prunedRelativeDirs.toTypedArray(), excludedPatterns.toTypedArray(), fd,
-                ))
+                withBinderTimeout(
+                    operation = "scanFileTreeStrictWithFilters",
+                    timeoutMs = com.xayah.core.util.ExecutionTimeoutUtil.LONG_BINDER_TIMEOUT_MS,
+                    onCancel = { runCatching { fd?.close() } },
+                ) {
+                    readStrictFileTreeScanResult(service.scanFileTreeStrictWithFilters(
+                        path, prunedRelativeDirs.toTypedArray(), excludedPatterns.toTypedArray(), fd,
+                    ))
+                }
             }
         } finally {
             indexFile?.delete()
@@ -479,48 +499,88 @@ class RemoteRootService(private val context: Context) {
                 .thenBy { it.path }
         )
         return runCatching {
+            val service = getService()
             ordered.chunked(64).all { chunk ->
-                getService().applySnapshotMetadata(chunk.toTypedArray())
+                withBinderTimeout("applySnapshotMetadata") {
+                    service.applySnapshotMetadata(chunk.toTypedArray())
+                }
             }
         }.onFailure(onFailure).getOrElse { false }
     }
     suspend fun movePathStrict(src: String, dst: String): Boolean =
-        runCatching { getService().movePathStrict(src, dst) }.onFailure(onFailure).getOrElse { false }
+        runCatching {
+            val service = getService()
+            withBinderTimeout("movePathStrict") { service.movePathStrict(src, dst) }
+        }.onFailure(onFailure).getOrElse { false }
 
     suspend fun mkdirsStrict(path: String): Boolean =
-        runCatching { getService().mkdirsStrict(path) }.onFailure(onFailure).getOrElse { false }
+        runCatching {
+            val service = getService()
+            withBinderTimeout("mkdirsStrict") { service.mkdirsStrict(path) }
+        }.onFailure(onFailure).getOrElse { false }
 
     suspend fun deletePathStrict(path: String): Boolean {
         val service = runCatching { getService() }.onFailure(onFailure).getOrNull() ?: return false
-        return withContext(Dispatchers.IO) {
-            runCatching { service.deletePathStrict(path) }.onFailure(onFailure).getOrElse { false }
-        }
+        return runCatching {
+            withBinderTimeout("deletePathStrict") { service.deletePathStrict(path) }
+        }.onFailure(onFailure).getOrElse { false }
     }
 
-    suspend fun createSnapshotStage(stage: String): Boolean =
-        getService().createSnapshotStage(stage)
+    suspend fun createSnapshotStage(stage: String): Boolean {
+        val service = getService()
+        return withBinderTimeout("createSnapshotStage") { service.createSnapshotStage(stage) }
+    }
 
     suspend fun extractSnapshotStream(
         input: ParcelFileDescriptor, plan: ParcelFileDescriptor, stage: String, compressionType: String,
-    ): Boolean = withContext(Dispatchers.IO) {
-        getService().extractSnapshotStream(input, plan, stage, compressionType)
+    ): Boolean {
+        val service = getService()
+        return withBinderTimeout(
+            operation = "extractSnapshotStream",
+            timeoutMs = com.xayah.core.util.ExecutionTimeoutUtil.LONG_BINDER_TIMEOUT_MS,
+            onCancel = {
+                runCatching { input.close() }
+                runCatching { plan.close() }
+            },
+        ) {
+            service.extractSnapshotStream(input, plan, stage, compressionType)
+        }
     }
 
     suspend fun verifySnapshotArchive(
         input: ParcelFileDescriptor, plan: ParcelFileDescriptor, compressionType: String,
-    ): SnapshotTar.VerificationResult = withContext(Dispatchers.IO) {
-        readJsonResult(getService().verifySnapshotArchive(input, plan, compressionType), SnapshotTar.VerificationResult::class.java)
+    ): SnapshotTar.VerificationResult {
+        val service = getService()
+        return withBinderTimeout(
+            operation = "verifySnapshotArchive",
+            timeoutMs = com.xayah.core.util.ExecutionTimeoutUtil.LONG_BINDER_TIMEOUT_MS,
+            onCancel = {
+                runCatching { input.close() }
+                runCatching { plan.close() }
+            },
+        ) {
+            readJsonResult(service.verifySnapshotArchive(input, plan, compressionType), SnapshotTar.VerificationResult::class.java)
+        }
     }
 
     suspend fun installSnapshotTree(
         stage: String, dst: String, manifest: ParcelFileDescriptor, clean: Boolean,
         protectedNames: List<String>, uid: Int, gid: Int,
-    ): Boolean = withContext(Dispatchers.IO) {
-        getService().installSnapshotTree(stage, dst, manifest, clean, protectedNames.toTypedArray(), uid, gid)
+    ): Boolean {
+        val service = getService()
+        return withBinderTimeout(
+            operation = "installSnapshotTree",
+            timeoutMs = com.xayah.core.util.ExecutionTimeoutUtil.LONG_BINDER_TIMEOUT_MS,
+            onCancel = { runCatching { manifest.close() } },
+        ) {
+            service.installSnapshotTree(stage, dst, manifest, clean, protectedNames.toTypedArray(), uid, gid)
+        }
     }
 
-    suspend fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean =
-        getService().finishSnapshotInstall(stage, commit)
+    suspend fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean {
+        val service = getService()
+        return withBinderTimeout("finishSnapshotInstall") { service.finishSnapshotInstall(stage, commit) }
+    }
 
     suspend fun getPackageArchiveInfo(path: String): PackageInfo? = runCatching { getService().getPackageArchiveInfo(path) }.onFailure(onFailure).getOrNull()
 

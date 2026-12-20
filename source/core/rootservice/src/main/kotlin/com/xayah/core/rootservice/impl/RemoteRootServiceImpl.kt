@@ -79,6 +79,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     private var userManager: UserManagerHidden
     private var activityManager: ActivityManagerHidden
     private var appOpsManager: AppOpsManagerHidden
+    private val scanLock = Any()
+    private val installLock = Any()
     // Independent of the file-operation lock: long scans/decompression must not stop restart monitoring.
     private val packageQuiescence by lazy {
         RootPackageQuiescenceManager(
@@ -499,7 +501,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     override fun scanFileTreeStrictWithFilters(
         path: String, prunedRelativeDirs: Array<String>?, excludedPatterns: Array<String>?,
         previous: ParcelFileDescriptor?,
-    ): ParcelFileDescriptor = synchronized(lock) {
+    ): ParcelFileDescriptor = synchronized(scanLock) {
         snapshotScanDiagnostics.begin(path)
         val file = try {
             DiskSnapshotHashLookup.cleanAbandoned(context.cacheDir)
@@ -830,8 +832,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
 
     override fun extractSnapshotStream(
         input: ParcelFileDescriptor, plan: ParcelFileDescriptor, stage: String, compressionType: String,
-    ): Boolean = synchronized(lock) {
-        try {
+    ): Boolean {
+        return try {
         ParcelFileDescriptor.AutoCloseInputStream(input).use { source ->
             ParcelFileDescriptor.AutoCloseInputStream(plan).use { expected ->
                 // Empty stage is read-only verification before upload. The decoder forbids writes in that mode.
@@ -859,8 +861,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
 
     override fun verifySnapshotArchive(
         input: ParcelFileDescriptor, plan: ParcelFileDescriptor, compressionType: String,
-    ): ParcelFileDescriptor = synchronized(lock) {
-        try {
+    ): ParcelFileDescriptor {
+        return try {
             val result = ParcelFileDescriptor.AutoCloseInputStream(input).use { source ->
                 ParcelFileDescriptor.AutoCloseInputStream(plan).use { expected ->
                     packageQuiescence.assertAll()
@@ -941,7 +943,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         }
     }
 
-    override fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean = synchronized(lock) {
+    override fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean = synchronized(installLock) {
         val pending = pendingInstalls[stage]
         if (pending != null) {
             if (!commit) {
@@ -1005,7 +1007,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     override fun installSnapshotTree(
         stage: String, dst: String, manifest: ParcelFileDescriptor, clean: Boolean,
         protectedNames: Array<String>, uid: Int, gid: Int,
-    ): Boolean = synchronized(lock) {
+    ): Boolean = synchronized(installLock) {
         try {
             installSnapshotTreeInternal(stage, dst, manifest, clean, protectedNames, uid, gid)
         } catch (failure: Throwable) {
