@@ -19,6 +19,25 @@ object PackageSnapshotPacking {
         val packingFailure: Exception? = null,
     )
 
+    internal fun buildPackCommand(
+        source: String,
+        listPath: String,
+        archivePath: String,
+        compressor: String,
+        tarStatusPath: String,
+    ): String {
+        val tarCmd = "tar --format=gnu --hard-dereference --no-recursion -cf - -C " +
+            "${shellQuote(source)} --null -T ${shellQuote(listPath)}"
+        if (compressor.isEmpty()) {
+            return "$tarCmd > ${shellQuote(archivePath)}"
+        }
+        val status = shellQuote(tarStatusPath)
+        return "(rm -f $status && ($tarCmd; rc=\$?; printf '%s\\n' \"\$rc\" > $status; exit \"\$rc\") " +
+            "| $compressor > ${shellQuote(archivePath)}; comp_rc=\$?; " +
+            "tar_rc=\$(cat $status 2>/dev/null || echo 1); rm -f $status; " +
+            "if [ \"\$tar_rc\" -ne 0 ]; then exit \"\$tar_rc\"; fi; exit \"\$comp_rc\")"
+    }
+
     suspend fun pack(
         root: RemoteRootService, directory: File, source: String, files: List<Chain.SnapshotEntry>,
         objectId: String, archiveName: String, compressionType: String, compressor: String,
@@ -32,9 +51,9 @@ object PackageSnapshotPacking {
                 out.write(0)
             }
         }
-        val pipe = if (compressor.isEmpty()) "" else "| $compressor"
-        val result = BaseUtil.execute("tar --format=gnu --hard-dereference --no-recursion -cf - -C",
-            shellQuote(source), "--null -T", shellQuote(list.path), pipe, ">", shellQuote(archive.path))
+        val tarStatus = File(directory, "tar.exit")
+        val command = buildPackCommand(source, list.path, archive.path, compressor, tarStatus.path)
+        val result = BaseUtil.execute(command)
         if (!result.isSuccess) return Result(packingFailure = IOException(
             "Snapshot tar failed $description object=$objectId source=$source archive=${archive.path} " +
                 "exit=${result.code} output=${result.outString.take(2000)}"))
