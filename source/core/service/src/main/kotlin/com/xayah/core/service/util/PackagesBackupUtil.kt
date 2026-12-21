@@ -83,6 +83,28 @@ class PackagesBackupUtil @Inject constructor(
             DataType.PACKAGE_APK, DataType.PACKAGE_USER, DataType.PACKAGE_USER_DE,
             DataType.PACKAGE_DATA, DataType.PACKAGE_OBB, DataType.PACKAGE_MEDIA,
         )
+
+        /**
+         * 压缩并校验后的落盘闸门：归档必须真实存在且非空，才允许回填大小、写校验和与增量清单；
+         * 否则一律判失败，防止 0 字节或缺失归档被标记为 DONE 并污染增量清单。
+         */
+        internal suspend fun finalizeCompressedArchive(
+            priorSuccess: Boolean,
+            dst: String,
+            exists: suspend (String) -> Boolean,
+            calculateSize: suspend (String) -> Long,
+            onEmpty: () -> Unit,
+            onValid: suspend (Long) -> Unit,
+        ): Boolean {
+            if (!priorSuccess) return false
+            val archiveBytes = if (exists(dst)) calculateSize(dst) else 0L
+            if (archiveBytes <= 0L) {
+                onEmpty()
+                return false
+            }
+            onValid(archiveBytes)
+            return true
+        }
     }
 
     private fun log(onMsg: () -> String): String = run {
@@ -483,15 +505,22 @@ class PackagesBackupUtil @Inject constructor(
                     commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
                         isSuccess = isSuccess && result.isSuccess
                         out.addAll(result.out)
-                        if (result.isSuccess) {
-                            p.setDataBytes(dataType, sizeBytes)
-                            p.setDisplayBytes(dataType, rootService.calculateSize(dst))
-                            ChecksumUtil.write(rootService = rootService, src = dst)?.let { md5 ->
-                                out.add(log { "Checksum: $md5" })
-                            }
-                            // 增量清单随归档落盘（唯一入口）：下次备份据此判定「未变化」跳过 tar。
-                            writeManifest(dst = dst, state = state, ctx = ctx)
-                        }
+                        isSuccess = finalizeCompressedArchive(
+                            priorSuccess = isSuccess,
+                            dst = dst,
+                            exists = { rootService.exists(it) },
+                            calculateSize = { rootService.calculateSize(it) },
+                            onEmpty = { out.add(log { "Archive is empty after compression: $dst" }) },
+                            onValid = { archiveBytes ->
+                                p.setDataBytes(dataType, sizeBytes)
+                                p.setDisplayBytes(dataType, archiveBytes)
+                                ChecksumUtil.write(rootService = rootService, src = dst)?.let { md5 ->
+                                    out.add(log { "Checksum: $md5" })
+                                }
+                                // 增量清单随归档落盘（唯一入口）：下次备份据此判定「未变化」跳过 tar。
+                                writeManifest(dst = dst, state = state, ctx = ctx)
+                            },
+                        )
                     }
                 }
             } else {
@@ -645,16 +674,23 @@ class PackagesBackupUtil @Inject constructor(
                 commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
                     isSuccess = isSuccess && result.isSuccess
                     out.addAll(result.out)
-                    if (result.isSuccess) {
-                        // user 数据跳过了 calculateSize（sizeBytes=-1），用归档实际大小回填 dataBytes（user.tar 是单文件，算大小快）。
-                        p.setDataBytes(dataType, if (sizeBytes < 0) rootService.calculateSize(dst) else sizeBytes)
-                        p.setDisplayBytes(dataType, rootService.calculateSize(dst))
-                        ChecksumUtil.write(rootService = rootService, src = dst)?.let { md5 ->
-                            out.add(log { "Checksum: $md5" })
-                        }
-                        // 增量清单随归档落盘（唯一入口）：下次备份据此判定「未变化」跳过 tar。
-                        writeManifest(dst = dst, state = state, ctx = ctx)
-                    }
+                    isSuccess = finalizeCompressedArchive(
+                        priorSuccess = isSuccess,
+                        dst = dst,
+                        exists = { rootService.exists(it) },
+                        calculateSize = { rootService.calculateSize(it) },
+                        onEmpty = { out.add(log { "Archive is empty after compression: $dst" }) },
+                        onValid = { archiveBytes ->
+                            // user 数据跳过了 calculateSize（sizeBytes=-1），用归档实际大小回填 dataBytes（user.tar 是单文件，算大小快）。
+                            p.setDataBytes(dataType, if (sizeBytes < 0) archiveBytes else sizeBytes)
+                            p.setDisplayBytes(dataType, archiveBytes)
+                            ChecksumUtil.write(rootService = rootService, src = dst)?.let { md5 ->
+                                out.add(log { "Checksum: $md5" })
+                            }
+                            // 增量清单随归档落盘（唯一入口）：下次备份据此判定「未变化」跳过 tar。
+                            writeManifest(dst = dst, state = state, ctx = ctx)
+                        },
+                    )
                 }
             }
 

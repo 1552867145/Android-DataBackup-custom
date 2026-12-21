@@ -36,6 +36,51 @@ class CommonBackupUtil @Inject constructor(
 ) {
     companion object {
         private const val TAG = "CommonBackupUtil"
+
+        internal suspend fun evaluateArchiveTest(
+            src: String,
+            compressionTestEnabled: Boolean,
+            runTarTest: suspend () -> ShellResult,
+            exists: suspend (String) -> Boolean,
+            calculateSize: suspend (String) -> Long,
+            deleteRecursively: suspend (String) -> Unit,
+            logMsg: (String) -> String = { it },
+        ): ShellResult {
+            var code: Int
+            var input: List<String>
+            val out = mutableListOf<String>()
+
+            if (compressionTestEnabled) {
+                runTarTest().also { result ->
+                    code = result.code
+                    input = result.input
+                    if (result.isSuccess.not()) {
+                        out.add(logMsg("$src is broken, trying to delete it."))
+                        deleteRecursively(src)
+                    } else {
+                        out.add(logMsg("Everything seems fine."))
+                    }
+                }
+            } else {
+                code = 0
+                input = listOf()
+                out.add(logMsg("Skip testing."))
+            }
+
+            if (code == 0) {
+                val archiveExists = exists(src)
+                val archiveBytes = if (archiveExists) calculateSize(src) else 0L
+                if (!archiveExists || archiveBytes <= 0L) {
+                    code = -1
+                    out.add(logMsg("Archive is empty or missing after compression: $src"))
+                    if (archiveExists) {
+                        deleteRecursively(src)
+                    }
+                }
+            }
+
+            return ShellResult(code = code, input = input, out = out)
+        }
     }
 
     private fun log(onMsg: () -> String): String = run {
@@ -85,31 +130,16 @@ class CommonBackupUtil @Inject constructor(
         ShellResult(code = if (isSuccess) 0 else -1, input = listOf(), out = out)
     }
 
-    suspend fun testArchive(src: String, ct: CompressionType) = run {
-        var code: Int
-        var input: List<String>
-        val out = mutableListOf<String>()
-
-        if (context.readCompressionTest().first()) {
-            Tar.test(src = src, extra = ct.decompressPara)
-                .also { result ->
-                    code = result.code
-                    input = result.input
-                    if (result.isSuccess.not()) {
-                        out.add(log { "$src is broken, trying to delete it." })
-                        rootService.deleteRecursively(src)
-                    } else {
-                        out.add(log { "Everything seems fine." })
-                    }
-                }
-        } else {
-            code = 0
-            input = listOf()
-            out.add(log { "Skip testing." })
-        }
-
-        ShellResult(code = code, input = input, out = out)
-    }
+    suspend fun testArchive(src: String, ct: CompressionType): ShellResult =
+        evaluateArchiveTest(
+            src = src,
+            compressionTestEnabled = context.readCompressionTest().first(),
+            runTarTest = { Tar.test(src = src, extra = ct.decompressPara) },
+            exists = { rootService.exists(it) },
+            calculateSize = { rootService.calculateSize(it) },
+            deleteRecursively = { rootService.deleteRecursively(it) },
+            logMsg = { msg -> log { msg } },
+        )
 
     fun getConfigsDst(dstDir: String) = "${dstDir}/$ConfigsConfigurationsName"
 
