@@ -119,4 +119,16 @@
     <string name="system_data_summary_item">%1$s：%2$s</string>
     <string name="system_data_summary_count">%1$d / %2$d 项成功</string>
     <string name="system_data_summary_no_cloud">未配置云端账号，系统数据未上传</string>
+
+    <!-- R2: 云端快照跨次断点续传 -->
+    <string name="upload_checkpoint_banner_title">未完成的云端上传断点</string>
+    <string name="upload_checkpoint_banner_desc">%1$d 项 · 已传 %2$d/%3$d 卷 · 占用本地暂存 %4$s</string>
+    <string name="upload_checkpoint_dialog_title">检测到未完成的上传断点</string>
+    <string name="upload_checkpoint_action_resume">继续上次未完成快照</string>
+    <string name="upload_checkpoint_action_resume_desc">从 T0（%1$s）已传 %2$d/%3$d 卷处续传，免重新扫描打包</string>
+    <string name="upload_checkpoint_action_discard">放弃断点并重新扫描</string>
+    <string name="upload_checkpoint_action_discard_desc">清理 %1$s 本地暂存分卷，按当前数据重新备份</string>
+    <string name="upload_checkpoint_discard_clean">放弃并清理</string>
+    <string name="upload_checkpoint_keep_for_resume">保留以续传</string>
+    <string name="upload_checkpoint_item_detail">快照时间 T0：%1$s · 已传 %2$d/%3$d 卷 · 本地 %4$s</string>
 </resources>

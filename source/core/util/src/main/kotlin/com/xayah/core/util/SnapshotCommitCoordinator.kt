@@ -8,7 +8,7 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
-class SnapshotStoreException(message: String) : IOException(message)
+open class SnapshotStoreException(message: String) : IOException(message)
 
 /**
  * 快照提交协调器。
@@ -31,6 +31,20 @@ class SnapshotCommitCoordinator(
         val md5Text: String,
         /** 调用方已在打包校验阶段单遍流式计算并核对过 MD5，上传前不再全量重读分卷。 */
         val preverifiedMd5: Boolean = false,
+    )
+
+    /**
+     * 仅由本机持久化 R2 checkpoint 授予的受控续传凭证。
+     *
+     * 安全边界：只有当远端未引用目录的 objectId 严格等于 [objectId] 时才允许跳过已传卷或清理己方残卷；
+     * 任何未知未引用目录一律保持拒绝、零删除。
+     */
+    data class ResumeGrant(
+        val objectId: String,
+        val uploadedParts: Set<String> = emptySet(),
+        val md5Uploaded: Boolean = false,
+        val onPartUploaded: (partName: String) -> Unit = {},
+        val onMd5Uploaded: () -> Unit = {},
     )
 
     private fun join(vararg parts: String): String {
@@ -353,6 +367,8 @@ class SnapshotCommitCoordinator(
         expectedHeadId: String? = manifest.parentSnapshotId,
         previous: FileSnapshotChainUtil.SnapshotManifest? = null,
         publishHead: Boolean = true,
+        resumeGrant: ResumeGrant? = null,
+        preCompressedManifestFile: File? = null,
         onProgress: (String) -> Unit = {},
     ): FileSnapshotChainUtil.SnapshotHead {
         val validation = FileSnapshotChainUtil.validateManifest(manifest)
@@ -376,7 +392,8 @@ class SnapshotCommitCoordinator(
         }
 
         // 只有已被任意历史清单引用的对象才允许按不可变对象复用；
-        // 未被引用的残留目录可能是上次上传中断留下的半成品，不能直接复用或静默跳过。
+        // 未被引用的残留目录只有在严格匹配本机持久化 R2 checkpoint 时才允许受控续传，
+        // 任何未知未引用目录继续拒绝覆盖、零删除。
         val referencedObjectIds by lazy { FileSnapshotChainUtil.referencedObjectIds(readAllManifests()) }
         objects.forEach { obj ->
             val known = verified[obj.objectId]
@@ -391,10 +408,16 @@ class SnapshotCommitCoordinator(
                 existing == null -> {
                     val upload = uploads[obj.objectId]
                         ?: throw SnapshotStoreException("Missing local upload for object ${obj.objectId}")
-                    uploadObject(obj, upload, onProgress)
+                    val grant = resumeGrant?.takeIf { it.objectId == obj.objectId }
+                    uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = grant, onProgress = onProgress)
                 }
                 obj.objectId in referencedObjectIds -> {
                     onProgress("Reuse referenced object ${obj.objectId}")
+                }
+                resumeGrant != null && resumeGrant.objectId == obj.objectId -> {
+                    val upload = uploads[obj.objectId]
+                        ?: throw SnapshotStoreException("Missing local upload for resumed object ${obj.objectId}")
+                    uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
                 }
                 else -> {
                     throw SnapshotStoreException(
@@ -420,8 +443,14 @@ class SnapshotCommitCoordinator(
             onProgress("Reused identical committed manifest ${manifest.snapshotId}")
         } else {
             onProgress("Compressing and uploading manifest ${manifest.snapshotId} entries=${manifest.entries.size}")
-            store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
-                ManifestCompression.writeCompressedUtf8(out) { FileSnapshotChainUtil.writeManifest(manifest, it) }
+            if (preCompressedManifestFile != null && preCompressedManifestFile.isFile) {
+                store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
+                    preCompressedManifestFile.inputStream().use { it.copyTo(out) }
+                }
+            } else {
+                store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
+                    ManifestCompression.writeCompressedUtf8(out) { FileSnapshotChainUtil.writeManifest(manifest, it) }
+                }
             }
             // WebDAV writeNewTextStreamStrict verifies Content-Length with PROPFIND/HEAD. Check publication
             // without downloading a second, potentially very large, copy of the new manifest.
@@ -429,52 +458,149 @@ class SnapshotCommitCoordinator(
             onProgress("Committed manifest ${manifest.snapshotId}")
         }
 
-        return synchronized(lockFor(baseDir)) {
-            val oldHead = readHead()
-            if (oldHead?.snapshots?.get(manifest.dataType) == manifest.snapshotId &&
-                oldHead.representations[manifest.dataType] == null
-            ) {
-                onProgress("Snapshot ${manifest.snapshotId} already published in head (idempotent)")
-                return@synchronized oldHead
-            }
-            if (oldHead?.snapshots?.get(manifest.dataType) != expectedHeadId) {
-                throw SnapshotStoreException("Snapshot head changed during backup")
-            }
-            val newHead = FileSnapshotChainUtil.SnapshotHead(
-                schemaVersion = oldHead?.schemaVersion ?: FileSnapshotChainUtil.SCHEMA_VERSION,
-                snapshots = (oldHead?.snapshots ?: emptyMap()) + (manifest.dataType to manifest.snapshotId),
-                representations = (oldHead?.representations ?: emptyMap()) - manifest.dataType,
-            )
-            val headValidation = FileSnapshotChainUtil.validateHead(newHead)
-            if (!headValidation.ok) throw SnapshotStoreException("Invalid head: ${headValidation.errors.joinToString("; ")}")
-            if (!publishHead) {
-                onProgress("Staged snapshot ${manifest.snapshotId} for batch head publication")
-                return@synchronized newHead
-            }
-            onProgress("Publishing snapshot head")
-            try {
-                store.replaceTextIfMatchStrict(
-                    headPath(),
-                    oldHead?.let(FileSnapshotChainUtil::serializeHead),
-                    FileSnapshotChainUtil.serializeHead(newHead),
-                )
-                val headReadBack = readHead()
-                    ?: throw SnapshotStoreException("Head missing after write: ${headPath()}")
-                if (headReadBack != newHead) {
-                    throw SnapshotStoreException("Head read-back mismatch for dataType=${manifest.dataType}")
-                }
-            } catch (failure: Exception) {
-                try {
-                    rollbackHeadIfSafe(newHead, oldHead, onProgress)
-                } catch (rollback: Exception) {
-                    failure.addSuppressed(rollback)
-                    onProgress("Head rollback deferred: ${rollback.message}; old objects/manifests remain available")
-                }
-                throw failure
-            }
-            onProgress("Committed head -> ${manifest.snapshotId}")
-            newHead
+        return publishSingleHeadV1(
+            dataType = manifest.dataType,
+            snapshotId = manifest.snapshotId,
+            expectedHeadId = expectedHeadId,
+            publishHead = publishHead,
+            onProgress = onProgress,
+        )
+    }
+
+    /**
+     * R2 跨次断点续传（v1）：无需重新扫描源目录或将 80w 条目清单载入内存。
+     *
+     * 安全不变量：
+     * - 若远端 head 已不再等于 [record.expectedHeadId]，抛出 [CheckpointHeadMismatchException]，绝不覆盖新链；
+     * - 仅允许对严格匹配 [record.object.objectId] 的远端目录按 1 次 `listEntriesStrict` 批量跳过已传卷；
+     * - 远端出现未知额外文件或子目录时保守中止、零删除；
+     * - 补完剩余卷 → 补 `.md5` → `verifyLayout` → 上传预压缩 manifest → CAS 发布 head。
+     */
+    fun commitFromCheckpoint(
+        record: SnapshotCheckpointStore.Record,
+        upload: UploadObject,
+        compressedManifestFile: File,
+        resumeGrant: ResumeGrant,
+        publishHead: Boolean = true,
+        onProgress: (String) -> Unit = {},
+    ): FileSnapshotChainUtil.SnapshotHead {
+        require(record.mode == SnapshotCheckpointStore.MODE_V1) {
+            "Expected v1 checkpoint mode, actual=${record.mode}"
         }
+        require(resumeGrant.objectId == record.`object`.objectId && upload.`object` == record.`object`) {
+            "Checkpoint objectId mismatch"
+        }
+        if (!compressedManifestFile.isFile || compressedManifestFile.length() != record.manifestSize) {
+            throw SnapshotStoreException("Local compressed manifest spool missing or size mismatch: ${compressedManifestFile.path}")
+        }
+
+        val currentHead = readHead()
+        if (currentHead?.snapshots?.get(record.dataType) == record.snapshotId &&
+            currentHead.representations[record.dataType] == null
+        ) {
+            onProgress("Resume: snapshot ${record.snapshotId} already published in head (idempotent)")
+            return currentHead
+        }
+        val currentHeadId = currentHead?.snapshots?.get(record.dataType)
+        val currentRepId = currentHead?.representations?.get(record.dataType)
+        if (currentHeadId != record.expectedHeadId || currentRepId != null) {
+            throw CheckpointHeadMismatchException(
+                "Remote head changed since checkpoint created: expected=$currentHeadId!=${record.expectedHeadId} rep=$currentRepId"
+            )
+        }
+        if (record.expectedHeadId != null && !store.existsStrict(manifestPath(record.expectedHeadId))) {
+            throw CheckpointHeadMismatchException("Expected parent manifest missing on remote: ${record.expectedHeadId}")
+        }
+
+        val obj = record.`object`
+        val dir = objectDir(obj.objectId)
+        val existing = store.listEntriesStrict(dir)
+        uploadObjectWithResume(
+            obj = obj,
+            upload = upload,
+            existingEntries = existing,
+            resumeGrant = resumeGrant,
+            onProgress = onProgress,
+        )
+        verifyLayout(obj)
+
+        val manifestRemotePath = manifestPath(record.snapshotId)
+        if (store.existsStrict(manifestRemotePath)) {
+            val remoteManifest = readManifest(record.snapshotId)
+                ?: throw SnapshotStoreException("Existing resumed snapshot manifest unreadable: $manifestRemotePath")
+            if (remoteManifest.snapshotId != record.snapshotId || remoteManifest.dataType != record.dataType) {
+                throw SnapshotStoreException("Existing resumed snapshot manifest mismatch: $manifestRemotePath")
+            }
+            onProgress("Resume: reused already-uploaded manifest ${record.snapshotId}")
+        } else {
+            onProgress("Resume: uploading pre-compressed manifest ${record.snapshotId} (${record.manifestSize} bytes)")
+            store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
+                compressedManifestFile.inputStream().use { it.copyTo(out) }
+            }
+            if (!store.existsStrict(manifestRemotePath)) throw SnapshotStoreException("Missing new manifest")
+            onProgress("Resume: committed manifest ${record.snapshotId}")
+        }
+
+        return publishSingleHeadV1(
+            dataType = record.dataType,
+            snapshotId = record.snapshotId,
+            expectedHeadId = record.expectedHeadId,
+            publishHead = publishHead,
+            onProgress = onProgress,
+        )
+    }
+
+    private fun publishSingleHeadV1(
+        dataType: String,
+        snapshotId: String,
+        expectedHeadId: String?,
+        publishHead: Boolean,
+        onProgress: (String) -> Unit,
+    ): FileSnapshotChainUtil.SnapshotHead = synchronized(lockFor(baseDir)) {
+        val oldHead = readHead()
+        if (oldHead?.snapshots?.get(dataType) == snapshotId &&
+            oldHead.representations[dataType] == null
+        ) {
+            onProgress("Snapshot $snapshotId already published in head (idempotent)")
+            return@synchronized oldHead
+        }
+        if (oldHead?.snapshots?.get(dataType) != expectedHeadId) {
+            throw CheckpointHeadMismatchException("Snapshot head changed during backup")
+        }
+        val newHead = FileSnapshotChainUtil.SnapshotHead(
+            schemaVersion = oldHead?.schemaVersion ?: FileSnapshotChainUtil.SCHEMA_VERSION,
+            snapshots = (oldHead?.snapshots ?: emptyMap()) + (dataType to snapshotId),
+            representations = (oldHead?.representations ?: emptyMap()) - dataType,
+        )
+        val headValidation = FileSnapshotChainUtil.validateHead(newHead)
+        if (!headValidation.ok) throw SnapshotStoreException("Invalid head: ${headValidation.errors.joinToString("; ")}")
+        if (!publishHead) {
+            onProgress("Staged snapshot $snapshotId for batch head publication")
+            return@synchronized newHead
+        }
+        onProgress("Publishing snapshot head")
+        try {
+            store.replaceTextIfMatchStrict(
+                headPath(),
+                oldHead?.let(FileSnapshotChainUtil::serializeHead),
+                FileSnapshotChainUtil.serializeHead(newHead),
+            )
+            val headReadBack = readHead()
+                ?: throw SnapshotStoreException("Head missing after write: ${headPath()}")
+            if (headReadBack != newHead) {
+                throw SnapshotStoreException("Head read-back mismatch for dataType=$dataType")
+            }
+        } catch (failure: Exception) {
+            try {
+                rollbackHeadIfSafe(newHead, oldHead, onProgress)
+            } catch (rollback: Exception) {
+                failure.addSuppressed(rollback)
+                onProgress("Head rollback deferred: ${rollback.message}; old objects/manifests remain available")
+            }
+            throw failure
+        }
+        onProgress("Committed head -> $snapshotId")
+        newHead
     }
 
     /**
@@ -565,6 +691,16 @@ class SnapshotCommitCoordinator(
         upload: UploadObject,
         onProgress: (String) -> Unit,
     ) {
+        uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = null, onProgress = onProgress)
+    }
+
+    internal fun uploadObjectWithResume(
+        obj: FileSnapshotChainUtil.SnapshotObject,
+        upload: UploadObject,
+        existingEntries: List<SnapshotRemoteStore.RemoteEntry>?,
+        resumeGrant: ResumeGrant?,
+        onProgress: (String) -> Unit,
+    ) {
         if (upload.`object` != obj) {
             throw SnapshotStoreException("Upload objectId mismatch: ${upload.`object`.objectId} vs ${obj.objectId}")
         }
@@ -592,20 +728,80 @@ class SnapshotCommitCoordinator(
         }
 
         val dir = objectDir(obj.objectId)
-        store.mkdirsStrict(dir)
+        val sidecarName = "${obj.archiveName}.md5"
+        val remoteByName: Map<String, SnapshotRemoteStore.RemoteEntry>
+        if (existingEntries != null) {
+            if (resumeGrant == null || resumeGrant.objectId != obj.objectId) {
+                throw SnapshotStoreException(
+                    "Unreferenced remote object already exists; refusing to delete or overwrite: ${obj.objectId}"
+                )
+            }
+            if (existingEntries.any { it.isDirectory }) {
+                throw SnapshotStoreException("Unexpected directory inside resumed object $dir; refusing to delete")
+            }
+            val allowedNames = expectedNames + sidecarName
+            val unknownExtra = existingEntries.map { it.name }.toSet() - allowedNames
+            if (unknownExtra.isNotEmpty()) {
+                throw SnapshotStoreException(
+                    "Unknown extra files inside resumed object $dir: ${unknownExtra.sorted()}; refusing to delete or overwrite"
+                )
+            }
+            remoteByName = existingEntries.associateBy { it.name }
+        } else {
+            store.mkdirsStrict(dir)
+            remoteByName = emptyMap()
+        }
+
         val uploadOptions = SnapshotRemoteStore.UploadOptions(
             skipInitialExistsCheck = true,
             ownedUnreferencedTarget = true,
             onStatus = onProgress,
         )
+        var uploadedThisRun = 0
         obj.parts.forEachIndexed { index, part ->
-            store.awaitInterPartPacing(index, onProgress)
+            val remoteEntry = remoteByName[part.name]
+            if (remoteEntry != null) {
+                val confirmed = resumeGrant != null &&
+                    part.name in resumeGrant.uploadedParts &&
+                    remoteEntry.size == part.size
+                if (confirmed) {
+                    onProgress("Resume: skipping uploaded ${obj.objectId} ${index + 1}/${obj.parts.size}: ${part.name} (${part.size} bytes)")
+                    return@forEachIndexed
+                }
+                // 匹配本地 checkpoint 归属证明的残卷或未确认边界卷：定向删除并确认不存在后重传
+                onProgress(
+                    "Resume: cleaning unconfirmed/partial remote part ${part.name} " +
+                        "(remoteSize=${remoteEntry.size}, expected=${part.size})"
+                )
+                val partRemotePath = "$dir/${part.name}"
+                store.deleteFileStrict(partRemotePath)
+                if (store.existsStrict(partRemotePath)) {
+                    throw SnapshotStoreException("Failed to remove partial remote part before resume: $partRemotePath")
+                }
+            }
+            store.awaitInterPartPacing(uploadedThisRun, onProgress)
             onProgress("Uploading ${obj.objectId} ${index + 1}/${obj.parts.size}: ${part.name}")
             store.uploadNewFileStrict(upload.partFiles.getValue(part.name), dir, uploadOptions)
+            uploadedThisRun++
+            resumeGrant?.onPartUploaded?.invoke(part.name)
         }
-        val sidecarPath = "$dir/${obj.archiveName}.md5"
-        onProgress("Uploading ${obj.objectId} md5 sidecar")
-        store.writeNewTextStrict(sidecarPath, upload.md5Text)
+
+        val sidecarPath = "$dir/$sidecarName"
+        val expectedSidecarSize = upload.md5Text.toByteArray(Charsets.UTF_8).size.toLong()
+        val remoteSidecar = remoteByName[sidecarName]
+        if (remoteSidecar != null && remoteSidecar.size == expectedSidecarSize && resumeGrant?.md5Uploaded == true) {
+            onProgress("Resume: skipping uploaded md5 sidecar for ${obj.objectId}")
+        } else {
+            if (remoteSidecar != null) {
+                store.deleteFileStrict(sidecarPath)
+                if (store.existsStrict(sidecarPath)) {
+                    throw SnapshotStoreException("Failed to remove partial md5 sidecar before resume: $sidecarPath")
+                }
+            }
+            onProgress("Uploading ${obj.objectId} md5 sidecar")
+            store.writeNewTextStrict(sidecarPath, upload.md5Text)
+            resumeGrant?.onMd5Uploaded?.invoke()
+        }
 
         // commit 在写清单之前统一核对分卷集合和大小。
     }

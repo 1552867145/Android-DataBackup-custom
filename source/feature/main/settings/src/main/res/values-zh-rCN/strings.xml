@@ -18,4 +18,13 @@
     <string name="cloud_upload_part_interval_2s">2 秒（轻度平滑）</string>
     <string name="cloud_upload_part_interval_5s">5 秒（稳健）</string>
     <string name="cloud_upload_part_interval_10s">10 秒（保守）</string>
+
+    <!-- R2: 未完成上传断点管理 -->
+    <string name="upload_checkpoints_title">未完成的上传断点</string>
+    <string name="upload_checkpoints_desc">保留在应用私有 filesDir 下的续传分卷与断点记录（到期 7 天自动清理）</string>
+    <string name="upload_checkpoints_empty">无</string>
+    <string name="upload_checkpoints_summary">%1$d 项 · %2$s</string>
+    <string name="upload_checkpoints_discard_all">全部放弃并清理</string>
+    <string name="upload_checkpoints_dialog_empty">当前没有未完成的上传断点。</string>
+    <string name="upload_checkpoints_item_line">%1$s (u%2$d · %3$s) · %4$s · %5$d/%6$d 卷 · %7$s</string>
 </resources>

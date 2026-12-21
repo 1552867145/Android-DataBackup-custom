@@ -20,4 +20,13 @@ For strict cloud gateways, setting 2s or 5s helps smooth out per-volume bursts f
     <string name="cloud_upload_part_interval_2s">2s (gentle)</string>
     <string name="cloud_upload_part_interval_5s">5s (steady)</string>
     <string name="cloud_upload_part_interval_10s">10s (conservative)</string>
+
+    <!-- R2: Pending upload checkpoints management -->
+    <string name="upload_checkpoints_title">Pending upload checkpoints</string>
+    <string name="upload_checkpoints_desc">Local staging volumes preserved in app storage for cross-run cloud resume</string>
+    <string name="upload_checkpoints_empty">None</string>
+    <string name="upload_checkpoints_summary">%1$d item(s) · %2$s</string>
+    <string name="upload_checkpoints_discard_all">Discard &amp; clean all</string>
+    <string name="upload_checkpoints_dialog_empty">No pending upload checkpoints.</string>
+    <string name="upload_checkpoints_item_line">%1$s (u%2$d · %3$s) · %4$s · %5$d/%6$d vols · %7$s</string>
 </resources>

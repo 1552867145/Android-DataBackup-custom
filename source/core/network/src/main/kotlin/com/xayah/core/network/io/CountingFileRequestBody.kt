@@ -19,6 +19,7 @@ class CountingFileRequestBody(
     private val file: File,
     private val contentType: MediaType?,
     private val rateLimiter: ((Int) -> Unit)? = null,
+    private val isCancelled: () -> Boolean = { false },
     private val onWriteStart: (() -> Unit)? = null,
     private val onWriteEnd: (() -> Unit)? = null,
     private val onProgress: (written: Long, total: Long) -> Unit,
@@ -44,13 +45,16 @@ class CountingFileRequestBody(
         try {
             file.inputStream().use { input ->
                 while (true) {
-                    if (Thread.currentThread().isInterrupted) {
+                    if (Thread.currentThread().isInterrupted || isCancelled()) {
                         throw InterruptedIOException("Upload cancelled while writing request body")
                     }
                     val n = input.read(buffer)
                     if (n < 0) break
                     if (n == 0) continue
                     rateLimiter?.invoke(n)
+                    if (Thread.currentThread().isInterrupted || isCancelled()) {
+                        throw InterruptedIOException("Upload cancelled while writing request body")
+                    }
                     sink.write(buffer, 0, n)
                     written += n
                     writtenCounter.set(written)

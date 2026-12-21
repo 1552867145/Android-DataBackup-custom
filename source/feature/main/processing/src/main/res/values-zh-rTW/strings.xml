@@ -30,4 +30,16 @@
     <string name="system_data_summary_item">%1$s：%2$s</string>
     <string name="system_data_summary_count">%1$d / %2$d 項成功</string>
     <string name="system_data_summary_no_cloud">未設定雲端帳號，系統資料未上傳</string>
+
+    <!-- R2: 雲端快照跨次斷點續傳 -->
+    <string name="upload_checkpoint_banner_title">未完成的雲端上傳斷點</string>
+    <string name="upload_checkpoint_banner_desc">%1$d 項 · 已傳 %2$d/%3$d 卷 · 佔用本機暫存 %4$s</string>
+    <string name="upload_checkpoint_dialog_title">偵測到未完成的上傳斷點</string>
+    <string name="upload_checkpoint_action_resume">繼續上次未完成快照</string>
+    <string name="upload_checkpoint_action_resume_desc">從 T0（%1$s）已傳 %2$d/%3$d 卷處續傳，免重新掃描打包</string>
+    <string name="upload_checkpoint_action_discard">放棄斷點並重新掃描</string>
+    <string name="upload_checkpoint_action_discard_desc">清理 %1$s 本機暫存分卷，依目前資料重新備份</string>
+    <string name="upload_checkpoint_discard_clean">放棄並清理</string>
+    <string name="upload_checkpoint_keep_for_resume">保留以續傳</string>
+    <string name="upload_checkpoint_item_detail">快照時間 T0：%1$s · 已傳 %2$d/%3$d 卷 · 本機 %4$s</string>
 </resources>

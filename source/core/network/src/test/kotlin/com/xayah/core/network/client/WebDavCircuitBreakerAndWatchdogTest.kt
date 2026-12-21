@@ -1,0 +1,393 @@
+package com.xayah.core.network.client
+
+import com.xayah.core.model.CloudType
+import com.xayah.core.model.database.CloudEntity
+import com.xayah.core.model.database.WebDAVExtra
+import com.xayah.core.network.io.UploadStallException
+import com.xayah.core.network.io.UploadStallWatchdog
+import com.xayah.core.util.SnapshotRemoteStore
+import com.xayah.core.util.UploadPacer
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+class WebDavCircuitBreakerAndWatchdogTest {
+
+    @Test
+    fun circuitBreakerTripsCooldownsProbesAndRecovers() {
+        val nowMs = AtomicLong(1_000_000L)
+        val sleeps = mutableListOf<Long>()
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 3,
+            cooldownScheduleMs = longArrayOf(300_000L, 600_000L),
+            maxCooldownCycles = 2,
+            clockMs = { nowMs.get() },
+            sleeper = { ms ->
+                sleeps += ms
+                nowMs.addAndGet(ms)
+            },
+        )
+
+        assertFalse(breaker.onRateLimitHit(418))
+        assertFalse(breaker.onRateLimitHit(418))
+        assertTrue(breaker.onRateLimitHit(418))
+        assertEquals(WebDavCircuitBreaker.State.OPEN, breaker.snapshot().state)
+
+        // Probe fails on cycle 1 (triggers 2nd cooldown 600s), succeeds on cycle 2 -> CLOSED
+        val probeCalls = AtomicInteger(0)
+        breaker.beforeDataUpload(
+            probe = {
+                if (probeCalls.incrementAndGet() == 1) {
+                    throw WebDavHttpException("PROPFIND-probe", "dir", 418, "still blocked")
+                }
+            },
+        )
+        assertEquals(2, probeCalls.get())
+        assertEquals(listOf(300_000L, 600_000L), sleeps)
+        assertEquals(WebDavCircuitBreaker.State.CLOSED, breaker.snapshot().state)
+        assertEquals(0, breaker.snapshot().cooldownCyclesCompleted)
+    }
+
+    @Test
+    fun circuitBreakerThrowsNonRetryablePauseExceptionAfterMaxFailedProbeCycles() {
+        val nowMs = AtomicLong(5_000_000L)
+        val sleeps = mutableListOf<Long>()
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 2,
+            cooldownScheduleMs = longArrayOf(120_000L, 240_000L),
+            maxCooldownCycles = 2,
+            clockMs = { nowMs.get() },
+            sleeper = { ms ->
+                sleeps += ms
+                nowMs.addAndGet(ms)
+            },
+        )
+
+        breaker.onLongTimeoutOrStallHit()
+        assertTrue(breaker.onLongTimeoutOrStallHit())
+
+        val ex = assertThrows(WebDavCircuitOpenException::class.java) {
+            breaker.beforeDataUpload(
+                probe = { throw WebDavHttpException("PROPFIND-probe", "dir", 418, "WAF active") },
+            )
+        }
+        assertEquals(listOf(120_000L, 240_000L), sleeps)
+        // Must be classified as NON_RETRYABLE so upper layers stop hammering WAF and keep R2 checkpoint
+        val policy = WebDavRetryPolicy(sleeper = {})
+        assertEquals(WebDavRetryPolicy.RetryCategory.NON_RETRYABLE, policy.classify(ex))
+    }
+
+    @Test
+    fun webDavClientTripsCircuitBreakerOnRepeated418AndRecoversViaLightweightProbe() {
+        val dir = "backup/objects/obj_b2"
+        val files = linkedMapOf<String, ByteArray>()
+        val putHits = AtomicInteger(0)
+        val probeHits = AtomicInteger(0)
+        val nowMs = AtomicLong(10_000L)
+        val sleeps = mutableListOf<Long>()
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val rel = req.url.encodedPath.removePrefix("/dav").trim('/')
+            val body = req.body?.let { Buffer().also(it::writeTo).readByteArray() } ?: byteArrayOf()
+            when (req.method) {
+                "PUT" -> {
+                    val n = putHits.incrementAndGet()
+                    if (n <= 3) {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(418).message("WAF").body("blocked".toResponseBody()).build()
+                    } else {
+                        files[rel] = body
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(201).message("Created").body(ByteArray(0).toResponseBody()).build()
+                    }
+                }
+                "PROPFIND" -> {
+                    if (rel == dir) {
+                        // Circuit breaker HALF_OPEN lightweight probe on target dir
+                        probeHits.incrementAndGet()
+                        val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/$dir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(207).message("Multi-Status").body(xml.toResponseBody()).build()
+                    } else {
+                        val stored = files[rel]
+                        if (stored == null) {
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                                .code(404).message("Not Found").body(ByteArray(0).toResponseBody()).build()
+                        } else {
+                            val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/$rel</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>${stored.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                                .code(207).message("Multi-Status").body(xml.toResponseBody()).build()
+                        }
+                    }
+                }
+                else -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(405).message("Method Not Allowed").body(ByteArray(0).toResponseBody()).build()
+            }
+        }
+
+        val entity = CloudEntity("test", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 3,
+            cooldownScheduleMs = longArrayOf(300_000L),
+            maxCooldownCycles = 2,
+            clockMs = { nowMs.get() },
+            sleeper = { ms -> sleeps += ms; nowMs.addAndGet(ms) },
+        )
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = { sleeps += it }),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = breaker,
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+
+        // Pre-warm dir cache
+        client.mkdirsStrict(dir)
+        probeHits.set(0)
+
+        val tmp = File(Files.createTempDirectory("b2-test").toFile().apply { deleteOnExit() }, "part.aaa").apply {
+            writeText("payload-after-circuit-recovery")
+            deleteOnExit()
+        }
+        client.uploadNewFileStrict(
+            tmp,
+            dir,
+            SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+        )
+
+        assertEquals(4, putHits.get())
+        assertEquals("Expected 1 lightweight PROPFIND probe after circuit cooldown", 1, probeHits.get())
+        assertTrue("Expected 300s circuit cooldown sleep in $sleeps", sleeps.contains(300_000L))
+        assertEquals(WebDavCircuitBreaker.State.CLOSED, breaker.snapshot().state)
+    }
+
+    @Test
+    fun stallWatchdogTripsOnLowSpeedWindowAndNeverFiresAfterStop() {
+        val tripped = AtomicBoolean(false)
+        val watchdog = UploadStallWatchdog(
+            windowMs = 90_000L,
+            minBytesPerSec = 32L * 1024L,
+            onTrip = { tripped.set(true) },
+        )
+
+        // Healthy transfer: 100 KiB/s across 120s -> must NOT trip
+        var t = 1_000_000L
+        var bytes = 0L
+        watchdog.evaluate(t, bytes)
+        repeat(24) {
+            t += 5_000L
+            bytes += 500L * 1024L // 100 KiB/s
+            assertFalse(watchdog.evaluate(t, bytes))
+        }
+        assertFalse(tripped.get())
+
+        // Drop into 10 KiB/s tarpit (< 32 KiB/s floor) for 95 seconds -> MUST trip!
+        var trippedDuringTarpit = false
+        repeat(20) {
+            t += 5_000L
+            bytes += 50L * 1024L // 10 KiB/s
+            if (watchdog.evaluate(t, bytes)) {
+                trippedDuringTarpit = true
+            }
+        }
+        assertTrue("Watchdog should trip during prolonged <32 KiB/s stall", trippedDuringTarpit)
+        assertTrue(tripped.get())
+        assertTrue(watchdog.tripReason?.contains("stalled") == true)
+
+        // Verify stop() disarms background monitoring so readTimeout waiting is never killed
+        val readWaitTripped = AtomicBoolean(false)
+        val readWatchdog = UploadStallWatchdog(
+            windowMs = 150L,
+            checkIntervalMs = 50L,
+            minBytesPerSec = 32L * 1024L,
+            onTrip = { readWaitTripped.set(true) },
+        )
+        readWatchdog.start { 1024L }
+        readWatchdog.stop() // Disarmed immediately after writeTo finishes
+        Thread.sleep(300L)
+        assertFalse("Stopped watchdog must never fire during readTimeout phase", readWaitTripped.get())
+    }
+
+    @Test
+    fun stallWatchdogRespectsActiveRateLimiterFloor() {
+        var activeLimit = 64L * 1024L // 64 KiB/s -> watchdog floor drops to 16 KiB/s
+        val watchdog = UploadStallWatchdog(
+            windowMs = 90_000L,
+            minBytesPerSec = 32L * 1024L,
+            activeRateLimitProvider = { activeLimit },
+        )
+        assertEquals(16L * 1024L, watchdog.effectiveMinBytesPerSec())
+        activeLimit = 0L
+        assertEquals(32L * 1024L, watchdog.effectiveMinBytesPerSec())
+    }
+
+    @Test
+    fun stallWatchdogCancelsStalledSocketWriteAndTriggersRetryRecovery() {
+        val file = File(Files.createTempDirectory("o2-socket").toFile().apply { deleteOnExit() }, "slow.bin").apply {
+            // 1 MiB payload; on attempt 1 we simulate slow writeTo trickle via UploadPacer/rateLimiter
+            // so writeTo stays active past the watchdog window regardless of OS loopback socket buffer size.
+            writeBytes(ByteArray(1024 * 1024) { (it % 251).toByte() })
+            deleteOnExit()
+        }
+        val putAttempts = AtomicInteger(0)
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val worker = Thread {
+            while (!server.isClosed) {
+                try {
+                    val socket = server.accept()
+                    Thread {
+                        socket.use { s ->
+                            s.soTimeout = 5000
+                            val input = s.getInputStream().buffered()
+                            val reqLine = readLine(input)
+                            val headers = mutableMapOf<String, String>()
+                            while (true) {
+                                val line = readLine(input)
+                                if (line.isEmpty()) break
+                                headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
+                            }
+                            val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+                            when {
+                                reqLine.startsWith("PUT ") -> {
+                                    val attempt = putAttempts.incrementAndGet()
+                                    if (attempt == 1) {
+                                        // Slowly drain until client watchdog cancels the call
+                                        val buf = ByteArray(4096)
+                                        var rem = contentLen
+                                        while (rem > 0) {
+                                            val r = input.read(buf, 0, minOf(buf.size, rem))
+                                            if (r < 0) break
+                                            rem -= r
+                                        }
+                                        return@use
+                                    }
+                                    var rem = contentLen
+                                    val buf = ByteArray(16 * 1024)
+                                    while (rem > 0) {
+                                        val r = input.read(buf, 0, minOf(buf.size, rem))
+                                        if (r < 0) break
+                                        rem -= r
+                                    }
+                                    val resp = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    s.getOutputStream().write(resp.toByteArray())
+                                    s.getOutputStream().flush()
+                                }
+                                reqLine.startsWith("PROPFIND ") -> {
+                                    if (contentLen > 0) input.readNBytes(contentLen)
+                                    if (putAttempts.get() < 2) {
+                                        val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        s.getOutputStream().write(resp.toByteArray())
+                                    } else {
+                                        val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/obj/slow.bin</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>${file.length()}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                                        val bytes = xml.toByteArray()
+                                        val resp = "HTTP/1.1 207 Multi-Status\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                        s.getOutputStream().write(resp.toByteArray())
+                                        s.getOutputStream().write(bytes)
+                                    }
+                                    s.getOutputStream().flush()
+                                }
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Throwable) {
+                    if (server.isClosed) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val stallTriggered = AtomicBoolean(false)
+            val virtualNanos = AtomicLong(System.nanoTime())
+            val entity = CloudEntity("o2", CloudType.WEBDAV, "http://127.0.0.1:${server.localPort}/dav", "u", "p", "backup", "{}", true)
+            // On attempt 1, sleep up to 100ms per token deficit so writeTo stays open past the 200ms watchdog window;
+            // once stallTriggered fires, advance virtualNanos immediately so attempt 2 uploads at full speed.
+            val pacer = UploadPacer(
+                minRateLimitBytesPerSec = 128 * 1024L,
+                nanoClock = { virtualNanos.get() },
+                sleeper = { ms ->
+                    if (!stallTriggered.get()) {
+                        Thread.sleep(minOf(ms, 80L))
+                    }
+                    virtualNanos.addAndGet(ms * 1_000_000L)
+                },
+            )
+            repeat(5) { pacer.onRateLimitSignal(418) }
+
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = pacer,
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+                stallWatchdogFactory = { onTrip ->
+                    UploadStallWatchdog(
+                        windowMs = 200L,
+                        checkIntervalMs = 40L,
+                        minBytesPerSec = 50_000_000L, // high threshold in test so throttled writeTo trips in ~250ms
+                        onTrip = {
+                            stallTriggered.set(true)
+                            onTrip()
+                        },
+                    )
+                },
+            )
+            client.connectForTest(OkHttpClient())
+            val dir = "obj"
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(dir)
+
+            assertEquals(
+                WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO,
+                WebDavRetryPolicy(sleeper = {}).classify(UploadStallException("stalled")),
+            )
+
+            client.uploadNewFileStrict(
+                file,
+                dir,
+                SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+            )
+            assertTrue("Stall watchdog should have tripped on attempt 1", stallTriggered.get())
+            assertEquals("Attempt 2 should succeed after stall cancel", 2, putAttempts.get())
+        } finally {
+            server.close()
+            worker.join(2000)
+        }
+    }
+
+    private fun readLine(input: java.io.InputStream): String {
+        val buf = java.io.ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b < 0) break
+            if (b == '\n'.code) return buf.toString(Charsets.UTF_8.name()).trimEnd('\r')
+            buf.write(b)
+        }
+        return buf.toString(Charsets.UTF_8.name()).trimEnd('\r')
+    }
+}

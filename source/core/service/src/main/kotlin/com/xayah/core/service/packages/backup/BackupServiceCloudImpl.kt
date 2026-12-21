@@ -30,6 +30,7 @@ import com.xayah.core.service.util.PackagesBackupUtil
 import com.xayah.core.util.DateUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.PackageMaintenanceGate
+import com.xayah.core.util.PostProcessingUploadTracker
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -89,6 +90,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
             mRemotePath = mCloudEntity.remote
             mRemoteAppsDir = mPathUtil.getCloudRemoteAppsDir(mRemotePath)
             mRemoteConfigsDir = mPathUtil.getCloudRemoteConfigsDir(mRemotePath)
+            mHasAnyPackageMutation = false
             mTaskEntity.update(cloud = mCloudEntity.name, backupDir = mRemotePath)
             mPkgOnlyDir = mContext.readCloudPkgOnlyDir().first()
             if (mPkgOnlyDir) log { "Cloud pkg-only dir name is enabled, uploading with legacy (package name only) directory names." }
@@ -268,7 +270,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     override suspend fun allRemoteUnchanged(p: PackageEntity, unchanged: Set<DataType>): Boolean {
         val store = mClient as? SnapshotRemoteStore ?: return super.allRemoteUnchanged(p, unchanged)
         if (with(mPackagesBackupUtil) { p.getDataSelected(DataType.PACKAGE_APK) } && DataType.PACKAGE_APK !in unchanged) return false
-        return snapshots.allUnchanged(store, mRemotePath, p)
+        return snapshots.allUnchanged(store, mRemotePath, p, cloudName = mCloudEntity.name)
     }
 
     override suspend fun resolveMainBackupDir(existingMain: PackageEntity): String? {
@@ -311,6 +313,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     private data class PackageBackupBatch(
         val expectedHead: FileSnapshotChainUtil.SnapshotHead?,
         val pendingUpdates: MutableList<com.xayah.core.util.PendingHeadUpdate> = mutableListOf(),
+        val stagedCheckpointSlots: MutableList<String> = mutableListOf(),
         val tracker: com.xayah.core.util.PackageCrossTypeTracker,
     )
 
@@ -345,6 +348,11 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
                 log { "Batch head publish package=${p.packageName} user=${p.userId}: $progress" }
             }
             batch.tracker.markStagedAsCommitted()
+            // 仅在批次 head 原子发布成功后清理本次暂留的 R2 本地断点与分卷目录
+            runCatching { snapshots.cleanCheckpoints(batch.stagedCheckpointSlots) }.onFailure { err ->
+                log { "Failed to clean committed R2 checkpoints: ${err.message}" }
+            }
+            batch.stagedCheckpointSlots.clear()
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -372,8 +380,20 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         val batch = currentBackupBatch
         val store = mClient as? SnapshotRemoteStore
         if (store != null && type != DataType.PACKAGE_APK) {
-            val pending = snapshots.backup(store, mRemotePath, p, type, t, deferHeadPublish = batch != null)
+            val pending = snapshots.backup(
+                store = store,
+                remote = mRemotePath,
+                p = p,
+                type = type,
+                task = t,
+                deferHeadPublish = batch != null,
+                cloudName = mCloudEntity.name,
+                onCheckpointStaged = { slotKey -> batch?.stagedCheckpointSlots?.add(slotKey) },
+            )
             val state = t.get(type).state
+            if (state == OperationState.DONE) {
+                mHasAnyPackageMutation = true
+            }
             when {
                 state == OperationState.ERROR -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.FAILED, t.get(type).log)
                 state == OperationState.SKIP -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.SKIPPED)
@@ -418,6 +438,9 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         if (result.isSuccess && t.get(type).state != OperationState.SKIP) {
             mPackagesBackupUtil.upload(client = mClient, p = p, t = t, dataType = type, srcDir = dstDir, dstDir = remoteAppDir)
         }
+        if (t.get(type).state == OperationState.DONE) {
+            mHasAnyPackageMutation = true
+        }
         when (t.get(type).state) {
             OperationState.ERROR -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.FAILED, t.get(type).log)
             OperationState.SKIP -> batch?.tracker?.record(type.type, com.xayah.core.util.TypeCommitState.SKIPPED)
@@ -452,7 +475,46 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         return mCloudRepo.upload(client = mClient, src = path, dstDir = dir).isSuccess
     }
 
-    override suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {
+    private val mAuxUploadTracker by lazy {
+        PostProcessingUploadTracker(PostProcessingUploadTracker.defaultStateFile(mContext.filesDir))
+    }
+
+    private fun probeRemoteFileSizeForAux(remoteDir: String, fileName: String): Long? {
+        val store = mClient as? SnapshotRemoteStore
+        if (store != null) {
+            val entries = runCatching { store.listEntriesStrict(remoteDir) }.getOrNull() ?: return null
+            return entries.firstOrNull { !it.isDirectory && it.name == fileName }?.size
+        }
+        val remoteFile = "${remoteDir.trimEnd('/')}/$fileName"
+        return runCatching {
+            if (mClient.exists(remoteFile)) mClient.size(remoteFile) else null
+        }.getOrNull()
+    }
+
+    private suspend fun uploadAuxWithM4(
+        path: String,
+        dstDir: String,
+        entity: ProcessingInfoEntity,
+        markSkippedOnEntity: Boolean,
+    ) {
+        val file = File(path)
+        val decision = mAuxUploadTracker.evaluate(
+            localFile = file,
+            cloudName = mCloudEntity.name,
+            remotePath = mRemotePath,
+            remoteDir = dstDir,
+            taskSuccessCount = mTaskEntity.successCount,
+            taskFailureCount = mTaskEntity.failureCount,
+            taskHadAnyMutation = mHasAnyPackageMutation,
+            remoteSizeProbe = { probeRemoteFileSizeForAux(dstDir, file.name) },
+        )
+        if (!decision.shouldUpload) {
+            log { decision.reason }
+            if (markSkippedOnEntity) {
+                entity.update(state = OperationState.SKIP, progress = 1f, log = decision.reason, content = "")
+            }
+            return
+        }
         entity.update(state = OperationState.UPLOADING)
         var flag = true
         var progress = 0f
@@ -464,46 +526,34 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
                 }
             }
         }
-        mCloudRepo.upload(client = mClient, src = path, dstDir = mRemotePath, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
+        mCloudRepo.upload(client = mClient, src = path, dstDir = dstDir, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
+            if (isSuccess && decision.sha256 != null && decision.size > 0L) {
+                runCatching {
+                    mAuxUploadTracker.recordUploaded(
+                        cloudName = mCloudEntity.name,
+                        remotePath = mRemotePath,
+                        remoteDir = dstDir,
+                        fileName = file.name,
+                        sha256 = decision.sha256!!,
+                        size = decision.size,
+                    )
+                }
+            }
             entity.update(state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = if (isSuccess) null else outString, content = "100%")
         }
         flag = false
+    }
+
+    override suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {
+        uploadAuxWithM4(path = path, dstDir = mRemotePath, entity = entity, markSkippedOnEntity = true)
     }
 
     override suspend fun onIconsSaved(path: String, entity: ProcessingInfoEntity) {
-        entity.update(state = OperationState.UPLOADING)
-        var flag = true
-        var progress = 0f
-        with(CoroutineScope(coroutineContext)) {
-            launch {
-                while (flag) {
-                    entity.update(content = "${(progress * 100).toInt()}%")
-                    delay(500)
-                }
-            }
-        }
-        mCloudRepo.upload(client = mClient, src = path, dstDir = mRemoteConfigsDir, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
-            entity.update(state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = if (isSuccess) null else outString, content = "100%")
-        }
-        flag = false
+        uploadAuxWithM4(path = path, dstDir = mRemoteConfigsDir, entity = entity, markSkippedOnEntity = true)
     }
 
     override suspend fun onConfigsSaved(path: String, entity: ProcessingInfoEntity) {
-        entity.update(state = OperationState.UPLOADING)
-        var flag = true
-        var progress = 0f
-        with(CoroutineScope(coroutineContext)) {
-            launch {
-                while (flag) {
-                    entity.update(content = "${(progress * 100).toInt()}%")
-                    delay(500)
-                }
-            }
-        }
-        mCloudRepo.upload(client = mClient, src = path, dstDir = mRemoteConfigsDir, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
-            entity.update(state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = if (isSuccess) null else outString, content = "100%")
-        }
-        flag = false
+        uploadAuxWithM4(path = path, dstDir = mRemoteConfigsDir, entity = entity, markSkippedOnEntity = false)
     }
 
     override suspend fun clear() {
@@ -640,6 +690,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     private lateinit var mRemoteAppsDir: String
     private lateinit var mRemoteConfigsDir: String
     private var mPkgOnlyDir = false
+    private var mHasAnyPackageMutation = false
     private var maintenanceLease: AutoCloseable? = null
     private var maintenanceInitializationFailure: String? = null
     private val maintenanceStateLock = Any()

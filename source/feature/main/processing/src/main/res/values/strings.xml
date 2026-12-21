@@ -34,4 +34,16 @@
     <string name="system_data_summary_item">%1$s: %2$s</string>
     <string name="system_data_summary_count">%1$d of %2$d succeeded</string>
     <string name="system_data_summary_no_cloud">No cloud account configured — system data was not uploaded</string>
+
+    <!-- R2: Resumable cloud snapshot upload checkpoints -->
+    <string name="upload_checkpoint_banner_title">Unfinished cloud upload checkpoint</string>
+    <string name="upload_checkpoint_banner_desc">%1$d item(s) · %2$d/%3$d volumes uploaded · %4$s local staging</string>
+    <string name="upload_checkpoint_dialog_title">Unfinished upload checkpoint found</string>
+    <string name="upload_checkpoint_action_resume">Resume previous snapshot</string>
+    <string name="upload_checkpoint_action_resume_desc">Continue T0 (%1$s) from %2$d/%3$d uploaded volumes without re-packing</string>
+    <string name="upload_checkpoint_action_discard">Discard checkpoint &amp; re-scan</string>
+    <string name="upload_checkpoint_action_discard_desc">Delete %1$s local staging files and start a fresh backup</string>
+    <string name="upload_checkpoint_discard_clean">Discard &amp; clean</string>
+    <string name="upload_checkpoint_keep_for_resume">Keep for resume</string>
+    <string name="upload_checkpoint_item_detail">Snapshot T0: %1$s · %2$d/%3$d volumes · %4$s local</string>
 </resources>

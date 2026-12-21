@@ -23,11 +23,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringArrayResource
@@ -66,7 +68,9 @@ import com.xayah.core.model.CompressionType
 import com.xayah.core.model.CloudSplitSize
 import com.xayah.core.model.KillAppOption
 import com.xayah.core.model.MediaBackupStrategy
+import com.xayah.core.model.util.formatSize
 import com.xayah.core.model.util.indexOf
+import com.xayah.core.ui.component.Clickable
 import com.xayah.core.ui.component.InnerBottomSpacer
 import com.xayah.core.ui.component.LocalSlotScope
 import com.xayah.core.ui.component.Selectable
@@ -75,9 +79,13 @@ import com.xayah.core.ui.component.Switchable
 import com.xayah.core.ui.component.select
 import com.xayah.core.ui.model.DialogRadioItem
 import com.xayah.core.ui.token.SizeTokens
+import com.xayah.core.util.DateUtil
+import com.xayah.core.util.SnapshotCheckpointStore
 import com.xayah.feature.main.settings.R
 import com.xayah.feature.main.settings.SettingsScaffold
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import androidx.compose.ui.text.font.FontWeight
 import com.xayah.core.ui.theme.ThemedColorSchemeKeyTokens
@@ -246,6 +254,71 @@ fun PageBackupSettings() {
                     )
                     if (state.isConfirm) {
                         context.saveCloudUploadPartIntervalSec(intervalDialogItems[selectedIndex].enum!!)
+                    }
+                }
+
+                // R2：查看并一键放弃清理本地 filesDir 保留的未完成上传断点与暂存分卷
+                var checkpoints by remember { mutableStateOf<List<SnapshotCheckpointStore.Summary>>(emptyList()) }
+                suspend fun reloadCheckpoints() {
+                    checkpoints = withContext(Dispatchers.IO) {
+                        val store = SnapshotCheckpointStore(SnapshotCheckpointStore.defaultRootDir(context.filesDir))
+                        runCatching { store.purgeExpired() }
+                        runCatching { store.listAll() }.getOrDefault(emptyList())
+                    }
+                }
+                LaunchedEffect(Unit) { reloadCheckpoints() }
+                val checkpointSummaryText = if (checkpoints.isEmpty()) {
+                    stringResource(id = R.string.upload_checkpoints_empty)
+                } else {
+                    val totalSize = checkpoints.sumOf { it.localDiskBytes }.toDouble().formatSize()
+                    stringResource(id = R.string.upload_checkpoints_summary, checkpoints.size, totalSize)
+                }
+                Clickable(
+                    title = stringResource(id = R.string.upload_checkpoints_title),
+                    value = "${stringResource(id = R.string.upload_checkpoints_desc)}\n$checkpointSummaryText",
+                ) {
+                    scope.launch {
+                        reloadCheckpoints()
+                        if (checkpoints.isEmpty()) {
+                            dialogState.open(
+                                initialState = Unit,
+                                title = context.getString(R.string.upload_checkpoints_title),
+                                confirmText = context.getString(R.string.got_it),
+                                dismissText = context.getString(R.string.cancel),
+                            ) { _ ->
+                                Text(text = context.getString(R.string.upload_checkpoints_dialog_empty))
+                            }
+                        } else {
+                            val listText = checkpoints.joinToString("\n\n") { cp ->
+                                val t0 = DateUtil.formatTimestamp(cp.createdAt, "yyyy-MM-dd HH:mm")
+                                val sz = cp.localDiskBytes.toDouble().formatSize()
+                                context.getString(
+                                    R.string.upload_checkpoints_item_line,
+                                    cp.packageName,
+                                    cp.userId,
+                                    cp.dataType,
+                                    t0,
+                                    cp.uploadedPartsCount,
+                                    cp.totalPartsCount,
+                                    sz,
+                                )
+                            }
+                            val (state, _) = dialogState.open(
+                                initialState = Unit,
+                                title = context.getString(R.string.upload_checkpoints_title),
+                                confirmText = context.getString(R.string.upload_checkpoints_discard_all),
+                                dismissText = context.getString(R.string.cancel),
+                            ) { _ ->
+                                Text(text = listText)
+                            }
+                            if (state.isConfirm) {
+                                withContext(Dispatchers.IO) {
+                                    val store = SnapshotCheckpointStore(SnapshotCheckpointStore.defaultRootDir(context.filesDir))
+                                    store.deleteAll()
+                                }
+                                reloadCheckpoints()
+                            }
+                        }
                     }
                 }
 

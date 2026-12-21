@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Button
@@ -46,6 +47,7 @@ import com.xayah.core.datastore.KeyBackupConfigs
 import com.xayah.core.model.OpType
 import com.xayah.core.model.StorageMode
 import com.xayah.core.model.Target
+import com.xayah.core.model.util.formatSize
 import com.xayah.core.ui.component.CheckBox
 import com.xayah.core.ui.component.Clickable
 import com.xayah.core.ui.component.LocalSlotScope
@@ -58,10 +60,12 @@ import com.xayah.core.ui.component.paddingTop
 import com.xayah.core.ui.component.paddingVertical
 import com.xayah.core.ui.component.select
 import com.xayah.core.ui.material3.CircularProgressIndicator
+import com.xayah.core.ui.model.DialogRadioItem
 import com.xayah.core.ui.route.MainRoutes
 import com.xayah.core.ui.token.SizeTokens
 import com.xayah.core.ui.util.LocalNavController
 import com.xayah.core.ui.util.icon
+import com.xayah.core.util.DateUtil
 import com.xayah.core.util.ifEmptyEncodeURLWithSpace
 import com.xayah.core.util.navigateSingle
 import com.xayah.feature.main.processing.FinishSetup
@@ -89,6 +93,8 @@ fun PagePackagesBackupProcessingSetup(localNavController: NavHostController, vie
     val packagesSize by viewModel.packagesSize.collectAsStateWithLifecycle()
     val filesSize by viewModel.filesSize.collectAsStateWithLifecycle()
     val isUpdating by viewModel.isUpdating.collectAsStateWithLifecycle()
+    val pendingCheckpoints by viewModel.pendingCheckpoints.collectAsStateWithLifecycle()
+    val setupDialogState = LocalSlotScope.current!!.dialogSlot
 
     LaunchedEffect(null) {
         viewModel.emitIntentOnIO(UpdateApps)
@@ -110,7 +116,48 @@ fun PagePackagesBackupProcessingSetup(localNavController: NavHostController, vie
                     // 「处理中」（正在计算各应用/文件大小）时禁用继续，避免大小没算完就进备份流程
                     enabled = isUpdating.not() && (uiState.storageType == StorageMode.Local || (uiState.cloudEntity != null && isTesting.not())),
                     onClick = {
-                        viewModel.emitIntentOnIO(FinishSetup(navController = localNavController, mainNavController = navController))
+                        if (uiState.storageType == StorageMode.Cloud && pendingCheckpoints.isNotEmpty()) {
+                            val totalUploaded = pendingCheckpoints.sumOf { it.uploadedPartsCount }
+                            val totalParts = pendingCheckpoints.sumOf { it.totalPartsCount }
+                            val totalDisk = pendingCheckpoints.sumOf { it.localDiskBytes }.toDouble().formatSize()
+                            val oldestTime = DateUtil.formatTimestamp(
+                                pendingCheckpoints.minOf { it.createdAt },
+                                "yyyy-MM-dd HH:mm",
+                            )
+                            val options = listOf(
+                                DialogRadioItem(
+                                    enum = true,
+                                    title = context.getString(R.string.upload_checkpoint_action_resume),
+                                    desc = context.getString(
+                                        R.string.upload_checkpoint_action_resume_desc,
+                                        oldestTime,
+                                        totalUploaded,
+                                        totalParts,
+                                    ),
+                                ),
+                                DialogRadioItem(
+                                    enum = false,
+                                    title = context.getString(R.string.upload_checkpoint_action_discard),
+                                    desc = context.getString(R.string.upload_checkpoint_action_discard_desc, totalDisk),
+                                ),
+                            )
+                            viewModel.launchOnIO {
+                                val (state, selectedIdx) = setupDialogState.select(
+                                    title = context.getString(R.string.upload_checkpoint_dialog_title),
+                                    defIndex = 0,
+                                    items = options,
+                                )
+                                if (state.isConfirm) {
+                                    val resume = options[selectedIdx].enum == true
+                                    if (!resume) {
+                                        viewModel.discardPendingCheckpoints(pendingCheckpoints)
+                                    }
+                                    viewModel.emitIntentOnIO(FinishSetup(navController = localNavController, mainNavController = navController))
+                                }
+                            }
+                        } else {
+                            viewModel.emitIntentOnIO(FinishSetup(navController = localNavController, mainNavController = navController))
+                        }
                     }) {
                     Text(text = stringResource(id = R.string._continue))
                 }
@@ -174,6 +221,50 @@ fun PagePackagesBackupProcessingSetup(localNavController: NavHostController, vie
                                 if (state.isConfirm) {
                                     currentIndex = selectedIndex
                                 }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(uiState.storageType == StorageMode.Cloud && pendingCheckpoints.isNotEmpty()) {
+                    val totalUploaded = pendingCheckpoints.sumOf { it.uploadedPartsCount }
+                    val totalParts = pendingCheckpoints.sumOf { it.totalPartsCount }
+                    val totalDisk = pendingCheckpoints.sumOf { it.localDiskBytes }.toDouble().formatSize()
+                    Clickable(
+                        title = stringResource(id = R.string.upload_checkpoint_banner_title),
+                        value = stringResource(
+                            id = R.string.upload_checkpoint_banner_desc,
+                            pendingCheckpoints.size,
+                            totalUploaded,
+                            totalParts,
+                            totalDisk,
+                        ),
+                        leadingIcon = Icons.Rounded.History,
+                        trailingIcon = Icons.Rounded.KeyboardArrowRight,
+                    ) {
+                        val details = pendingCheckpoints.joinToString("\n\n") { cp ->
+                            val t0 = DateUtil.formatTimestamp(cp.createdAt, "yyyy-MM-dd HH:mm")
+                            val size = cp.localDiskBytes.toDouble().formatSize()
+                            "${cp.packageName} (u${cp.userId} · ${cp.dataType})\n" +
+                                context.getString(
+                                    R.string.upload_checkpoint_item_detail,
+                                    t0,
+                                    cp.uploadedPartsCount,
+                                    cp.totalPartsCount,
+                                    size,
+                                )
+                        }
+                        viewModel.launchOnIO {
+                            val (state, _) = setupDialogState.open(
+                                initialState = Unit,
+                                title = context.getString(R.string.upload_checkpoint_banner_title),
+                                confirmText = context.getString(R.string.upload_checkpoint_discard_clean),
+                                dismissText = context.getString(R.string.upload_checkpoint_keep_for_resume),
+                            ) { _ ->
+                                Text(text = details)
+                            }
+                            if (state.isConfirm) {
+                                viewModel.discardPendingCheckpoints(pendingCheckpoints)
                             }
                         }
                     }

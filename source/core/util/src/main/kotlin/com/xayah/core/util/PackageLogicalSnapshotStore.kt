@@ -1,5 +1,6 @@
 package com.xayah.core.util
 
+import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -75,7 +76,9 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
     /** Preserve every old representation. Publish only after all new metadata has been read back. */
     fun commitAdvance(
         build: Logical.Build, uploads: Map<String, SnapshotCommitCoordinator.UploadObject>, expectedHead: Chain.SnapshotHead,
-        previous: Logical.Manifest, publishHead: Boolean = true, onProgress: (String) -> Unit = {},
+        previous: Logical.Manifest, publishHead: Boolean = true,
+        resumeGrant: SnapshotCommitCoordinator.ResumeGrant? = null,
+        onProgress: (String) -> Unit = {},
     ): Chain.SnapshotHead {
         val manifest = build.manifest
         Logical.validate(manifest)
@@ -118,8 +121,12 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
                 val upload = uploads.getValue(obj.objectId)
                 if (upload.`object` != obj) throw SnapshotStoreException("Upload definition mismatch: ${obj.objectId}")
                 val existing = store.listEntriesStrict(legacy.objectDir(obj.objectId))
-                if (existing == null) legacy.uploadObject(obj, upload, onProgress)
-                else {
+                if (existing == null) {
+                    val grant = resumeGrant?.takeIf { it.objectId == obj.objectId }
+                    legacy.uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = grant, onProgress = onProgress)
+                } else if (resumeGrant != null && resumeGrant.objectId == obj.objectId) {
+                    legacy.uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
+                } else {
                     // A completed upload from this exact retry may be reused; a partial object aborts.
                     legacy.verifyLayout(obj)
                     val sidecar = store.readTextStrict("${legacy.objectDir(obj.objectId)}/${obj.archiveName}.md5")
@@ -213,6 +220,118 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
                 throw failure
             }
             onProgress("Committed logical snapshot ${manifest.snapshotId} representation=${manifest.representationId}")
+            newHead
+        }
+    }
+
+    /**
+     * R2 跨次断点续传（v2 logical advance）：沿用 T0 已打包分卷、已序列化 representation 与 catalog，
+     * 校验远端 head 未变后跳过已传卷并原子发布新 head。
+     */
+    fun commitAdvanceFromCheckpoint(
+        record: SnapshotCheckpointStore.Record,
+        upload: SnapshotCommitCoordinator.UploadObject,
+        representationFile: File,
+        catalogFile: File?,
+        resumeGrant: SnapshotCommitCoordinator.ResumeGrant,
+        publishHead: Boolean = true,
+        onProgress: (String) -> Unit = {},
+    ): Chain.SnapshotHead {
+        require(record.mode == SnapshotCheckpointStore.MODE_V2) {
+            "Expected v2 checkpoint mode, actual=${record.mode}"
+        }
+        val repId = requireNotNull(record.representationId) { "Missing v2 representationId in checkpoint" }
+        val checksumText = requireNotNull(record.manifestChecksumText) { "Missing v2 checksumText in checkpoint" }
+        val expectedHeadId = requireNotNull(record.expectedHeadId) { "Missing v2 expectedHeadId in checkpoint" }
+        val expectedRepId = requireNotNull(record.expectedRepresentationId) { "Missing v2 expectedRepresentationId in checkpoint" }
+
+        val atStart = legacy.readHead()
+        if (atStart?.snapshots?.get(record.dataType) == record.snapshotId &&
+            atStart.representations[record.dataType] == repId
+        ) {
+            onProgress("Resume v2: representation $repId already published in head (idempotent)")
+            return atStart
+        }
+        if (atStart == null ||
+            atStart.snapshots[record.dataType] != expectedHeadId ||
+            atStart.representations[record.dataType] != expectedRepId
+        ) {
+            throw CheckpointHeadMismatchException(
+                "Remote head changed since v2 checkpoint created: actual=${atStart?.snapshots?.get(record.dataType)}/${atStart?.representations?.get(record.dataType)} expected=$expectedHeadId/$expectedRepId"
+            )
+        }
+        val newHead = atStart.copy(
+            schemaVersion = 2,
+            snapshots = atStart.snapshots + (record.dataType to record.snapshotId),
+            representations = atStart.representations + (record.dataType to repId),
+        )
+
+        val obj = record.`object`
+        val existing = store.listEntriesStrict(legacy.objectDir(obj.objectId))
+        legacy.uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
+        legacy.verifyLayout(obj)
+
+        val catalogRef = record.catalogRef
+        if (catalogRef != null) {
+            val catFile = requireNotNull(catalogFile?.takeIf { it.isFile }) { "Missing local v2 catalog spool" }
+            val catPath = catalogPath(catalogRef)
+            if (!store.existsStrict(catPath)) {
+                store.writeNewBytesStreamStrict(catPath, "application/json; charset=utf-8") { out ->
+                    catFile.inputStream().use { it.copyTo(out) }
+                }
+            }
+            if (readCatalog(catalogRef) == null) {
+                throw SnapshotStoreException("Resumed v2 member catalog read-back failed: $catPath")
+            }
+            onProgress("Resume v2: verified catalog ${catalogRef.path} bytes=${catalogRef.size}")
+        }
+
+        val repPath = representationPath(repId)
+        if (!store.existsStrict(repPath)) {
+            store.writeNewBytesStreamStrict(repPath, "application/json; charset=utf-8") { out ->
+                representationFile.inputStream().use { it.copyTo(out) }
+            }
+        }
+        val cksumPath = checksumPath(repId)
+        if (store.existsStrict(cksumPath)) {
+            if (store.readTextStrict(cksumPath) != checksumText) {
+                throw SnapshotStoreException("Immutable representation checksum already differs: $cksumPath")
+            }
+        } else {
+            store.writeNewTextStrict(cksumPath, checksumText)
+        }
+        val verifiedManifest = readRepresentation(repId)
+            ?: throw SnapshotStoreException("Resumed v2 representation read-back failed: $repPath")
+        verifyBackupMetadata(verifiedManifest)
+        onProgress("Resume v2: verified representation $repId")
+
+        return synchronized(SnapshotCommitCoordinator.lockFor(baseDir)) {
+            if (legacy.readHead() != atStart) {
+                throw CheckpointHeadMismatchException("Snapshot head changed before v2 resumed publication")
+            }
+            if (!publishHead) {
+                onProgress("Staged resumed logical snapshot ${record.snapshotId} representation=$repId for batch head publication")
+                return@synchronized newHead
+            }
+            try {
+                store.replaceTextIfMatchStrict(
+                    legacy.headPath(),
+                    Chain.serializeHead(atStart),
+                    Chain.serializeHead(newHead),
+                )
+                if (legacy.readHead() != newHead) throw SnapshotStoreException("Logical head read-back mismatch")
+                verifyBackupMetadata(verifiedManifest)
+            } catch (failure: Exception) {
+                try {
+                    legacy.rollbackHeadIfSafe(newHead, atStart, onProgress)
+                    onProgress("Rolled back logical head after ${failure.message}")
+                } catch (rollback: Exception) {
+                    failure.addSuppressed(rollback)
+                    onProgress("Head rollback failed: ${rollback.message}; old representations remain available")
+                }
+                throw failure
+            }
+            onProgress("Committed resumed logical snapshot ${record.snapshotId} representation=$repId")
             newHead
         }
     }

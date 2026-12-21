@@ -215,6 +215,7 @@ class WebDavRetryPolicy(
                 it is CancellationException ||
                     it is InterruptedException ||
                     it is ClosedByInterruptException ||
+                    it is WebDavCircuitOpenException ||
                     it is SSLHandshakeException ||
                     it is SSLPeerUnverifiedException ||
                     it is SecurityException ||

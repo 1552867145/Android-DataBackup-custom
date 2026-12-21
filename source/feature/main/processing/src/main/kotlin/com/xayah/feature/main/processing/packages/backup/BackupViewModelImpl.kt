@@ -11,6 +11,7 @@ import com.xayah.core.data.repository.TaskRepository
 import com.xayah.core.datastore.saveCloudActivatedAccountName
 import com.xayah.core.model.OpType
 import com.xayah.core.model.StorageMode
+import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.util.formatSize
 import com.xayah.core.network.client.getCloud
@@ -24,6 +25,7 @@ import com.xayah.core.ui.model.DialogRadioItem
 import com.xayah.core.ui.route.MainRoutes
 import com.xayah.core.ui.viewmodel.IndexUiEffect
 import com.xayah.core.util.LogUtil
+import com.xayah.core.util.SnapshotCheckpointStore
 import com.xayah.core.util.navigateSingle
 import com.xayah.core.util.ifEmptyEncodeURLWithSpace
 import com.xayah.core.util.maybePopBackAndNavigateSingle
@@ -53,7 +55,7 @@ import javax.inject.Inject
 class BackupViewModelImpl @Inject constructor(
     @ApplicationContext private val mContext: Context,
     savedStateHandle: SavedStateHandle,
-    mRootService: RemoteRootService,
+    private val mRoot: RemoteRootService,
     mTaskRepo: TaskRepository,
     private val mPkgRepo: PackageRepository,
     private val mCloudRepo: CloudRepository,
@@ -62,7 +64,7 @@ class BackupViewModelImpl @Inject constructor(
     private val mSystemData: SystemDataCoordinator,
     mLocalService: ProcessingServiceProxyLocalImpl,
     mCloudService: ProcessingServiceProxyCloudImpl,
-) : AbstractPackagesProcessingViewModel(mContext, mRootService, mTaskRepo, mLocalService, mCloudService) {
+) : AbstractPackagesProcessingViewModel(mContext, mRoot, mTaskRepo, mLocalService, mCloudService) {
 
     /** 一键备份流程：应用备份完成后自动接续文件备份（由路由参数传入） */
     val chainFileBackup: Boolean = savedStateHandle.get<Boolean>(MainRoutes.ARG_CHAIN_FILE_BACKUP) ?: false
@@ -91,6 +93,44 @@ class BackupViewModelImpl @Inject constructor(
     /** 勾选弹窗点「取消」时还原到打开前的快照。 */
     fun restoreSystemDataSelection(items: Set<SystemDataItem>) = mSystemData.setSelectedItems(items)
 
+    private fun checkpointStore(): SnapshotCheckpointStore =
+        SnapshotCheckpointStore(SnapshotCheckpointStore.defaultRootDir(mContext.filesDir))
+
+    /** 刷新当前所选云账号 + 已选应用命中的 R2 未完成上传断点列表。 */
+    fun refreshPendingCheckpoints(
+        cloud: CloudEntity? = uiState.value.cloudEntity,
+        pkgs: List<PackageEntity> = _packages.value,
+    ) {
+        if (cloud == null) {
+            _pendingCheckpoints.value = emptyList()
+            return
+        }
+        val store = checkpointStore()
+        runCatching { store.purgeExpired() }
+        val allForCloud = runCatching { store.listForCloud(cloud.name, cloud.remote) }.getOrDefault(emptyList())
+        val selectedKeys = pkgs.map { it.packageName to it.userId }.toSet()
+        _pendingCheckpoints.value = if (selectedKeys.isEmpty()) {
+            allForCloud
+        } else {
+            allForCloud.filter { (it.packageName to it.userId) in selectedKeys }
+        }
+    }
+
+    /** 放弃并清理本地 R2 断点与保留的暂存分卷（释放 filesDir 空间）。 */
+    suspend fun discardPendingCheckpoints(
+        slots: List<SnapshotCheckpointStore.Summary> = _pendingCheckpoints.value,
+    ): Int {
+        val store = checkpointStore()
+        var removed = 0
+        slots.forEach { slot ->
+            val ok = store.deleteSlot(slot.slotKey) ||
+                runCatching { mRoot.deletePathStrict(store.slotDir(slot.slotKey).path) }.getOrDefault(false)
+            if (ok) removed++
+        }
+        refreshPendingCheckpoints()
+        return removed
+    }
+
     /**
      * 上次扫描时的勾选签名（已激活 id 集合）。引导页的 UpdateApps 由 LaunchedEffect(null) 驱动，
      * 而「点进应用/文件列表微调勾选 → 返回」会让引导页重新进入组合、再次触发 —— 只要勾选没变，
@@ -109,7 +149,10 @@ class BackupViewModelImpl @Inject constructor(
                 val appSignature = packages.map { it.id }.toSet()
                 val fileSignature = files.map { it.id }.toSet()
                 // 勾选集合未变：沿用上次算好的值，直接返回（界面无 loading、无重复 root 遍历）
-                if (appSignature == lastAppSignature && fileSignature == lastFileSignature) return
+                if (appSignature == lastAppSignature && fileSignature == lastFileSignature) {
+                    refreshPendingCheckpoints(pkgs = packages)
+                    return
+                }
                 lastAppSignature = appSignature
                 lastFileSignature = fileSignature
 
@@ -152,11 +195,14 @@ class BackupViewModelImpl @Inject constructor(
                             "apps=${packages.size} appComputed=$appComputed files=${files.size} fileComputed=$fileComputed elapsed=${System.currentTimeMillis() - startAt}ms"
                 }
                 _isUpdating.value = false
+                refreshPendingCheckpoints(pkgs = packages)
             }
 
             is SetCloudEntity -> {
                 mContext.saveCloudActivatedAccountName(intent.name)
-                emitState(state.copy(cloudEntity = mCloudRepo.queryByName(intent.name)))
+                val entity = mCloudRepo.queryByName(intent.name)
+                emitState(state.copy(cloudEntity = entity))
+                refreshPendingCheckpoints(cloud = entity)
             }
 
             is FinishSetup -> {
@@ -243,6 +289,7 @@ class BackupViewModelImpl @Inject constructor(
     private val _packages: MutableStateFlow<List<PackageEntity>> = MutableStateFlow(listOf())
     private val _packagesSize: MutableStateFlow<String> = MutableStateFlow("")
     private val _filesSize: MutableStateFlow<String> = MutableStateFlow("")
+    private val _pendingCheckpoints: MutableStateFlow<List<SnapshotCheckpointStore.Summary>> = MutableStateFlow(emptyList())
 
     val accounts: StateFlow<List<DialogRadioItem<Any>>> = _accounts.stateInScope(listOf())
     val isTesting: StateFlow<Boolean> = _isTesting.stateInScope(false)
@@ -250,4 +297,5 @@ class BackupViewModelImpl @Inject constructor(
     val packages: StateFlow<List<PackageEntity>> = _packages.stateInScope(listOf())
     val packagesSize: StateFlow<String> = _packagesSize.stateInScope("")
     val filesSize: StateFlow<String> = _filesSize.stateInScope("")
+    val pendingCheckpoints: StateFlow<List<SnapshotCheckpointStore.Summary>> = _pendingCheckpoints.stateInScope(emptyList())
 }
