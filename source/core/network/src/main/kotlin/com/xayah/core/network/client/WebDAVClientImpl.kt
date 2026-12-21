@@ -1354,6 +1354,19 @@ class WebDAVClientImpl internal constructor(
 
                 if (decision.category == WebDavRetryPolicy.RetryCategory.RATE_LIMITED) {
                     if (!decision.shouldRetry) {
+                        if (ownershipConfirmed) {
+                            runCatching {
+                                val remoteSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                                if (remoteSize != null) {
+                                    deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
+                                }
+                            }.onFailure { cleanupError ->
+                                log {
+                                    "PUT rate-limit exhausted cleanup failed path=$remotePath " +
+                                        "attempt=$attempt: ${cleanupError.message}"
+                                }
+                            }
+                        }
                         log {
                             "PUT rate-limit retries exhausted path=$remotePath attempt=$attempt " +
                                 "code=${decision.statusCode} written=$written/$expectedSize"
@@ -1475,8 +1488,15 @@ class WebDAVClientImpl internal constructor(
                                 }
                             }
                             // 若收到显式 5xx 但远端落了同尺寸文件且我们拥有独占归属，保守删掉重传避免半坏内容
-                            if (e is WebDavHttpException && ownershipConfirmed && decision.shouldRetry) {
+                            if (e is WebDavHttpException && ownershipConfirmed) {
                                 deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
+                                if (!decision.shouldRetry) {
+                                    log {
+                                        "PUT server-error retries exhausted after full-size cleanup path=$remotePath attempt=$attempt " +
+                                            "code=${decision.statusCode} written=$written/$expectedSize probeResult=cleaned_full"
+                                    }
+                                    throw e
+                                }
                                 val msg = "PUT server-error full-size cleanup retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
                                     "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
                                     "backoffMs=${if (circuitTripped) 0L else decision.delayMs} probeResult=cleaned_full"

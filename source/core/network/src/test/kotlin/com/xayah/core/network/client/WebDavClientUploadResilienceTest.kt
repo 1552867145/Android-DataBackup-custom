@@ -452,6 +452,44 @@ class WebDavClientUploadResilienceTest {
             client.uploadNewFileStrict(part7, dir, unownedOpts)
         }
         assertEquals("Unowned full-size after 418 must suffer ZERO deletion", 0, backend.requests.count { it.method == "DELETE" })
+
+        // Case 7: HTTP 418 after full-size persist on EVERY attempt (retries exhausted):
+        //  - With ownership proof: cleans owned full-size file even on final exhausted attempt so no orphan blocks future backups!
+        val part8 = tempFile("part.aah", "exhausted-418-full-body")
+        backend.requests.clear()
+        backend.customHandler = { rec, body ->
+            if (rec.method == "PUT" && rec.path == "$dir/part.aah") {
+                backend.files[rec.path] = body
+                backend.response(Request.Builder().url("http://127.0.0.1:5244/dav/${rec.path}").build(), 418, "WAF exhausted")
+            } else null
+        }
+        assertThrows(WebDavHttpException::class.java) {
+            client.uploadNewFileStrict(part8, dir, ownedOpts)
+        }
+        assertTrue(
+            "Exhausted 418 with ownership proof must clean up owned full-size file",
+            backend.files["$dir/part.aah"] == null,
+        )
+        assertTrue(backend.requests.count { it.method == "DELETE" && it.path == "$dir/part.aah" } >= 1)
+
+        // Case 8: HTTP 500 after full-size persist on EVERY attempt (retries exhausted):
+        //  - With ownership proof: cleans owned full-size file even on final exhausted attempt!
+        val part9 = tempFile("part.aai", "exhausted-500-full-body")
+        backend.requests.clear()
+        backend.customHandler = { rec, body ->
+            if (rec.method == "PUT" && rec.path == "$dir/part.aai") {
+                backend.files[rec.path] = body
+                backend.response(Request.Builder().url("http://127.0.0.1:5244/dav/${rec.path}").build(), 500, "Server Error exhausted")
+            } else null
+        }
+        assertThrows(WebDavHttpException::class.java) {
+            client.uploadNewFileStrict(part9, dir, ownedOpts)
+        }
+        assertTrue(
+            "Exhausted 500 with ownership proof must clean up owned full-size file",
+            backend.files["$dir/part.aai"] == null,
+        )
+        assertTrue(backend.requests.count { it.method == "DELETE" && it.path == "$dir/part.aai" } >= 1)
     }
 
     @Test
