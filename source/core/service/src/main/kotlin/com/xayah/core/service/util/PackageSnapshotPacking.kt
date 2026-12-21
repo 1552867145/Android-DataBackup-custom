@@ -8,6 +8,8 @@ import com.xayah.core.util.SnapshotTar
 import com.xayah.core.util.SplitUtil
 import com.xayah.core.util.SymbolUtil.shellQuote
 import com.xayah.core.util.command.BaseUtil
+import com.xayah.core.util.command.SELinux
+import com.xayah.core.util.model.ShellResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -113,20 +115,14 @@ object PackageSnapshotPacking {
             "Snapshot tar failed $description object=$objectId source=$source archive=${archive.path} " +
                 "exit=${result.code} output=${result.outString.take(2000)}"))
 
-        val partPaths = if (splitThreshold > 0L) {
-            val rawParts = SplitUtil.listParts(archive.path)
-            if (rawParts.size == 1 && !SplitUtil.shouldSplit(File(rawParts[0]).length(), splitThreshold)) {
-                val single = File(rawParts[0])
-                check(single.renameTo(archive)) {
-                    "Failed to rename single split part ${single.path} to ${archive.path}"
-                }
-                listOf(archive.path)
-            } else {
-                rawParts
-            }
-        } else {
-            listOf(archive.path)
-        }
+        val partPaths = finalizePackedParts(
+            directory = directory,
+            archive = archive,
+            splitThreshold = splitThreshold,
+            description = description,
+            objectId = objectId,
+            source = source,
+        )
         val partFiles = partPaths.map { File(it) }
 
         val members = object : AbstractList<SnapshotTar.Member>() {
@@ -155,6 +151,56 @@ object PackageSnapshotPacking {
             Chain.SnapshotObject(objectId, archive.name, plan.md5, plan.totalSize, plan.parts),
             plan.partFiles.associateBy { it.name }, plan.sidecarText, preverifiedMd5 = true,
         ))
+    }
+
+    /**
+     * 收敛 root shell 产出的归档/分卷归属、权限（0600）与 SELinux 上下文到应用自身，
+     * 再在单卷未超阈值时零拷贝回正为完整归档名。
+     *
+     * 必须在 [File.renameTo] 与 [verifyPartsAndDigest]（`part.inputStream()`）之前完成：
+     * 真机 KernelSU 等环境下 root shell 会继承应用 Zygote 的 `umask 0077`（产出 `root 0600`）
+     * 且运行在无 MCS 类别的 `u:r:su:s0` 域，导致 app 进程 `open(O_RDONLY)` 报 `EACCES`。
+     */
+    internal suspend fun finalizePackedParts(
+        directory: File,
+        archive: File,
+        splitThreshold: Long,
+        description: String,
+        objectId: String,
+        source: String,
+        adoptFiles: suspend (File, List<String>) -> ShellResult = { dir, paths ->
+            SELinux.adoptAppPrivateFiles(referenceDir = dir, files = paths.map(::File))
+        },
+    ): List<String> {
+        val rawParts = if (splitThreshold > 0L) {
+            SplitUtil.listParts(archive.path)
+        } else {
+            listOf(archive.path)
+        }
+        if (rawParts.isEmpty()) {
+            throw IOException(
+                "Snapshot pack produced no archive parts $description object=$objectId source=$source archive=${archive.path}"
+            )
+        }
+        val adoptResult = adoptFiles(directory, rawParts)
+        if (!adoptResult.isSuccess) {
+            throw IOException(
+                "Snapshot archive permission convergence failed $description object=$objectId source=$source archive=${archive.path} " +
+                    "parts=${rawParts.size} exit=${adoptResult.code} output=${adoptResult.outString.take(2000)}"
+            )
+        }
+        return if (splitThreshold > 0L &&
+            rawParts.size == 1 &&
+            !SplitUtil.shouldSplit(File(rawParts[0]).length(), splitThreshold)
+        ) {
+            val single = File(rawParts[0])
+            check(single.renameTo(archive)) {
+                "Failed to rename single split part ${single.path} to ${archive.path}"
+            }
+            listOf(archive.path)
+        } else {
+            rawParts
+        }
     }
 
     /**

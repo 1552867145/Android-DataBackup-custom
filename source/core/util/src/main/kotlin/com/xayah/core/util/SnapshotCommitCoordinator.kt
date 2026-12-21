@@ -419,6 +419,7 @@ class SnapshotCommitCoordinator(
             }
             onProgress("Reused identical committed manifest ${manifest.snapshotId}")
         } else {
+            onProgress("Compressing and uploading manifest ${manifest.snapshotId} entries=${manifest.entries.size}")
             store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
                 ManifestCompression.writeCompressedUtf8(out) { FileSnapshotChainUtil.writeManifest(manifest, it) }
             }

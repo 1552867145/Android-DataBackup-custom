@@ -341,14 +341,16 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         }
         return try {
             val root = FileSnapshotChainUtil.packagesRoot(mRemotePath, p.packageName, p.userId)
-            SnapshotCommitCoordinator(store, root).publishBatchHead(batch.expectedHead, batch.pendingUpdates)
+            SnapshotCommitCoordinator(store, root).publishBatchHead(batch.expectedHead, batch.pendingUpdates) { progress ->
+                log { "Batch head publish package=${p.packageName} user=${p.userId}: $progress" }
+            }
             batch.tracker.markStagedAsCommitted()
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: Exception) {
+        } catch (failure: Throwable) {
             batch.tracker.markStagedAsUncommitted()
-            val summary = "${batch.tracker.formatSummary()}\nBatch head publish failed: ${failure.message}"
+            val summary = "${batch.tracker.formatSummary()}\nBatch head publish failed: ${failure.message}\n${failure.stackTraceToString()}"
             log { summary }
             t.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = "${t.userInfo.log}\n$summary".trim())
             false

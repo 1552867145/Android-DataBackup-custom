@@ -80,11 +80,15 @@ object LogUtil {
         Log.e("LogUtil", "logHeader failed", it)
     }
 
-    private fun appendLine(msg: String) = runCatching {
-        val bytes = (msg + LF).toByteArray()
-        val pos = logFile.channel.size()
-        val buffer = logFile.channel.map(FileChannel.MapMode.READ_WRITE, pos, bytes.size.toLong())
-        buffer.put(bytes)
+    private val logLock = Any()
+
+    private fun appendLine(msg: String) = synchronized(logLock) {
+        runCatching {
+            val bytes = (msg + LF).toByteArray()
+            val pos = logFile.channel.size()
+            val buffer = logFile.channel.map(FileChannel.MapMode.READ_WRITE, pos, bytes.size.toLong())
+            buffer.put(bytes)
+        }
     }
 
     private fun appendWithTimestamp(tag: String, msg: String) = run {

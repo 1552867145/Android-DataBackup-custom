@@ -446,7 +446,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     pkg.update(state = if (pkg.isSuccess) OperationState.DONE else OperationState.ERROR)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (failure: Exception) {
+                } catch (failure: Throwable) {
                     val message = "Backup process guard/package operation failed: package=${pkg.packageEntity.packageName} user=${pkg.packageEntity.userId}\n${failure.stackTraceToString()}"
                     log { message }
                     pkg.update(dataType = DataType.PACKAGE_USER, state = OperationState.ERROR, log = message)

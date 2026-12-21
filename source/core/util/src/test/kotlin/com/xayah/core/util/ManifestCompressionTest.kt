@@ -95,4 +95,15 @@ class ManifestCompressionTest {
         assertFalse(ManifestCompression.isZstdMagic(tiny))
         assertEquals("{}", ManifestCompression.openDecodedReader(ByteArrayInputStream(tiny)).readText())
     }
+
+    @Test
+    fun `consumer proguard rules preserve zstd-jni classes and JNI fields`() {
+        val rulesFile = java.io.File("consumer-rules.pro")
+        assertTrue("Expected consumer-rules.pro in core:util module", rulesFile.isFile)
+        val content = rulesFile.readText()
+        assertTrue(
+            "Expected -keep rule for com.github.luben.zstd.** to prevent R8 stripping JNI-accessed fields (srcPos/dstPos)",
+            content.contains("-keep class com.github.luben.zstd.** { *; }"),
+        )
+    }
 }

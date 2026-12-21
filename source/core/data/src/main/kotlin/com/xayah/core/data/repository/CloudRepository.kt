@@ -13,6 +13,7 @@ import com.xayah.core.util.CloudRestoreCacheUtil
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.SplitUtil
+import com.xayah.core.util.command.SELinux
 import com.xayah.core.util.filesDir
 import com.xayah.core.util.model.ShellResult
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -125,6 +126,23 @@ class CloudRepository @Inject constructor(
         // 结果「完成页显示成功、默认恢复拿到空包/旧包」（真机第 7 轮 B2 实测 0 字节）。
         // 这里判失败会让调用方置 ERROR 并触发归档回滚，不留下残缺主版本。
         val srcFile = File(src)
+        val srcCanonical = runCatching { srcFile.canonicalPath }.getOrDefault(srcFile.absolutePath)
+        val cacheCanonical = runCatching { context.cacheDir.canonicalPath }.getOrDefault(context.cacheDir.absolutePath)
+        val filesCanonical = runCatching { context.filesDir.canonicalPath }.getOrDefault(context.filesDir.absolutePath)
+        val appPrivateRefDir = when {
+            srcCanonical.startsWith("$cacheCanonical/") -> context.cacheDir
+            srcCanonical.startsWith("$filesCanonical/") -> context.filesDir
+            else -> null
+        }
+        // PathUtil.setFilesDirSELinux 只覆盖 filesDir；位于 cacheDir 的 root 产物（例如
+        // BackupServiceCloudImpl.archiveMainBackup 写入的临时配置）也必须收敛到应用属主与 0600 权限。
+        if (appPrivateRefDir == context.cacheDir && srcFile.isFile) {
+            val adoptSrc = SELinux.adoptAppPrivateFiles(referenceDir = context.cacheDir, files = listOf(srcFile))
+            if (adoptSrc.isSuccess.not()) {
+                out.add(log { "Upload aborted: failed to converge permissions for $src (exit=${adoptSrc.code}): ${adoptSrc.outString.take(500)}" })
+                return@run ShellResult(code = -1, input = listOf(), out = out)
+            }
+        }
         if (srcFile.exists().not() || srcFile.length() <= 0L) {
             out.add(log { "Upload aborted: archive missing or empty: $src" })
             return@run ShellResult(code = -1, input = listOf(), out = out)
@@ -142,6 +160,17 @@ class CloudRepository @Inject constructor(
                 if (splitted.isSuccess.not()) throw IOException("Failed to split $src: ${splitted.outString}")
                 parts = SplitUtil.listParts(src)
                 if (parts.isEmpty()) throw IOException("Split produced no volumes for $src.")
+                // SplitUtil.split 在 root shell 中新建分卷（晚于上方 setFilesDirSELinux），
+                // KernelSU 等环境下会以 root 0600 + 无 MCS context 落盘，上传前必须先收敛给应用进程。
+                if (appPrivateRefDir != null) {
+                    val adoptParts = SELinux.adoptAppPrivateFiles(
+                        referenceDir = appPrivateRefDir,
+                        files = parts.map(::File),
+                    )
+                    if (adoptParts.isSuccess.not()) {
+                        throw IOException("Failed to converge split part permissions for $src (exit=${adoptParts.code}): ${adoptParts.outString.take(500)}")
+                    }
+                }
                 log { "Split $srcBytes bytes into ${parts.size} volumes ($splitBytes bytes each)." }
 
                 var uploaded = 0L

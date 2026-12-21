@@ -6,6 +6,10 @@ plugins {
 
 android {
     namespace = "com.xayah.core.util"
+
+    defaultConfig {
+        consumerProguardFiles("consumer-rules.pro")
+    }
 }
 
 dependencies {

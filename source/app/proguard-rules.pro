@@ -83,3 +83,10 @@
 
 # BuildConfig（反射读取 FLAVOR_abi 等字段；改包名后 com.xayah.** 不再覆盖 com.databackup.**）
 -keep class com.databackup.version.BuildConfig { *; }
+
+# zstd-jni: libzstd-jni-*.so looks up fields (srcPos/dstPos/consumed/produced/nativePtr) and
+# classes (e.g. ZstdFrameProgression) via JNI GetFieldID/FindClass. The AAR ships no consumer
+# ProGuard rules; without this keep rule R8 obfuscates/removes dstPos/srcPos and ART aborts
+# the process with SIGABRT on JNI pending exception during manifest zstd compression/decompression.
+-keep class com.github.luben.zstd.** { *; }
+-dontwarn com.github.luben.zstd.**

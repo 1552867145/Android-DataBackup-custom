@@ -248,7 +248,9 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             }
                             // Keep only one archive attempt. Repacking a 60 GB base must not multiply local storage.
                             val local = File(staging, "attempt")
-                            if (local.exists()) check(local.deleteRecursively()) { "Cannot remove prior local attempt: path=${local.path}" }
+                            if (local.exists()) check(local.deleteRecursively() || root.deletePathStrict(local.path)) {
+                                "Cannot remove prior local attempt: path=${local.path}"
+                            }
                             check(local.mkdir()) { "Cannot create local snapshot attempt: path=${local.path} round=$round" }
                             stage = "pack-${if (useLogical) "v2" else "v1"}-payload-attempt-$round"
                             task.updateInfo(type, OperationState.PROCESSING, bytes = files.sumOf { it.size }, content = "tar attempt ${round + 1}")
@@ -326,9 +328,13 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     job.ensureActive()
                     stage = "commit-v2-head"
                     root.assertPackageQuiescence(p.packageName, p.userId)
+                    LogUtil.log { "PackagesSnapshotBackupUtil" to "Snapshot commit starting package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id mode=v2 representation=${build.manifest.representationId} files=${finalPlan.files.size} uploadBytes=$uploadedBytes" }
                     logicalStore.commitAdvance(build, uploads, requireNotNull(head) {
                         "Logical commit missing head package=${p.packageName} user=${p.userId} type=${type.type}"
-                    }, logical, publishHead = !deferHeadPublish) { job.ensureActive() }
+                    }, logical, publishHead = !deferHeadPublish) { progress ->
+                        LogUtil.log { "PackagesSnapshotBackupUtil" to "Snapshot commit progress package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id: $progress" }
+                        job.ensureActive()
+                    }
                     p.setDataBytes(type, bytes)
                     p.setDisplayBytes(type, build.manifest.objects.sumOf { it.totalSize })
                     task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
@@ -344,7 +350,11 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     job.ensureActive()
                     stage = "commit-v1-head"
                     root.assertPackageQuiescence(p.packageName, p.userId)
-                    coordinator.commit(manifest, uploads, expectedHeadId = headId, previous = previous, publishHead = !deferHeadPublish) { job.ensureActive() }
+                    LogUtil.log { "PackagesSnapshotBackupUtil" to "Snapshot commit starting package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id mode=v1 base=${plan.parent == null} entries=${finalEntries.size} files=${plan.files.size} uploadBytes=$uploadedBytes" }
+                    coordinator.commit(manifest, uploads, expectedHeadId = headId, previous = previous, publishHead = !deferHeadPublish) { progress ->
+                        LogUtil.log { "PackagesSnapshotBackupUtil" to "Snapshot commit progress package=${p.packageName} user=${p.userId} type=${type.type} snapshot=$id: $progress" }
+                        job.ensureActive()
+                    }
                     p.setDataBytes(type, bytes)
                     p.setDisplayBytes(type, manifest.chainBytes())
                     task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
@@ -360,8 +370,17 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 task.updateInfo(type, OperationState.ERROR, log = failure, content = "")
                 null
             } finally {
-                try { if (staging.exists()) staging.deleteRecursively() }
-                finally { ownedScans.forEach { root.releaseSnapshotScan(it) } }
+                try {
+                    if (staging.exists() && !staging.deleteRecursively()) {
+                        runCatching {
+                            withContext(kotlinx.coroutines.NonCancellable) {
+                                root.deletePathStrict(staging.path)
+                            }
+                        }
+                    }
+                } finally {
+                    ownedScans.forEach { root.releaseSnapshotScan(it) }
+                }
             }
         }
     }

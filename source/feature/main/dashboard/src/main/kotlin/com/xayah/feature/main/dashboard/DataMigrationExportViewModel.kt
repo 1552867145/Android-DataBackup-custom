@@ -604,6 +604,13 @@ class DataMigrationExportViewModel @Inject constructor(
         packingRunning = false
         _exportIndefinite.value = false
         check(shellResult.code == 0) { shellResult.out.joinToString("\n") }
+        val adoptResult = com.xayah.core.util.command.SELinux.adoptAppPrivateFiles(
+            referenceDir = context.filesDir,
+            files = listOf(File(dstPath)),
+        )
+        check(adoptResult.isSuccess) {
+            "Failed to converge migration archive permissions (exit=${adoptResult.code}): ${adoptResult.outString.take(500)}"
+        }
         onStage(stagePacking, 1f)
 
         // 阶段 2：计算迁移包 SHA-256（流式，数 GB 文件不进内存），导出完成后展示给用户
