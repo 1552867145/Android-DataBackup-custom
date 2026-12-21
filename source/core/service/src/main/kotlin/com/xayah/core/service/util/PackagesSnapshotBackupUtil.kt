@@ -462,6 +462,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                             "usable=${spaceStatus.usableBytes} needed~=${spaceStatus.neededBytes} dir=${cpStore.rootDir.path}"
                                     }
                                 }
+                                deleteSlotStrict(cpStore, slotKey)
                                 stagingDir = cpStore.prepareFreshSlot(slotKey)
                                 stagingCreatedForFreshRun = true
                             }
@@ -628,9 +629,14 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     p.setDataBytes(type, bytes)
                     p.setDisplayBytes(type, displayBytes)
                     if (checkpointPersisted) {
-                        if (deferHeadPublish) onCheckpointStaged(slotKey)
-                        else deleteSlotStrict(cpStore, slotKey)
-                        checkpointPersisted = false
+                        if (deferHeadPublish) {
+                            // 保持 checkpointPersisted=true，避免 finally 在批次 head 发布前误删断点；
+                            // 由 BackupServiceCloudImpl.onPackageBackupCommit 发布成功后统一清理。
+                            onCheckpointStaged(slotKey)
+                        } else {
+                            deleteSlotStrict(cpStore, slotKey)
+                            checkpointPersisted = false
+                        }
                     }
                     task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
                         log = "Snapshot $id representation=${build.manifest.representationId} files=${finalPlan.files.size} uploadedBytes=$uploadedBytes " +
@@ -703,9 +709,14 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     p.setDataBytes(type, bytes)
                     p.setDisplayBytes(type, displayBytes)
                     if (checkpointPersisted) {
-                        if (deferHeadPublish) onCheckpointStaged(slotKey)
-                        else deleteSlotStrict(cpStore, slotKey)
-                        checkpointPersisted = false
+                        if (deferHeadPublish) {
+                            // 保持 checkpointPersisted=true，避免 finally 在批次 head 发布前误删断点；
+                            // 由 BackupServiceCloudImpl.onPackageBackupCommit 发布成功后统一清理。
+                            onCheckpointStaged(slotKey)
+                        } else {
+                            deleteSlotStrict(cpStore, slotKey)
+                            checkpointPersisted = false
+                        }
                     }
                     task.updateInfo(type, OperationState.DONE, bytes = uploadedBytes, content = "100%",
                         log = "Snapshot $id base=${plan.parent == null} files=${plan.files.size} uploadedBytes=$uploadedBytes " +

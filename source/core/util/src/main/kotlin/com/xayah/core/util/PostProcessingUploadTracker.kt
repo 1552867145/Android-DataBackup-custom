@@ -64,7 +64,11 @@ class PostProcessingUploadTracker(
             )
         }
         val size = localFile.length()
-        val sha256 = SnapshotCheckpointStore.sha256File(localFile)
+        val sha256 = runCatching { SnapshotCheckpointStore.sha256File(localFile) }.getOrNull()
+            ?: return Decision(
+                shouldUpload = true,
+                reason = "Unable to hash local auxiliary file ${localFile.name}; delegating to standard upload handler",
+            )
         val entryKey = key(cloudName, remotePath, remoteDir, localFile.name)
         val cached = synchronized(lock) { loadAllLocked()[entryKey] }
         if (cached != null && cached.size == size && cached.sha256.equals(sha256, ignoreCase = true)) {

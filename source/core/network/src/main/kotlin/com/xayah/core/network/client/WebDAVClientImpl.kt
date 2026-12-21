@@ -1353,6 +1353,13 @@ class WebDAVClientImpl internal constructor(
                 }
 
                 if (decision.category == WebDavRetryPolicy.RetryCategory.RATE_LIMITED) {
+                    if (!decision.shouldRetry) {
+                        log {
+                            "PUT rate-limit retries exhausted path=$remotePath attempt=$attempt " +
+                                "code=${decision.statusCode} written=$written/$expectedSize"
+                        }
+                        throw e
+                    }
                     if (circuitTripped) {
                         // B2 熔断接管冷却与轻量探针恢复；探针失败达到上限会抛出 WebDavCircuitOpenException 保留断点
                         val tripMsg = "Circuit breaker tripped on HTTP ${decision.statusCode} for $remotePath; entering cooldown"
@@ -1366,13 +1373,6 @@ class WebDAVClientImpl internal constructor(
                             },
                         )
                     } else {
-                        if (!decision.shouldRetry) {
-                            log {
-                                "PUT rate-limit retries exhausted path=$remotePath attempt=$attempt " +
-                                    "code=${decision.statusCode} written=$written/$expectedSize"
-                            }
-                            throw e
-                        }
                         val waitMsg = "PUT rate-limited retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
                             "code=${decision.statusCode} written=$written/$expectedSize backoffMs=${decision.delayMs}"
                         log { waitMsg }
@@ -1400,15 +1400,22 @@ class WebDAVClientImpl internal constructor(
                             continue
                         }
                         else -> {
-                            // 显式 418/429/503 拒绝后远端却出现完整大小文件：拒绝接受并中止，防数据异常
-                            throw IOException(
-                                "Unexpected full-sized remote file after HTTP ${decision.statusCode}: $remotePath (size=$remoteSize)",
-                                e,
-                            )
+                            // 显式 418/429/503 拒绝后远端却出现完整大小文件：绝不盲目接受；
+                            // 若拥有本次独占未引用归属证明，保守定向删除并确认不存在后重传，
+                            // 避免遗留未引用文件阻塞后续提交（无归属证明则零删除直接中止）。
+                            if (!ownershipConfirmed) {
+                                throw IOException(
+                                    "Unexpected full-sized remote file after HTTP ${decision.statusCode} without ownership proof: $remotePath (size=$remoteSize)",
+                                    e,
+                                )
+                            }
+                            deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
+                            attempt++
+                            continue
                         }
                     }
                 } else {
-                    if (circuitTripped) {
+                    if (circuitTripped && decision.shouldRetry) {
                         val tripMsg = "Circuit breaker tripped on repeated timeout/stall for $remotePath; entering cooldown"
                         log { tripMsg }
                         options.onStatus(tripMsg)
@@ -1429,7 +1436,7 @@ class WebDAVClientImpl internal constructor(
                     }
                     when {
                         remoteSize == null -> {
-                            if (!circuitTripped && !decision.shouldRetry) {
+                            if (!decision.shouldRetry) {
                                 log {
                                     "PUT transient retries exhausted path=$remotePath attempt=$attempt " +
                                         "code=${decision.statusCode} written=$written/$expectedSize probeResult=$probeLabel"
@@ -1468,7 +1475,7 @@ class WebDAVClientImpl internal constructor(
                                 }
                             }
                             // 若收到显式 5xx 但远端落了同尺寸文件且我们拥有独占归属，保守删掉重传避免半坏内容
-                            if (e is WebDavHttpException && ownershipConfirmed && (circuitTripped || decision.shouldRetry)) {
+                            if (e is WebDavHttpException && ownershipConfirmed && decision.shouldRetry) {
                                 deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
                                 val msg = "PUT server-error full-size cleanup retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
                                     "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
@@ -1492,7 +1499,7 @@ class WebDAVClientImpl internal constructor(
                                 throw e
                             }
                             deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
-                            if (!circuitTripped && !decision.shouldRetry) {
+                            if (!decision.shouldRetry) {
                                 log {
                                     "PUT retries exhausted after partial cleanup path=$remotePath attempt=$attempt " +
                                         "code=${decision.statusCode} written=$written/$expectedSize probeResult=$probeLabel"

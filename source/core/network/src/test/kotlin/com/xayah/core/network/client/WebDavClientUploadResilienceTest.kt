@@ -422,6 +422,36 @@ class WebDavClientUploadResilienceTest {
         }
         assertEquals(0, backend.requests.count { it.method == "DELETE" })
         assertArrayEquals("preexisting-data".toByteArray(), backend.files["$dir/part.aae"])
+
+        // Case 6: HTTP 418 returned even after proxy persisted full-sized file:
+        //  - With ownership proof: cleans owned file (never blindly accepts rejected bytes) and retries cleanly!
+        //  - Without ownership proof: zero deletes and throws immediately!
+        val part6 = tempFile("part.aaf", "full-body-rejected-418")
+        val putAttempts6 = AtomicInteger(0)
+        backend.requests.clear()
+        backend.customHandler = { rec, body ->
+            if (rec.method == "PUT" && rec.path == "$dir/part.aaf" && putAttempts6.incrementAndGet() == 1) {
+                backend.files[rec.path] = body // proxy persisted full bytes then returned 418
+                backend.response(Request.Builder().url("http://127.0.0.1:5244/dav/${rec.path}").build(), 418, "WAF after persist")
+            } else null
+        }
+        client.uploadNewFileStrict(part6, dir, ownedOpts)
+        assertEquals(2, putAttempts6.get())
+        assertEquals(1, backend.requests.count { it.method == "DELETE" && it.path == "$dir/part.aaf" })
+        assertArrayEquals("full-body-rejected-418".toByteArray(), backend.files["$dir/part.aaf"])
+
+        val part7 = tempFile("part.aag", "unowned-full-418")
+        backend.requests.clear()
+        backend.customHandler = { rec, body ->
+            if (rec.method == "PUT" && rec.path == "$dir/part.aag") {
+                backend.files[rec.path] = body
+                backend.response(Request.Builder().url("http://127.0.0.1:5244/dav/${rec.path}").build(), 418, "WAF")
+            } else null
+        }
+        assertThrows(IOException::class.java) {
+            client.uploadNewFileStrict(part7, dir, unownedOpts)
+        }
+        assertEquals("Unowned full-size after 418 must suffer ZERO deletion", 0, backend.requests.count { it.method == "DELETE" })
     }
 
     @Test

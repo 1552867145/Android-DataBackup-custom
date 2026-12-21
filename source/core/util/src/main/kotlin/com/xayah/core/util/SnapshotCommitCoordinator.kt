@@ -774,10 +774,7 @@ class SnapshotCommitCoordinator(
                         "(remoteSize=${remoteEntry.size}, expected=${part.size})"
                 )
                 val partRemotePath = "$dir/${part.name}"
-                store.deleteFileStrict(partRemotePath)
-                if (store.existsStrict(partRemotePath)) {
-                    throw SnapshotStoreException("Failed to remove partial remote part before resume: $partRemotePath")
-                }
+                deleteOwnedAndConfirmAbsent(partRemotePath, "partial remote part")
             }
             store.awaitInterPartPacing(uploadedThisRun, onProgress)
             onProgress("Uploading ${obj.objectId} ${index + 1}/${obj.parts.size}: ${part.name}")
@@ -793,10 +790,7 @@ class SnapshotCommitCoordinator(
             onProgress("Resume: skipping uploaded md5 sidecar for ${obj.objectId}")
         } else {
             if (remoteSidecar != null) {
-                store.deleteFileStrict(sidecarPath)
-                if (store.existsStrict(sidecarPath)) {
-                    throw SnapshotStoreException("Failed to remove partial md5 sidecar before resume: $sidecarPath")
-                }
+                deleteOwnedAndConfirmAbsent(sidecarPath, "partial md5 sidecar")
             }
             onProgress("Uploading ${obj.objectId} md5 sidecar")
             store.writeNewTextStrict(sidecarPath, upload.md5Text)
@@ -804,6 +798,18 @@ class SnapshotCommitCoordinator(
         }
 
         // commit 在写清单之前统一核对分卷集合和大小。
+    }
+
+    private fun deleteOwnedAndConfirmAbsent(remotePath: String, label: String) {
+        store.deleteFileStrict(remotePath)
+        val delays = longArrayOf(300L, 1000L, 2000L)
+        for (attempt in 0..delays.size) {
+            if (!store.existsStrict(remotePath)) return
+            if (attempt < delays.size) {
+                UploadPacer.interruptibleSleep(delays[attempt])
+            }
+        }
+        throw SnapshotStoreException("Failed to remove $label before resume: $remotePath")
     }
 
     companion object {

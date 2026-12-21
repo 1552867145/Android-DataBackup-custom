@@ -498,6 +498,26 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         markSkippedOnEntity: Boolean,
     ) {
         val file = File(path)
+        // 兼容 KernelSU 等 root shell 产出的 icon.tar / configurations.json（可能为 root:root 0600），
+        // 在应用进程计算 SHA-256 前先收敛到应用属主与 SELinux 上下文，避免 EACCES。
+        if (file.isFile) {
+            val fileCanon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+            val cacheCanon = runCatching { mContext.cacheDir.canonicalPath }.getOrDefault(mContext.cacheDir.absolutePath)
+            val filesCanon = runCatching { mContext.filesDir.canonicalPath }.getOrDefault(mContext.filesDir.absolutePath)
+            val refDir = when {
+                fileCanon.startsWith("$cacheCanon/") -> mContext.cacheDir
+                fileCanon.startsWith("$filesCanon/") -> mContext.filesDir
+                else -> null
+            }
+            if (refDir != null) {
+                runCatching {
+                    com.xayah.core.util.command.SELinux.adoptAppPrivateFiles(
+                        referenceDir = refDir,
+                        files = listOf(file),
+                    )
+                }
+            }
+        }
         val decision = mAuxUploadTracker.evaluate(
             localFile = file,
             cloudName = mCloudEntity.name,
