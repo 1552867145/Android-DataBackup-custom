@@ -80,8 +80,39 @@ interface SnapshotRemoteStore {
         }
     }
 
+    /**
+     * 严格不可变对象上传选项（M2 批量预检 + P2 归属证明定向删残卷）。
+     *
+     * @param skipInitialExistsCheck 调用方已通过目录批量列表确认目标不存在，首次尝试（attempt == 0）
+     *   跳过逐卷 PROPFIND existsStrict，依赖 `If-None-Match: *` 防覆盖；重试（attempt > 0）时再探测远端。
+     * @param ownedUnreferencedTarget 调用方已证明目标属于本次独占且未提交的对象目录且此前不存在，
+     *   允许在本次上传中途失败留下 0 字节/截断残卷时定向删除该残卷并重试；对非本次创建的对象恒为 false。
+     * @param onStatus 上传过程中退避重试、残卷清理、流控等待的状态回调。
+     */
+    data class UploadOptions(
+        val skipInitialExistsCheck: Boolean = false,
+        val ownedUnreferencedTarget: Boolean = false,
+        val onStatus: (String) -> Unit = {},
+    )
+
     /** 将本地文件上传到 remoteDir（远端文件名取 localFile.name）；目标已存在时必须失败。 */
     fun uploadNewFileStrict(localFile: File, remoteDir: String, onUploading: (Long, Long) -> Unit = { _, _ -> })
+
+    /** 带 M2/P2 语义的不可变文件上传；未重写的后端默认回退到 [uploadNewFileStrict]。 */
+    fun uploadNewFileStrict(
+        localFile: File,
+        remoteDir: String,
+        options: UploadOptions,
+        onUploading: (Long, Long) -> Unit = { _, _ -> },
+    ) {
+        uploadNewFileStrict(localFile, remoteDir, onUploading)
+    }
+
+    /** 配置基础卷间间隔（T1，毫秒，0 表示默认自适应无基础延迟）。 */
+    fun configureUploadPacing(baseInterPartDelayMs: Long) {}
+
+    /** 在多卷上传的非首卷之间执行自适应卷间停顿（T3 + T1）。 */
+    fun awaitInterPartPacing(partIndex: Int, onStatus: (String) -> Unit = {}) {}
 
     /**
      * 替换一个文本文件（仅用于可变 head 指针）。

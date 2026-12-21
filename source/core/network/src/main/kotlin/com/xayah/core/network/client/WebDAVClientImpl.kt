@@ -2,7 +2,6 @@ package com.xayah.core.network.client
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.net.Uri
 import com.xayah.core.common.util.toPathString
 import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.WebDAVExtra
@@ -26,9 +25,12 @@ import com.xayah.libpickyou.ui.model.PickerType
 import com.xayah.libsardine.DavResource
 import com.xayah.libsardine.impl.OkHttpSardine
 import com.xayah.libsardine.impl.SardineException
+import com.xayah.core.util.UploadPacer
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.EventListener
 import okhttp3.Credentials
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -53,7 +55,36 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import javax.xml.parsers.DocumentBuilderFactory
 
-class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDAVExtra) : CloudClient, SnapshotRemoteStore {
+class WebDAVClientImpl internal constructor(
+    private val entity: CloudEntity,
+    private val extra: WebDAVExtra,
+    private val retryPolicy: WebDavRetryPolicy,
+    private val uploadPacer: UploadPacer,
+    private val logger: (String) -> Unit,
+    private val partialConfirmDelaysMs: LongArray,
+    private val sizeCheckDelaysMs: LongArray,
+) : CloudClient, SnapshotRemoteStore {
+    constructor(entity: CloudEntity, extra: WebDAVExtra) : this(
+        entity = entity,
+        extra = extra,
+        retryPolicy = WebDavRetryPolicy(),
+        uploadPacer = UploadPacer(),
+        logger = { msg -> LogUtil.log { "WebDAVClientImpl" to msg } },
+        partialConfirmDelaysMs = DEFAULT_PARTIAL_CONFIRM_DELAYS_MS,
+        sizeCheckDelaysMs = DEFAULT_SIZE_CHECK_DELAYS_MS,
+    )
+
+    private class PartialRemoteFileException(
+        val remotePath: String,
+        val actualSize: Long?,
+        val expectedSize: Long,
+    ) : IOException("Remote file size mismatch for $remotePath: actual=$actualSize expected=$expectedSize")
+
+    private enum class MkcolOutcome {
+        CREATED,
+        ALREADY_EXISTS,
+        MISSING_PARENT,
+    }
     // OkHttp reports actual HTTP entity bytes, including retried transfers. Never count PROPFIND as GET.
     private val getBytes = AtomicLong()
     private val putBytes = AtomicLong()
@@ -92,21 +123,18 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
 
     private var client: OkHttpSardine? = null
     private var okHttpClient: OkHttpClient? = null
-
-    /** 上传专用客户端：读超时单独放宽，见 [UPLOAD_TIMEOUT_SECONDS]。 */
+    /** 元数据短请求客户端：补充 90s callTimeout，关闭 OkHttp 隐式重试；与流式大文件下载隔离。 */
+    private var metadataClient: OkHttpClient? = null
+    /** 上传专用客户端：写超时收紧至 120s，读/总超时按文件大小动态缩放，关闭 OkHttp 隐式重试。 */
     private var uploadClient: OkHttpClient? = null
+    /** M1 会话级已知存在目录缓存；遇到 404/409 或删除目录时自动失效并按叶目录优先重建。 */
+    private val knownExistingDirs = ConcurrentHashMap.newKeySet<String>()
 
     companion object {
-        /**
-         * 上传读超时。60 秒对「服务端收完再转存」的后端必然不够：
-         * 实测 OpenList（手机模块）+ 移动云盘，2 GiB 分卷局域网几秒就传完，
-         * 之后 OpenList 还要把这一片推给云盘，60 秒内回不了响应，
-         * 客户端判读超时 → 整个备份失败，且一片都没传上去（2026-12-11）。
-         * FTP 侧一直是 300 秒，这里取更宽松的 600 秒，仍保留连接与常规请求的短超时。
-         */
-        private const val UPLOAD_TIMEOUT_SECONDS = 600L
         private const val MAX_TEXT_BYTES = 4L * 1024L * 1024L
         private const val MAX_XML_BYTES = 16L * 1024L * 1024L
+        private val DEFAULT_SIZE_CHECK_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
+        private val DEFAULT_PARTIAL_CONFIRM_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
         private const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
             <d:propfind xmlns:d="DAV:">
               <d:prop>
@@ -118,13 +146,94 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     }
 
     private fun log(msg: () -> String): String = run {
-        LogUtil.log { "WebDAVClientImpl" to msg() }
-        msg()
+        val text = msg()
+        logger(text)
+        text
     }
+
+    private fun encodePathSegment(segment: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host("localhost")
+            .addPathSegment(segment)
+            .build()
+            .encodedPath
+            .removePrefix("/")
 
     private fun getPath(path: String) = "${entity.host.trimEnd('/')}/${encodePath(path.trimStart('/'))}"
 
-    private fun encodePath(path: String) = path.split("/").joinToString("/") { Uri.encode(it) }
+    private fun encodePath(path: String) = path.split("/").joinToString("/") { segment ->
+        if (segment.isEmpty()) "" else encodePathSegment(segment)
+    }
+
+    internal fun knownExistingDirsSnapshot(): Set<String> = knownExistingDirs.toSet()
+
+    internal fun connectForTest(baseHttpClient: OkHttpClient) {
+        knownExistingDirs.clear()
+        val metadataPool = ConnectionPool(5, WebDavUploadTimeouts.METADATA_POOL_KEEP_ALIVE_SEC, TimeUnit.SECONDS)
+        val uploadPool = ConnectionPool(4, WebDavUploadTimeouts.UPLOAD_POOL_KEEP_ALIVE_SEC, TimeUnit.SECONDS)
+        val base = baseHttpClient.newBuilder()
+            .eventListener(transfers)
+            .retryOnConnectionFailure(false)
+        okHttpClient = base
+            .connectTimeout(WebDavUploadTimeouts.METADATA_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(WebDavUploadTimeouts.METADATA_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(WebDavUploadTimeouts.METADATA_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .connectionPool(metadataPool)
+            .build()
+        metadataClient = okHttpClient!!.newBuilder()
+            .callTimeout(WebDavUploadTimeouts.METADATA_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+        uploadClient = base
+            .connectTimeout(WebDavUploadTimeouts.UPLOAD_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(WebDavUploadTimeouts.UPLOAD_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(WebDavUploadTimeouts.UPLOAD_MAX_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .connectionPool(uploadPool)
+            .build()
+    }
+
+    private fun recordExistingDir(normalizedDir: String) {
+        var current = normalizedRemotePath(normalizedDir)
+        while (current.isNotEmpty()) {
+            knownExistingDirs.add(current)
+            current = parentRemotePath(current)
+        }
+    }
+
+    private fun invalidateDirCache(normalizedDir: String) {
+        val target = normalizedRemotePath(normalizedDir)
+        if (target.isEmpty()) {
+            knownExistingDirs.clear()
+            return
+        }
+        val prefix = "$target/"
+        knownExistingDirs.removeIf { it == target || it.startsWith(prefix) }
+    }
+
+    private fun evictConnectionPools() {
+        runCatching { uploadClient?.connectionPool?.evictAll() }
+        runCatching { metadataClient?.connectionPool?.evictAll() }
+        runCatching { okHttpClient?.connectionPool?.evictAll() }
+    }
+
+    override fun configureUploadPacing(baseInterPartDelayMs: Long) {
+        uploadPacer.setBaseInterPartDelayMs(baseInterPartDelayMs)
+    }
+
+    override fun awaitInterPartPacing(partIndex: Int, onStatus: (String) -> Unit) {
+        uploadPacer.paceBeforeNextPart(partIndex) { waitMs ->
+            val snap = uploadPacer.snapshot()
+            val msg = "Inter-part pacing: waiting ${waitMs}ms before part #${partIndex + 1} " +
+                "(baseDelayMs=${snap.baseInterPartDelayMs}, currentDelayMs=${snap.currentInterPartDelayMs}, " +
+                "rateLimitBps=${snap.currentRateLimitBytesPerSec})"
+            log { msg }
+            onStatus(msg)
+        }
+    }
 
     private fun withClient(block: (client: OkHttpSardine) -> Unit) = run {
         if (client == null) throw NullPointerException("Client is null.")
@@ -134,9 +243,12 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     // insecure 是用户为自签名证书 WebDAV 主动开启的选项，信任策略仅在 extra.insecure = true 时生效
     @SuppressLint("TrustAllX509TrustManager")
     override fun connect() {
+        knownExistingDirs.clear()
         // insecure 开关仅用于信任自签名 HTTPS 证书；明文 http 与原版行为一致，直接放行。
-        val builder = OkHttpClient.Builder().eventListener(transfers)
-            .connectTimeout(15, TimeUnit.SECONDS)
+        val builder = OkHttpClient.Builder()
+            .eventListener(transfers)
+            .connectTimeout(WebDavUploadTimeouts.METADATA_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
         if (extra.insecure) {
             try {
                 val trustAllCerts = arrayOf<TrustManager>(
@@ -157,14 +269,27 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
             }
         }
 
+        val metadataPool = ConnectionPool(5, WebDavUploadTimeouts.METADATA_POOL_KEEP_ALIVE_SEC, TimeUnit.SECONDS)
+        val uploadPool = ConnectionPool(4, WebDavUploadTimeouts.UPLOAD_POOL_KEEP_ALIVE_SEC, TimeUnit.SECONDS)
+
         okHttpClient = builder
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(WebDavUploadTimeouts.METADATA_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(WebDavUploadTimeouts.METADATA_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .connectionPool(metadataPool)
             .build()
-        // 上传单独放宽：同一份 TLS 配置再 build 一个，两处互不影响
+        metadataClient = okHttpClient!!.newBuilder()
+            .callTimeout(WebDavUploadTimeouts.METADATA_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+        // 上传专用客户端：O1 读写解耦（write=120s，read/call 按卷大小动态缩放），关闭 OkHttp 隐式重试
         uploadClient = builder
-            .readTimeout(UPLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .writeTimeout(UPLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .connectTimeout(WebDavUploadTimeouts.UPLOAD_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(WebDavUploadTimeouts.UPLOAD_MAX_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(WebDavUploadTimeouts.UPLOAD_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .connectionPool(uploadPool)
             .build()
         client = OkHttpSardine(okHttpClient!!).apply {
             setCredentials(entity.user, entity.pass)
@@ -173,8 +298,11 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     }
 
     override fun disconnect() {
+        knownExistingDirs.clear()
+        evictConnectionPools()
         client = null
         okHttpClient = null
+        metadataClient = null
         uploadClient = null
     }
 
@@ -203,16 +331,22 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         val dstPath = "${getPath(dst)}/$name"
         log { "upload: $src to $dstPath" }
         val srcFile = File(src)
-        // 上传走独立客户端：读/写超时放宽到 10 分钟，避免「服务端收完再转存」时被判读超时
-        val http = uploadClient ?: throw NullPointerException("UploadClient is null.")
+        val srcFileSize = srcFile.length()
+        val http = requireUploadCallClient(srcFileSize, followRedirects = true)
         val request = Request.Builder()
             .url(dstPath)
-            .put(CountingFileRequestBody(srcFile, null) { written, total -> onUploading(written, total) })
+            .put(
+                CountingFileRequestBody(
+                    file = srcFile,
+                    contentType = null,
+                    rateLimiter = uploadPacer::acquireRateTokens,
+                ) { written, total -> onUploading(written, total) }
+            )
             .header("Authorization", Credentials.basic(entity.user, entity.pass))
             .build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IOException("Upload failed: ${response.code}")
+                throw WebDavHttpException.fromResponse("PUT", "$dst/$name", response)
             }
         }
         // 上传后校验远端大小：跨网段/NAT 下数据连接可能在传输中途失效而服务端仍回 2xx，
@@ -220,13 +354,12 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         // FTP 侧实测过同类「假成功」，5.8GiB 只到 4.4GiB）。与 FTP 实现保持一致。
         // 只在远端能报出有效大小（>0）时比对：部分 WebDAV 服务端不返回 getcontentlength，
         // 此时 size() 为 0/-1，不能据此误报。
-        val srcFileSize = srcFile.length()
         // 必须传「相对路径」：size() 内部还会再走一次 getPath()，而 dstPath 已经是完整 URL，
         // 直接传会被拼成 "http://host/http://host/..." → 404（2026-09-13 实测，dufs 日志里
         // 可见 `PROPFIND /http://192.168.1.3:5000/...` 404），校验会静默失效。
         val remoteSize = runCatching { size("$dst/$name") }.getOrDefault(-1L)
         if (remoteSize > 0 && remoteSize != srcFileSize) {
-            runCatching { deleteFile(dstPath) }
+            runCatching { deleteFile("$dst/$name") }
             throw IOException("Remote file size mismatch after upload: $remoteSize/$srcFileSize bytes. Transfer may have been truncated by the network, please check connectivity and retry.")
         }
     }
@@ -252,6 +385,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
 
     override fun removeDirectory(src: String) = withClient { client ->
         log { "removeDirectory: ${getPath(src)}" }
+        invalidateDirCache(src)
         client.delete(getPath(src))
     }
 
@@ -433,6 +567,39 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         return http ?: throw IllegalStateException("WebDAV client is not connected")
     }
 
+    private fun requireMetadataClient(followRedirects: Boolean = true): OkHttpClient {
+        val http = metadataClient ?: okHttpClient ?: throw IllegalStateException("WebDAV client is not connected")
+        return if (followRedirects) {
+            http
+        } else {
+            http.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
+    }
+
+    private fun requireStreamReadClient(): OkHttpClient =
+        requireHttpClient(upload = false).newBuilder()
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+
+    private fun requireUploadCallClient(fileSizeBytes: Long, followRedirects: Boolean = false): OkHttpClient {
+        val base = requireHttpClient(upload = true)
+        val spec = WebDavUploadTimeouts.forFileSize(fileSizeBytes)
+        return base.newBuilder()
+            .connectTimeout(spec.connectTimeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(spec.writeTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(spec.readTimeoutSec, TimeUnit.SECONDS)
+            .callTimeout(spec.callTimeoutSec, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .followRedirects(followRedirects)
+            .followSslRedirects(followRedirects)
+            .build()
+    }
+
     private fun authorizationHeader(): String = Credentials.basic(entity.user, entity.pass)
 
     /** Read-only packages metadata preview. Redirects cannot escape into an object GET. */
@@ -476,8 +643,53 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         return builder.build()
     }
 
-    private fun httpFailure(operation: String, path: String, response: Response): IOException =
-        IOException("WebDAV $operation failed for $path: HTTP ${response.code} ${response.message}")
+    private fun httpFailure(operation: String, path: String, response: Response): WebDavHttpException =
+        WebDavHttpException.fromResponse(operation, path, response)
+
+    private inline fun <T> executeMetadataWithRetry(
+        operation: String,
+        path: String,
+        resetEscalationOnSuccess: Boolean = true,
+        onStatus: (String) -> Unit = {},
+        block: () -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            try {
+                val result = block()
+                if (resetEscalationOnSuccess) retryPolicy.recordSuccess()
+                return result
+            } catch (e: IOException) {
+                val decision = retryPolicy.evaluateRetry(e, attempt)
+                if (!decision.shouldRetry) {
+                    log {
+                        "$operation failed permanently path=$path attempt=$attempt " +
+                            "category=${decision.category} code=${decision.statusCode}: ${e.message}"
+                    }
+                    throw e
+                }
+                when (decision.category) {
+                    WebDavRetryPolicy.RetryCategory.RATE_LIMITED ->
+                        uploadPacer.onRateLimitSignal(decision.statusCode ?: 429)
+                    WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO ->
+                        uploadPacer.onTransientFailureSignal()
+                    WebDavRetryPolicy.RetryCategory.NON_RETRYABLE -> Unit
+                }
+                if (decision.statusCode == null ||
+                    decision.delayMs >= WebDavRetryPolicy.LONG_BACKOFF_EVICT_POOL_THRESHOLD_MS
+                ) {
+                    evictConnectionPools()
+                }
+                val msg = "$operation retry path=$path attempt=${attempt + 1}/${decision.maxRetries} " +
+                    "category=${decision.category} code=${decision.statusCode} escalated=${decision.escalated} " +
+                    "backoffMs=${decision.delayMs}"
+                log { msg }
+                onStatus(msg)
+                retryPolicy.sleep(decision.delayMs)
+                attempt++
+            }
+        }
+    }
 
     private fun readResponseBytes(response: Response, maxBytes: Long): ByteArray {
         val body = response.body ?: return ByteArray(0)
@@ -584,31 +796,37 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         }
     }
 
-    /** 执行 PROPFIND；明确 404 返回 null，其余非 2xx 或 XML 解析失败全部抛异常。 */
-    private fun propfind(path: String, depth: Int): List<DavResponse>? {
-        val request = davRequest(
-            path = path,
-            method = "PROPFIND",
-            body = PROPFIND_BODY.toRequestBody("application/xml; charset=utf-8".toMediaType()),
-            headers = mapOf("Depth" to depth.toString()),
-        )
-        val response = requireHttpClient().newCall(request).execute()
-        if (response.code == 404) {
-            response.close()
-            return null
+    /** 执行 PROPFIND；明确 404 返回 null，其余非 2xx 或 XML 解析失败全部抛异常（带 B1 退避重试）。 */
+    private fun propfind(
+        path: String,
+        depth: Int,
+        resetEscalationOnSuccess: Boolean = true,
+    ): List<DavResponse>? =
+        executeMetadataWithRetry("PROPFIND", path, resetEscalationOnSuccess = resetEscalationOnSuccess) {
+            val request = davRequest(
+                path = path,
+                method = "PROPFIND",
+                body = PROPFIND_BODY.toRequestBody("application/xml; charset=utf-8".toMediaType()),
+                headers = mapOf("Depth" to depth.toString()),
+            )
+            val response = requireMetadataClient().newCall(request).execute()
+            if (response.code == 404) {
+                response.close()
+                return@executeMetadataWithRetry null
+            }
+            response.use {
+                if (!it.isSuccessful) throw httpFailure("PROPFIND", path, it)
+                val xml = readResponseBytes(it, MAX_XML_BYTES).toString(Charsets.UTF_8)
+                parseDavResponses(xml)
+            }
         }
-        response.use {
-            if (!it.isSuccessful) throw httpFailure("PROPFIND", path, it)
-            val xml = readResponseBytes(it, MAX_XML_BYTES).toString(Charsets.UTF_8)
-            return parseDavResponses(xml)
-        }
-    }
 
     private fun requireStrictWriteClient(upload: Boolean = false): OkHttpClient =
-        requireHttpClient(upload = upload).newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        if (upload) {
+            requireUploadCallClient(0L, followRedirects = false)
+        } else {
+            requireMetadataClient(followRedirects = false)
+        }
 
     private fun decodeHrefSegments(raw: String): List<String> {
         val path = runCatching { java.net.URI(raw).rawPath }.getOrNull() ?: raw
@@ -617,8 +835,8 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         }
     }
 
-    private fun probeEntry(path: String): DavResponse? {
-        val responses = propfind(path, 0) ?: return null
+    private fun probeEntry(path: String, resetEscalationOnSuccess: Boolean = true): DavResponse? {
+        val responses = propfind(path, 0, resetEscalationOnSuccess = resetEscalationOnSuccess) ?: return null
         val expectedSegments = decodeHrefSegments(getPath(path))
         val matched = responses.firstOrNull { decodeHrefSegments(it.href) == expectedSegments }
             ?: if (responses.size == 1 && expectedSegments.isEmpty()) responses.first() else null
@@ -626,48 +844,147 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
             ?: throw IOException("WebDAV PROPFIND returned no matching href for path: $path")
     }
 
-    private fun remoteSizeStrict(path: String): Long? {
-        val entry = probeEntry(path) ?: return null
+    private fun remoteSizeStrict(path: String, resetEscalationOnSuccess: Boolean = true): Long? {
+        val entry = probeEntry(path, resetEscalationOnSuccess = resetEscalationOnSuccess) ?: return null
         if (entry.size >= 0L) return entry.size
-        // 少数 WebDAV 后端不返回 DAV:getcontentlength，退回 HEAD 的 Content-Length。
-        val request = davRequest(path = path, method = "HEAD")
-        requireHttpClient().newCall(request).execute().use { response ->
-            if (response.code == 404) return null
-            if (!response.isSuccessful) throw httpFailure("HEAD", path, response)
-            return response.header("Content-Length")?.trim()?.toLongOrNull()
+        // 少数 WebDAV 后端不返回 DAV:getcontentlength，退回 HEAD 的 Content-Length（带 B1 退避重试）。
+        return executeMetadataWithRetry("HEAD", path, resetEscalationOnSuccess = resetEscalationOnSuccess) {
+            val request = davRequest(path = path, method = "HEAD")
+            requireMetadataClient().newCall(request).execute().use { response ->
+                if (response.code == 404) return@executeMetadataWithRetry null
+                if (!response.isSuccessful) throw httpFailure("HEAD", path, response)
+                response.header("Content-Length")?.trim()?.toLongOrNull()
+            }
         }
     }
 
-    private fun requireRemoteSize(path: String, expected: Long) {
+    private fun requireRemoteSizeOrNull(path: String, expected: Long): Long? {
         var lastActual: Long? = null
-        val delays = longArrayOf(200L, 500L, 1000L)
-        for (attempt in 0..delays.size) {
+        for (attempt in 0..sizeCheckDelaysMs.size) {
             lastActual = remoteSizeStrict(path)
-            if (lastActual == expected) return
-            if (attempt < delays.size) {
-                Thread.sleep(delays[attempt])
+            if (lastActual == expected) return lastActual
+            if (attempt < sizeCheckDelaysMs.size) {
+                retryPolicy.sleep(sizeCheckDelaysMs[attempt])
             }
         }
+        return lastActual
+    }
+
+    private fun requireRemoteSize(path: String, expected: Long) {
+        val lastActual = requireRemoteSizeOrNull(path, expected)
+        if (lastActual == expected) return
         if (lastActual == null) {
             throw IOException("Remote file disappeared after write: $path")
         }
         throw IOException("Remote file size mismatch for $path: actual=$lastActual expected=$expected")
     }
 
+    private fun deleteOwnedPartialAndConfirmAbsent(
+        remotePath: String,
+        actualSize: Long,
+        expectedSize: Long,
+        onStatus: (String) -> Unit,
+    ) {
+        val msg = "P2 cleanup: deleting owned partial path=$remotePath actual=$actualSize expected=$expectedSize"
+        log { msg }
+        onStatus(msg)
+        deleteFileStrictInternal(remotePath, resetEscalationOnSuccess = false)
+        for (attempt in 0..partialConfirmDelaysMs.size) {
+            val remaining = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+            if (remaining == null) {
+                log { "P2 cleanup confirmed absent path=$remotePath confirmAttempt=$attempt" }
+                return
+            }
+            if (attempt < partialConfirmDelaysMs.size) {
+                retryPolicy.sleep(partialConfirmDelaysMs[attempt])
+            }
+        }
+        throw IOException("Failed to confirm removal of partial remote file: $remotePath")
+    }
+
+    private fun readRemoteBytesExact(normalized: String, maxBytes: Long): ByteArray? =
+        executeMetadataWithRetry("GET", normalized) {
+            val request = davRequest(path = normalized, method = "GET")
+            val response = requireMetadataClient().newCall(request).execute()
+            if (response.code == 404) {
+                response.close()
+                return@executeMetadataWithRetry null
+            }
+            response.use {
+                if (!it.isSuccessful) throw httpFailure("GET", normalized, it)
+                readResponseBytes(it, maxBytes)
+            }
+        }
+
     private fun putNewBytes(path: String, bytes: ByteArray, contentType: String) {
         val normalized = normalizedRemotePath(path)
+        val parentDir = parentRemotePath(normalized)
         if (existsStrict(normalized)) throw IOException("Remote file already exists: $normalized")
-        val request = davRequest(
-            path = normalized,
-            method = "PUT",
-            body = bytes.toRequestBody(contentType.toMediaType()),
-            headers = mapOf("If-None-Match" to "*"),
-        )
-        // PUT 失败（包括 412 或响应丢失）不能证明文件属于本次请求，禁止删除目标。
-        requireStrictWriteClient().newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
+        var attempt = 0
+        var repairedMissingParent = false
+        while (true) {
+            val request = davRequest(
+                path = normalized,
+                method = "PUT",
+                body = bytes.toRequestBody(contentType.toMediaType()),
+                headers = mapOf("If-None-Match" to "*"),
+            )
+            try {
+                // PUT 失败（包括 412 或响应丢失）不能证明文件属于本次请求，禁止删除目标。
+                requireMetadataClient(followRedirects = false).newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
+                }
+                requireRemoteSize(normalized, bytes.size.toLong())
+                retryPolicy.recordSuccess()
+                return
+            } catch (e: IOException) {
+                if (e is WebDavHttpException && (e.statusCode == 404 || e.statusCode == 409) &&
+                    !repairedMissingParent && parentDir.isNotEmpty()
+                ) {
+                    repairedMissingParent = true
+                    invalidateDirCache(parentDir)
+                    if (probeEntry(parentDir) == null) {
+                        log { "PUT text got HTTP ${e.statusCode} because parent dir was missing; recreating $parentDir" }
+                        mkdirsStrict(parentDir)
+                        continue
+                    }
+                }
+                val decision = retryPolicy.evaluateRetry(e, attempt)
+                if (!decision.shouldRetry) throw e
+                when (decision.category) {
+                    WebDavRetryPolicy.RetryCategory.RATE_LIMITED ->
+                        uploadPacer.onRateLimitSignal(decision.statusCode ?: 429)
+                    WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO ->
+                        uploadPacer.onTransientFailureSignal()
+                    WebDavRetryPolicy.RetryCategory.NON_RETRYABLE -> Unit
+                }
+                if (decision.statusCode == null ||
+                    decision.delayMs >= WebDavRetryPolicy.LONG_BACKOFF_EVICT_POOL_THRESHOLD_MS
+                ) {
+                    evictConnectionPools()
+                }
+                log {
+                    "PUT text retry path=$normalized attempt=${attempt + 1}/${decision.maxRetries} " +
+                        "category=${decision.category} code=${decision.statusCode} escalated=${decision.escalated} " +
+                        "backoffMs=${decision.delayMs}"
+                }
+                retryPolicy.sleep(decision.delayMs)
+                val remoteSize = remoteSizeStrict(normalized, resetEscalationOnSuccess = false)
+                if (remoteSize != null) {
+                    // 不删除目标；若内容与待写字节完全一致（丢回包场景），可安全接受。
+                    if (remoteSize == bytes.size.toLong() && e !is WebDavHttpException) {
+                        val existing = readRemoteBytesExact(normalized, maxOf(MAX_TEXT_BYTES, bytes.size.toLong() + 1024L))
+                        if (existing != null && existing.contentEquals(bytes)) {
+                            log { "PUT text accepted after lost response (exact read-back match): $normalized" }
+                            retryPolicy.recordSuccess()
+                            return
+                        }
+                    }
+                    throw e
+                }
+                attempt++
+            }
         }
-        requireRemoteSize(normalized, bytes.size.toLong())
     }
 
     override fun existsStrict(path: String): Boolean {
@@ -677,6 +994,9 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     override fun listEntriesStrict(dir: String): List<SnapshotRemoteStore.RemoteEntry>? {
         val normalized = normalizedRemotePath(dir)
         val responses = propfind(normalized, 1) ?: return null
+        if (normalized.isNotEmpty()) {
+            recordExistingDir(normalized)
+        }
         val baseUrl: HttpUrl = getPath(normalized).let { if (it.endsWith("/")) it else "$it/" }.toHttpUrl()
         val targetSegments = baseUrl.pathSegments.filter { it.isNotEmpty() }
         val result = mutableListOf<SnapshotRemoteStore.RemoteEntry>()
@@ -693,6 +1013,10 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
                 throw IOException("Invalid WebDAV child name in href: ${response.href}")
             }
             val isDirectory = response.isDirectory || response.href.endsWith("/")
+            if (isDirectory) {
+                val childPath = if (normalized.isEmpty()) name else "$normalized/$name"
+                knownExistingDirs.add(childPath)
+            }
             result += SnapshotRemoteStore.RemoteEntry(
                 name = name,
                 size = if (isDirectory) -1L else response.size,
@@ -711,16 +1035,8 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         if (normalized.substringAfterLast('/') == FileSnapshotChainUtil.HEAD_FILE_NAME) {
             return headPublisher().read(normalized)
         }
-        val request = davRequest(path = normalized, method = "GET")
-        val response = requireHttpClient().newCall(request).execute()
-        if (response.code == 404) {
-            response.close()
-            return null
-        }
-        response.use {
-            if (!it.isSuccessful) throw httpFailure("GET", normalized, it)
-            return readResponseBytes(it, MAX_TEXT_BYTES).toString(Charsets.UTF_8)
-        }
+        val bytes = readRemoteBytesExact(normalized, MAX_TEXT_BYTES) ?: return null
+        return bytes.toString(Charsets.UTF_8)
     }
 
     override fun openInputStreamStrict(path: String): InputStream? {
@@ -728,23 +1044,25 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         if (normalized.substringAfterLast('/') == FileSnapshotChainUtil.HEAD_FILE_NAME) {
             return headPublisher().read(normalized)?.byteInputStream(Charsets.UTF_8)
         }
-        val request = davRequest(path = normalized, method = "GET")
-        val response = requireHttpClient().newCall(request).execute()
-        if (response.code == 404) {
-            response.close()
-            return null
+        return executeMetadataWithRetry("GET-stream", normalized) {
+            val request = davRequest(path = normalized, method = "GET")
+            val response = requireStreamReadClient().newCall(request).execute()
+            if (response.code == 404) {
+                response.close()
+                return@executeMetadataWithRetry null
+            }
+            if (!response.isSuccessful) {
+                val error = httpFailure("GET", normalized, response)
+                response.close()
+                throw error
+            }
+            val body = response.body
+            if (body == null) {
+                response.close()
+                throw IOException("WebDAV GET returned an empty response body for $normalized")
+            }
+            ResponseInputStream(response, body.byteStream())
         }
-        if (!response.isSuccessful) {
-            val error = httpFailure("GET", normalized, response)
-            response.close()
-            throw error
-        }
-        val body = response.body
-        if (body == null) {
-            response.close()
-            throw IOException("WebDAV GET returned an empty response body for $normalized")
-        }
-        return ResponseInputStream(response, body.byteStream())
     }
 
     override fun writeNewTextStrict(path: String, text: String) {
@@ -770,19 +1088,72 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         try {
             spool.outputStream().buffered(64 * 1024).use(producer)
             val normalized = normalizedRemotePath(path)
-            mkdirsStrict(parentRemotePath(normalized))
+            val parentDir = parentRemotePath(normalized)
+            val expectedSize = spool.length()
+            mkdirsStrict(parentDir)
             if (existsStrict(normalized)) throw IOException("Remote file already exists: $normalized")
-            val request = davRequest(
-                path = normalized,
-                method = "PUT",
-                body = CountingFileRequestBody(spool, contentType.toMediaType()) { _, _ -> },
-                headers = mapOf("If-None-Match" to "*"),
-            )
-            // An ambiguous PUT result never authorizes deleting the immutable target.
-            requireStrictWriteClient(upload = true).newCall(request).execute().use { response ->
-                if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
+            var attempt = 0
+            var repairedMissingParent = false
+            while (true) {
+                val body = CountingFileRequestBody(
+                    file = spool,
+                    contentType = contentType.toMediaType(),
+                    rateLimiter = uploadPacer::acquireRateTokens,
+                ) { _, _ -> }
+                val request = davRequest(
+                    path = normalized,
+                    method = "PUT",
+                    body = body,
+                    headers = mapOf("If-None-Match" to "*"),
+                )
+                try {
+                    // An ambiguous PUT result never authorizes deleting the immutable target.
+                    requireUploadCallClient(expectedSize, followRedirects = false).newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) throw httpFailure("PUT", normalized, response)
+                    }
+                    requireRemoteSize(normalized, expectedSize)
+                    retryPolicy.recordSuccess()
+                    return
+                } catch (e: IOException) {
+                    if (e is WebDavHttpException && (e.statusCode == 404 || e.statusCode == 409) &&
+                        !repairedMissingParent && parentDir.isNotEmpty()
+                    ) {
+                        repairedMissingParent = true
+                        invalidateDirCache(parentDir)
+                        if (probeEntry(parentDir) == null) {
+                            log { "PUT stream got HTTP ${e.statusCode} because parent dir was missing; recreating $parentDir" }
+                            mkdirsStrict(parentDir)
+                            continue
+                        }
+                    }
+                    val decision = retryPolicy.evaluateRetry(e, attempt)
+                    if (!decision.shouldRetry) throw e
+                    when (decision.category) {
+                        WebDavRetryPolicy.RetryCategory.RATE_LIMITED ->
+                            uploadPacer.onRateLimitSignal(decision.statusCode ?: 429)
+                        WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO ->
+                            uploadPacer.onTransientFailureSignal()
+                        WebDavRetryPolicy.RetryCategory.NON_RETRYABLE -> Unit
+                    }
+                    if (decision.statusCode == null ||
+                        decision.delayMs >= WebDavRetryPolicy.LONG_BACKOFF_EVICT_POOL_THRESHOLD_MS
+                    ) {
+                        evictConnectionPools()
+                    }
+                    log {
+                        "PUT stream retry path=$normalized attempt=${attempt + 1}/${decision.maxRetries} " +
+                            "category=${decision.category} code=${decision.statusCode} written=${body.bytesWritten}/$expectedSize " +
+                            "escalated=${decision.escalated} backoffMs=${decision.delayMs}"
+                    }
+                    retryPolicy.sleep(decision.delayMs)
+                    val remoteSize = remoteSizeStrict(normalized, resetEscalationOnSuccess = false)
+                    if (remoteSize != null) {
+                        // Never delete immutable manifest/stream files on ambiguous result.
+                        throw e
+                    }
+                    attempt++
+                }
             }
-            requireRemoteSize(normalized, spool.length())
         } finally {
             spool.delete()
         }
@@ -793,38 +1164,257 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         remoteDir: String,
         onUploading: (Long, Long) -> Unit,
     ) {
+        uploadNewFileStrict(localFile, remoteDir, SnapshotRemoteStore.UploadOptions(), onUploading)
+    }
+
+    override fun uploadNewFileStrict(
+        localFile: File,
+        remoteDir: String,
+        options: SnapshotRemoteStore.UploadOptions,
+        onUploading: (Long, Long) -> Unit,
+    ) {
         if (!localFile.isFile) throw IOException("Local upload file does not exist: ${localFile.path}")
+        val expectedSize = localFile.length()
         val dir = normalizedRemotePath(remoteDir)
         val remotePath = if (dir.isEmpty()) localFile.name else "$dir/${localFile.name}"
         mkdirsStrict(dir)
-        val delays = longArrayOf(500L, 1500L)
-        var lastError: IOException? = null
-        for (attempt in 0..delays.size) {
+
+        // M2: 批量预检确认目标不存在时，首次尝试跳过逐卷 existsStrict，依赖 If-None-Match: *
+        if (!options.skipInitialExistsCheck) {
             if (existsStrict(remotePath)) throw IOException("Remote file already exists: $remotePath")
+        }
+
+        val ownershipConfirmed = options.ownedUnreferencedTarget
+        var attempt = 0
+        var repairedMissingParent = false
+
+        while (true) {
+            val startedAtMs = System.currentTimeMillis()
+            val requestBody = CountingFileRequestBody(
+                file = localFile,
+                contentType = null,
+                rateLimiter = uploadPacer::acquireRateTokens,
+            ) { written, total -> onUploading(written, total) }
             val request = davRequest(
                 path = remotePath,
                 method = "PUT",
-                body = CountingFileRequestBody(localFile, null) { written, total -> onUploading(written, total) },
+                body = requestBody,
                 headers = mapOf("If-None-Match" to "*"),
             )
             try {
-                // PUT 失败（包括 412 或响应丢失）不能证明文件属于本次请求，禁止删除目标。
-                requireStrictWriteClient(upload = true).newCall(request).execute().use { response ->
+                requireUploadCallClient(expectedSize, followRedirects = false).newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
-                        val err = httpFailure("PUT", remotePath, response)
-                        if (response.code !in 500..599 && response.code != 429) throw err
-                        throw err
+                        throw httpFailure("PUT", remotePath, response)
                     }
                 }
-                requireRemoteSize(remotePath, localFile.length())
+                val verifiedSize = requireRemoteSizeOrNull(remotePath, expectedSize)
+                if (verifiedSize != expectedSize) {
+                    throw PartialRemoteFileException(remotePath, verifiedSize, expectedSize)
+                }
+                retryPolicy.recordSuccess()
+                uploadPacer.onPartSuccess(expectedSize, (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L))
                 return
             } catch (e: IOException) {
-                lastError = e
-                if (attempt >= delays.size || existsStrict(remotePath)) throw e
-                Thread.sleep(delays[attempt])
+                val written = requestBody.bytesWritten
+
+                // M1 自愈：若目标目录在缓存命中后被外部删除，PUT 返回 404/409 时清缓存重建目录并立即重试一次
+                if (e is WebDavHttpException && (e.statusCode == 404 || e.statusCode == 409) &&
+                    !repairedMissingParent && dir.isNotEmpty()
+                ) {
+                    repairedMissingParent = true
+                    invalidateDirCache(dir)
+                    if (probeEntry(dir) == null) {
+                        val msg = "PUT got HTTP ${e.statusCode} due to missing directory; recreating dir=$dir"
+                        log { msg }
+                        options.onStatus(msg)
+                        mkdirsStrict(dir)
+                        continue
+                    }
+                }
+
+                // 2xx 假成功截断（远端大小不符或文件消失）
+                if (e is PartialRemoteFileException) {
+                    if (!ownershipConfirmed) {
+                        throw IOException(
+                            "Remote file size mismatch for $remotePath: actual=${e.actualSize} expected=${e.expectedSize}"
+                        )
+                    }
+                    val syntheticIo = IOException("Remote truncated after 2xx: actual=${e.actualSize} expected=${e.expectedSize}")
+                    val decision = retryPolicy.evaluateRetry(
+                        java.io.EOFException(syntheticIo.message),
+                        attempt,
+                    )
+                    if (e.actualSize != null) {
+                        deleteOwnedPartialAndConfirmAbsent(remotePath, e.actualSize, expectedSize, options.onStatus)
+                    }
+                    if (!decision.shouldRetry) throw e
+                    uploadPacer.onTransientFailureSignal()
+                    evictConnectionPools()
+                    val msg = "PUT 2xx-truncated retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
+                        "written=$written/$expectedSize remoteSize=${e.actualSize} backoffMs=${decision.delayMs}"
+                    log { msg }
+                    options.onStatus(msg)
+                    retryPolicy.sleep(decision.delayMs)
+                    attempt++
+                    continue
+                }
+
+                // B1 统一错误分类与退避
+                val decision = retryPolicy.evaluateRetry(e, attempt)
+                if (decision.category == WebDavRetryPolicy.RetryCategory.NON_RETRYABLE) {
+                    log {
+                        "PUT non-retryable failure path=$remotePath attempt=$attempt code=${decision.statusCode} " +
+                            "written=$written/$expectedSize: ${e.message}"
+                    }
+                    throw e
+                }
+
+                when (decision.category) {
+                    WebDavRetryPolicy.RetryCategory.RATE_LIMITED ->
+                        uploadPacer.onRateLimitSignal(decision.statusCode ?: 429)
+                    WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO ->
+                        uploadPacer.onTransientFailureSignal()
+                    WebDavRetryPolicy.RetryCategory.NON_RETRYABLE -> Unit
+                }
+
+                if (decision.statusCode == null ||
+                    decision.delayMs >= WebDavRetryPolicy.LONG_BACKOFF_EVICT_POOL_THRESHOLD_MS
+                ) {
+                    evictConnectionPools()
+                }
+
+                if (decision.category == WebDavRetryPolicy.RetryCategory.RATE_LIMITED) {
+                    if (!decision.shouldRetry) {
+                        log {
+                            "PUT rate-limit retries exhausted path=$remotePath attempt=$attempt " +
+                                "code=${decision.statusCode} written=$written/$expectedSize"
+                        }
+                        throw e
+                    }
+                    val waitMsg = "PUT rate-limited retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
+                        "code=${decision.statusCode} written=$written/$expectedSize backoffMs=${decision.delayMs}"
+                    log { waitMsg }
+                    options.onStatus(waitMsg)
+                    // 限流先冷却退避，避免立即 PROPFIND/DELETE 再次激怒 WAF
+                    retryPolicy.sleep(decision.delayMs)
+                    val remoteSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                    when {
+                        remoteSize == null -> {
+                            attempt++
+                            continue
+                        }
+                        remoteSize != expectedSize -> {
+                            if (!ownershipConfirmed) {
+                                log {
+                                    "PUT partial remote file without ownership proof path=$remotePath " +
+                                        "remoteSize=$remoteSize expected=$expectedSize"
+                                }
+                                throw e
+                            }
+                            deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
+                            attempt++
+                            continue
+                        }
+                        else -> {
+                            // 显式 418/429/503 拒绝后远端却出现完整大小文件：拒绝接受并中止，防数据异常
+                            throw IOException(
+                                "Unexpected full-sized remote file after HTTP ${decision.statusCode}: $remotePath (size=$remoteSize)",
+                                e,
+                            )
+                        }
+                    }
+                } else {
+                    // TRANSIENT_SERVER_OR_IO：先探测远端，区分 404 / 残缺卷 / 发完丢回包
+                    val remoteSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                    val probeLabel = when {
+                        remoteSize == null -> "absent"
+                        remoteSize == expectedSize -> "full($remoteSize)"
+                        else -> "partial($remoteSize)"
+                    }
+                    when {
+                        remoteSize == null -> {
+                            if (!decision.shouldRetry) {
+                                log {
+                                    "PUT transient retries exhausted path=$remotePath attempt=$attempt " +
+                                        "code=${decision.statusCode} written=$written/$expectedSize probeResult=$probeLabel"
+                                }
+                                throw e
+                            }
+                            val msg = "PUT transient retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
+                                "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
+                                "backoffMs=${decision.delayMs} probeResult=$probeLabel"
+                            log { msg }
+                            options.onStatus(msg)
+                            retryPolicy.sleep(decision.delayMs)
+                            attempt++
+                            continue
+                        }
+
+                        remoteSize == expectedSize -> {
+                            if (written < expectedSize) {
+                                throw IOException(
+                                    "Remote size ($remoteSize) matches expected ($expectedSize) but client only wrote $written bytes for $remotePath",
+                                    e,
+                                )
+                            }
+                            if (e !is WebDavHttpException && ownershipConfirmed) {
+                                // 客户端已完整写出全部字节且仅因断连/超时丢回包，复核一次远端大小一致即可接受
+                                val reconfirmed = remoteSizeStrict(remotePath)
+                                if (reconfirmed == expectedSize) {
+                                    val msg = "PUT accepted after lost response path=$remotePath written=$written " +
+                                        "remoteSize=$reconfirmed attempt=$attempt"
+                                    log { msg }
+                                    options.onStatus(msg)
+                                    retryPolicy.recordSuccess()
+                                    uploadPacer.onPartSuccess(expectedSize, (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L))
+                                    return
+                                }
+                            }
+                            // 若收到显式 5xx 但远端落了同尺寸文件且我们拥有独占归属，保守删掉重传避免半坏内容
+                            if (e is WebDavHttpException && ownershipConfirmed && decision.shouldRetry) {
+                                deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
+                                val msg = "PUT server-error full-size cleanup retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
+                                    "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
+                                    "backoffMs=${decision.delayMs} probeResult=cleaned_full"
+                                log { msg }
+                                options.onStatus(msg)
+                                retryPolicy.sleep(decision.delayMs)
+                                attempt++
+                                continue
+                            }
+                            throw e
+                        }
+
+                        else -> {
+                            // remoteSize != expectedSize（0 字节或截断残缺卷）
+                            if (!ownershipConfirmed) {
+                                log {
+                                    "PUT partial remote file without ownership proof path=$remotePath " +
+                                        "written=$written/$expectedSize probeResult=$probeLabel"
+                                }
+                                throw e
+                            }
+                            deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
+                            if (!decision.shouldRetry) {
+                                log {
+                                    "PUT retries exhausted after partial cleanup path=$remotePath attempt=$attempt " +
+                                        "code=${decision.statusCode} written=$written/$expectedSize probeResult=$probeLabel"
+                                }
+                                throw e
+                            }
+                            val msg = "PUT partial-cleaned retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
+                                "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
+                                "backoffMs=${decision.delayMs} probeResult=deleted_$probeLabel"
+                            log { msg }
+                            options.onStatus(msg)
+                            retryPolicy.sleep(decision.delayMs)
+                            attempt++
+                            continue
+                        }
+                    }
+                }
             }
         }
-        throw lastError ?: IOException("Upload failed for $remotePath")
     }
 
     override fun replaceTextStrict(path: String, text: String) {
@@ -894,11 +1484,17 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     )
 
     override fun deleteFileStrict(path: String) {
+        deleteFileStrictInternal(path, resetEscalationOnSuccess = true)
+    }
+
+    private fun deleteFileStrictInternal(path: String, resetEscalationOnSuccess: Boolean) {
         val normalized = normalizedRemotePath(path)
-        val request = davRequest(path = normalized, method = "DELETE")
-        requireStrictWriteClient().newCall(request).execute().use { response ->
-            if (response.code == 404) return
-            if (!response.isSuccessful) throw httpFailure("DELETE", normalized, response)
+        executeMetadataWithRetry("DELETE", normalized, resetEscalationOnSuccess = resetEscalationOnSuccess) {
+            val request = davRequest(path = normalized, method = "DELETE")
+            requireStrictWriteClient().newCall(request).execute().use { response ->
+                if (response.code == 404) return@executeMetadataWithRetry
+                if (!response.isSuccessful) throw httpFailure("DELETE", normalized, response)
+            }
         }
     }
 
@@ -907,39 +1503,89 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         require(normalized.isNotEmpty() && normalized != "/" && normalized.split('/').none { it == ".." || it == "." }) {
             "Refusing to recursively delete root or unsafe remote path: '$dir'"
         }
+        invalidateDirCache(normalized)
         val entries = listEntriesStrict(normalized) ?: return
         entries.forEach { entry ->
             val child = "$normalized/${entry.name}"
             if (entry.isDirectory) deleteDirRecursivelyStrict(child) else deleteFileStrict(child)
         }
-        val request = davRequest(path = normalized, method = "DELETE")
-        requireStrictWriteClient().newCall(request).execute().use { response ->
-            if (response.code == 404) return
-            if (!response.isSuccessful) throw httpFailure("DELETE", normalized, response)
+        executeMetadataWithRetry("DELETE", normalized) {
+            val request = davRequest(path = normalized, method = "DELETE")
+            requireStrictWriteClient().newCall(request).execute().use { response ->
+                if (response.code == 404) return@executeMetadataWithRetry
+                if (!response.isSuccessful) throw httpFailure("DELETE", normalized, response)
+            }
+        }
+        invalidateDirCache(normalized)
+    }
+
+    private fun mkcolSingle(normalized: String): MkcolOutcome =
+        executeMetadataWithRetry("MKCOL", normalized) {
+            val request = davRequest(
+                path = normalized,
+                method = "MKCOL",
+                body = ByteArray(0).toRequestBody(null),
+            )
+            requireStrictWriteClient().newCall(request).execute().use { response ->
+                when {
+                    response.isSuccessful -> MkcolOutcome.CREATED
+                    response.code == 405 -> {
+                        val existing = probeEntry(normalized)
+                        if (existing != null && existing.isDirectory) {
+                            MkcolOutcome.ALREADY_EXISTS
+                        } else {
+                            throw httpFailure("MKCOL", normalized, response)
+                        }
+                    }
+                    response.code == 409 || response.code == 404 -> MkcolOutcome.MISSING_PARENT
+                    else -> throw httpFailure("MKCOL", normalized, response)
+                }
+            }
+        }
+
+    private fun ensureDirLeafFirst(normalized: String) {
+        if (normalized.isEmpty()) return
+        if (normalized in knownExistingDirs) return
+        val existing = probeEntry(normalized)
+        if (existing != null) {
+            if (!existing.isDirectory) {
+                throw IOException("Remote path exists and is not a directory: $normalized")
+            }
+            recordExistingDir(normalized)
+            return
+        }
+        when (mkcolSingle(normalized)) {
+            MkcolOutcome.CREATED, MkcolOutcome.ALREADY_EXISTS -> {
+                recordExistingDir(normalized)
+                return
+            }
+            MkcolOutcome.MISSING_PARENT -> {
+                val parent = parentRemotePath(normalized)
+                if (parent.isEmpty()) {
+                    throw IOException("WebDAV MKCOL failed for $normalized: parent does not exist at root")
+                }
+                invalidateDirCache(parent)
+                ensureDirLeafFirst(parent)
+                when (mkcolSingle(normalized)) {
+                    MkcolOutcome.CREATED, MkcolOutcome.ALREADY_EXISTS -> recordExistingDir(normalized)
+                    MkcolOutcome.MISSING_PARENT -> {
+                        // 某些服务端在并发已建好目录时返回 409，再严格探测确认一次
+                        val recheck = probeEntry(normalized)
+                        if (recheck != null && recheck.isDirectory) {
+                            recordExistingDir(normalized)
+                        } else {
+                            throw IOException("WebDAV MKCOL failed for $normalized after creating parent $parent")
+                        }
+                    }
+                }
+            }
         }
     }
 
     override fun mkdirsStrict(dir: String) {
         val normalized = normalizedRemotePath(dir)
         if (normalized.isEmpty()) return
-        var current = ""
-        normalized.split('/').filter { it.isNotEmpty() }.forEach { segment ->
-            current = if (current.isEmpty()) segment else "$current/$segment"
-            if (!existsStrict(current)) {
-                val request = davRequest(
-                    path = current,
-                    method = "MKCOL",
-                    body = ByteArray(0).toRequestBody(null),
-                )
-                requireStrictWriteClient().newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        // 并发创建时 MKCOL 可能返回 405；只有再次严格确认目录已存在才接受。
-                        if (response.code != 405 || !existsStrict(current)) {
-                            throw httpFailure("MKCOL", current, response)
-                        }
-                    }
-                }
-            }
-        }
+        if (normalized in knownExistingDirs) return
+        ensureDirLeafFirst(normalized)
     }
 }

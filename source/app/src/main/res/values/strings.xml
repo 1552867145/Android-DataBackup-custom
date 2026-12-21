@@ -239,11 +239,11 @@
     <string name="snapshot_failed">Verification failed. Check the active WebDAV account and archive.</string>
     <string name="cloud_split_size">Cloud split size</string>
     <string name="cloud_split_size_desc">Archives larger than this are split into volumes when uploading</string>
-    <string name="cloud_split_size_help">Only affects cloud uploads: when an archive is larger than this size, it is split into several volumes before uploading, which works around the single-file size limit of some drives (WebDAV and similar).
+    <string name="cloud_split_size_help">Only affects cloud uploads: when an archive is larger than this size, it is split into several volumes before uploading, which avoids single-file limits and long-connection timeouts on WebDAV or cloud gateways.
 
-Local backups are not affected — the local archive always stays one complete file. When restoring, the volumes are downloaded in order and merged automatically, so the data is identical to an unsplit archive.
+Local backups are not affected — the local archive always stays one complete file. When restoring, volumes are streamed in order automatically, so data is identical to an unsplit archive.
 
-Off by default. For intermittent WebDAV connections, try 256 MB or 512 MB. Smaller volumes reduce how much data needs to be sent again if a transfer fails.</string>
+Recommended: 512 MB for WebDAV / cloud drive gateways (balanced single-request duration and retry cost); 1 GB–2 GB for fast local LAN NAS. 128 MB / 256 MB creates too many small volumes for tens-of-GB apps, while 4 GB increases long-connection timeout risk.</string>
     <string name="cloud_split_size_128m" translatable="false">128 MB</string>
     <string name="cloud_split_size_256m" translatable="false">256 MB</string>
     <string name="cloud_split_size_512m" translatable="false">512 MB</string>

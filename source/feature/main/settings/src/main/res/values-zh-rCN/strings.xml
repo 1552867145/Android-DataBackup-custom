@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- S1: 云端分卷推荐指引 -->
+    <string name="cloud_split_size_rec_512m">推荐（网盘网关 / WebDAV 代理优先）</string>
+    <string name="cloud_split_size_rec_1g">适合局域网高速 NAS</string>
+    <string name="cloud_split_size_note_small">几十 GB 大包下分卷文件数较多</string>
+    <string name="cloud_split_size_note_4g">单卷持连较长，超时风险较高</string>
+
+    <!-- T1 + T3: 云端分卷上传基础间隔 -->
+    <string name="cloud_upload_part_interval">云端分卷上传间隔</string>
+    <string name="cloud_upload_part_interval_desc">各分卷之间的基础停顿时间（遇到限流/连续超时时仍会自动自适应降速）</string>
+    <string name="cloud_upload_part_interval_help">设置上传多个分卷之间的基础停顿时间（附带随机抖动）。
+
+默认「自动（0 秒）」：纯局域网/NAS 无风控后端跑满速、零损耗；若会话中触发 418/429/503 限流或连续超时，自适应限速仍会自动拉大卷间间隔并降速。
+
+如对端风控较严，可预设 2 秒或 5 秒，从首卷起平滑请求突刺。</string>
+    <string name="cloud_upload_part_interval_auto">自动（0 秒，自适应）</string>
+    <string name="cloud_upload_part_interval_2s">2 秒（轻度平滑）</string>
+    <string name="cloud_upload_part_interval_5s">5 秒（稳健）</string>
+    <string name="cloud_upload_part_interval_10s">10 秒（保守）</string>
+</resources>

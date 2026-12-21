@@ -593,9 +593,15 @@ class SnapshotCommitCoordinator(
 
         val dir = objectDir(obj.objectId)
         store.mkdirsStrict(dir)
+        val uploadOptions = SnapshotRemoteStore.UploadOptions(
+            skipInitialExistsCheck = true,
+            ownedUnreferencedTarget = true,
+            onStatus = onProgress,
+        )
         obj.parts.forEachIndexed { index, part ->
+            store.awaitInterPartPacing(index, onProgress)
             onProgress("Uploading ${obj.objectId} ${index + 1}/${obj.parts.size}: ${part.name}")
-            store.uploadNewFileStrict(upload.partFiles.getValue(part.name), dir)
+            store.uploadNewFileStrict(upload.partFiles.getValue(part.name), dir, uploadOptions)
         }
         val sidecarPath = "$dir/${obj.archiveName}.md5"
         onProgress("Uploading ${obj.objectId} md5 sidecar")

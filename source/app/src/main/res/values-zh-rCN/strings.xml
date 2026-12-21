@@ -231,11 +231,11 @@
     <string name="snapshot_failed">校验失败，请检查当前 WebDAV 账户及快照完整性。</string>
     <string name="cloud_split_size">云端分卷大小</string>
     <string name="cloud_split_size_desc">超过该大小的备份会分卷上传到云端</string>
-    <string name="cloud_split_size_help">只影响云端上传：归档超过该大小时，上传前会切成多个分卷，用于绕开部分网盘（WebDAV 等）的单文件大小限制。
+    <string name="cloud_split_size_help">只影响云端上传：归档超过该大小时，上传前会切成多个分卷，用于绕开网盘单文件限制并缩短单次连接持续时间。
 
-本机备份不受影响，本地始终是一个完整文件；恢复时会按顺序下载各分卷并自动合并，数据与不分卷时完全一致。
+本机备份不受影响，本地始终是一个完整文件；恢复时会按顺序流式读取各分卷，数据与不分卷时完全一致。
 
-默认关闭。WebDAV 连接不稳定时，建议选 256 MB 或 512 MB。分卷越小，单卷失败后需要重传的数据量越少。</string>
+推荐建议：网盘网关 / WebDAV 代理场景推荐 512 MB（单卷传输时间与重传代价更均衡）；纯局域网高速 NAS 可选 1 GB–2 GB。128 MB / 256 MB 在几十 GB 大包下会产生过多文件数，4 GB 单次持连过长易触发超时。</string>
     <string name="cloud_split_size_1g">1 GB</string>
     <string name="cloud_split_size_2g">2 GB</string>
     <string name="cloud_split_size_4g">4 GB</string>

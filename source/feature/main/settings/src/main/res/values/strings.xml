@@ -1,4 +1,23 @@
 <resources>
     <!-- 库内占位默认值（库 lint 需要有效格式串），运行时被 app 模块的同名资源覆盖 -->
     <string name="fix_ownership_report">Found %1$d mismatched directories: fixed %2$d, failed %3$d</string>
+
+    <!-- S1: Cloud split size recommendations -->
+    <string name="cloud_split_size_rec_512m">Recommended for WebDAV / cloud gateways</string>
+    <string name="cloud_split_size_rec_1g">Good for fast LAN NAS</string>
+    <string name="cloud_split_size_note_small">Many volumes for tens-of-GB archives</string>
+    <string name="cloud_split_size_note_4g">Higher long-connection timeout risk</string>
+
+    <!-- T1 + T3: Cloud upload inter-part interval -->
+    <string name="cloud_upload_part_interval">Cloud upload part interval</string>
+    <string name="cloud_upload_part_interval_desc">Base pause between split volumes (adaptive backoff still slows down on rate limits)</string>
+    <string name="cloud_upload_part_interval_help">Sets a base pause between uploading split volumes.
+
+Default is Auto (0s): full speed on local LAN/NAS with no extra delay. If the server returns rate-limit errors (418/429/503) or repeated timeouts, adaptive pacing automatically adds pauses and reduces upload speed.
+
+For strict cloud gateways, setting 2s or 5s helps smooth out per-volume bursts from the start.</string>
+    <string name="cloud_upload_part_interval_auto">Auto (0s, adaptive)</string>
+    <string name="cloud_upload_part_interval_2s">2s (gentle)</string>
+    <string name="cloud_upload_part_interval_5s">5s (steady)</string>
+    <string name="cloud_upload_part_interval_10s">10s (conservative)</string>
 </resources>

@@ -5,9 +5,12 @@ import androidx.annotation.StringRes
 import com.xayah.core.database.dao.CloudDao
 import com.xayah.core.datastore.readCloudActivatedAccountName
 import com.xayah.core.datastore.readCloudSplitSize
+import com.xayah.core.datastore.readCloudUploadPartIntervalSec
 import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.WebDavRetryPolicy
 import com.xayah.core.network.client.getCloud
+import com.xayah.core.util.SnapshotRemoteStore
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.CloudRestoreCacheUtil
 import com.xayah.core.util.LogUtil
@@ -43,22 +46,40 @@ class CloudRepository @Inject constructor(
         private const val UPLOAD_RETRY_DELAY_MS = 10_000L
     }
 
-    /** 上传单个文件，失败重试 [UPLOAD_MAX_ATTEMPTS] 次；取消立即透传 */
+    /** 上传单个文件：接入统一退避分类（不可重试码零重试、418/429/503 长退避与 Retry-After、连续 500/IO 升级）；取消立即透传 */
     private suspend fun uploadWithRetry(client: CloudClient, src: String, dstDir: String, onUploading: (Long, Long) -> Unit, out: MutableList<String>) {
+        val retryPolicy = WebDavRetryPolicy()
         var attempt = 0
         while (true) {
             currentCoroutineContext().ensureActive()
-            attempt++
             try {
                 client.upload(src = src, dst = dstDir, onUploading = onUploading)
+                retryPolicy.recordSuccess()
                 return
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                if (attempt >= UPLOAD_MAX_ATTEMPTS) throw e
-                val waitMs = UPLOAD_RETRY_DELAY_MS * attempt
-                out.add(log { "Upload failed for ${PathUtil.getFileName(src)} (attempt $attempt/$UPLOAD_MAX_ATTEMPTS): ${e.message}, retry in ${waitMs}ms" })
+                val decision = retryPolicy.evaluateRetry(e, attempt)
+                // 非 WebDAV 客户端（如 FTP/SMB/SFTP）的普通 IOException 若未命中结构化分类，保留既有 3 次短重试兜底
+                val isNonWebDavFallback = decision.category == WebDavRetryPolicy.RetryCategory.NON_RETRYABLE &&
+                    decision.statusCode == null &&
+                    client !is SnapshotRemoteStore &&
+                    attempt < UPLOAD_MAX_ATTEMPTS - 1
+                val waitMs = when {
+                    decision.shouldRetry -> decision.delayMs
+                    isNonWebDavFallback -> UPLOAD_RETRY_DELAY_MS * (attempt + 1)
+                    else -> throw e
+                }
+                val maxLabel = if (decision.shouldRetry) decision.maxRetries else UPLOAD_MAX_ATTEMPTS - 1
+                out.add(
+                    log {
+                        "Upload failed for ${PathUtil.getFileName(src)} " +
+                            "(retry ${attempt + 1}/$maxLabel, category=${decision.category}, code=${decision.statusCode}, " +
+                            "escalated=${decision.escalated}): ${e.message}, retry in ${waitMs}ms"
+                    }
+                )
                 delay(waitMs)
+                attempt++
             }
         }
     }
@@ -684,7 +705,11 @@ class CloudRepository @Inject constructor(
     suspend fun getClient(name: String? = null): Pair<CloudClient, CloudEntity> {
         val entity = queryByName(name ?: context.readCloudActivatedAccountName().first())
         if (entity != null) if (entity.remote.isEmpty()) throw IllegalAccessException("${entity.name}: Remote directory is not set.")
-        val client = entity?.getCloud()?.apply { connect() } ?: throw NullPointerException("Client is null.")
+        val baseIntervalMs = context.readCloudUploadPartIntervalSec().first().coerceIn(0, 60) * 1000L
+        val client = entity?.getCloud()?.apply {
+            connect()
+            (this as? SnapshotRemoteStore)?.configureUploadPacing(baseIntervalMs)
+        } ?: throw NullPointerException("Client is null.")
         return client to entity
     }
 
@@ -700,10 +725,16 @@ class CloudRepository @Inject constructor(
 
     suspend fun withActivatedClients(block: suspend (clients: List<Pair<CloudClient, CloudEntity>>) -> Unit) = run {
         val clients: MutableList<Pair<CloudClient, CloudEntity>> = mutableListOf()
+        val baseIntervalMs = context.readCloudUploadPartIntervalSec().first().coerceIn(0, 60) * 1000L
         try {
             cloudDao.queryActivated().forEach {
                 if (it.remote.isEmpty()) throw IllegalAccessException("${it.name}: Remote directory is not set.")
-                clients.add(it.getCloud().apply { connect() } to it)
+                clients.add(
+                    it.getCloud().apply {
+                        connect()
+                        (this as? SnapshotRemoteStore)?.configureUploadPacing(baseIntervalMs)
+                    } to it
+                )
             }
             block(clients)
         } finally {

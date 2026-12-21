@@ -21,6 +21,8 @@ val KeySortIndexFiles = intPreferencesKey("sort_index_files")
 val KeyMediaRestoreConflictStrategy = intPreferencesKey("media_restore_conflict_strategy")
 /** 文件备份遇到已有主备份时的策略，存 [MediaBackupStrategy.id]（默认 0 = 替换）。 */
 val KeyMediaBackupStrategy = intPreferencesKey("media_backup_strategy")
+/** 云端分卷上传基础卷间间隔（秒，T1；默认 0 表示无基础停顿，由自适应 T3 仅在风控/超时时自动拉大间隔）。 */
+val KeyCloudUploadPartIntervalSec = intPreferencesKey("cloud_upload_part_interval_sec")
 
 
 // -----------------------------------------Read-----------------------------------------
@@ -36,6 +38,7 @@ fun Context.readSortIndexApps() = readStoreInt(key = KeySortIndexApps, defValue 
 fun Context.readSortIndexFiles() = readStoreInt(key = KeySortIndexFiles, defValue = 0)
 /** 返回策略 id；用 `RestoreConflictStrategy.fromId()` 转换，未知值自动回落到「替换」。 */
 fun Context.readMediaRestoreConflictStrategy() = readStoreInt(key = KeyMediaRestoreConflictStrategy, defValue = 0)
+fun Context.readCloudUploadPartIntervalSec() = readStoreInt(key = KeyCloudUploadPartIntervalSec, defValue = 0)
 
 /**
  * 文件备份策略。Phase 2 之前是布尔开关 `KeyPreserveMediaBackups`；新键从未写入时
@@ -67,3 +70,5 @@ suspend fun Context.saveSortIndexApps(value: Int) = saveStoreInt(key = KeySortIn
 suspend fun Context.saveSortIndexFiles(value: Int) = saveStoreInt(key = KeySortIndexFiles, value = value)
 suspend fun Context.saveMediaRestoreConflictStrategy(id: Int) = saveStoreInt(key = KeyMediaRestoreConflictStrategy, value = id)
 suspend fun Context.saveMediaBackupStrategy(id: Int) = saveStoreInt(key = KeyMediaBackupStrategy, value = id)
+suspend fun Context.saveCloudUploadPartIntervalSec(seconds: Int) =
+    saveStoreInt(key = KeyCloudUploadPartIntervalSec, value = seconds.coerceIn(0, 60))

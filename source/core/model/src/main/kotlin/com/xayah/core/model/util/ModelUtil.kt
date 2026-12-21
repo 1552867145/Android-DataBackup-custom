@@ -131,8 +131,8 @@ fun shouldSuggestCloudSplit(cloudSplitSize: CloudSplitSize, archiveBytes: Long):
 
 /** 云端分卷提醒文案（[sizeText] 由调用方格式化） */
 fun cloudSplitSuggestion(sizeText: String): String =
-    "This archive is $sizeText and may exceed the drive's single-file limit. " +
-        "If the upload fails, turn on \"$CLOUD_SPLIT_HINT_MARK\" in Backup settings to upload it in volumes."
+    "This archive is $sizeText and may exceed the drive's single-file limit or trigger long-connection timeouts. " +
+        "Turn on \"$CLOUD_SPLIT_HINT_MARK\" in Backup settings (512 MB recommended for WebDAV / cloud gateways, 1 GB for LAN NAS)."
 
 fun defaultRestorePermissions(isHyperOs: Boolean): Boolean = isHyperOs.not()
 

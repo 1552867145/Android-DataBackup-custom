@@ -49,6 +49,7 @@ import com.xayah.core.datastore.readCompressionLevel
 import com.xayah.core.datastore.readCompressionThreads
 import com.xayah.core.datastore.readCompressionType
 import com.xayah.core.datastore.readCloudSplitSize
+import com.xayah.core.datastore.readCloudUploadPartIntervalSec
 import com.xayah.core.datastore.readKillAppOption
 import com.xayah.core.datastore.readMaxPreserveCount
 import com.xayah.core.datastore.readMaxPreserveMediaCount
@@ -57,6 +58,7 @@ import com.xayah.core.datastore.saveMediaBackupStrategy
 import com.xayah.core.datastore.saveCompressionLevel
 import com.xayah.core.datastore.saveCompressionThreads
 import com.xayah.core.datastore.saveCloudSplitSize
+import com.xayah.core.datastore.saveCloudUploadPartIntervalSec
 import com.xayah.core.datastore.saveKillAppOption
 import com.xayah.core.datastore.saveMaxPreserveCount
 import com.xayah.core.datastore.saveMaxPreserveMediaCount
@@ -134,13 +136,25 @@ fun PageBackupSettings() {
                 val splitSizeOptions = stringArrayResource(id = R.array.cloud_split_size_options)
                 val splitSizeDialogItems by remember(splitSizeOptions) {
                     mutableStateOf(splitSizeOptions.mapIndexed { index, s ->
-                        DialogRadioItem(enum = CloudSplitSize.indexOf(index), title = s, desc = null)
+                        val option = CloudSplitSize.indexOf(index)
+                        val desc = when (option) {
+                            CloudSplitSize.SIZE_128M, CloudSplitSize.SIZE_256M ->
+                                context.getString(R.string.cloud_split_size_note_small)
+                            CloudSplitSize.SIZE_512M ->
+                                context.getString(R.string.cloud_split_size_rec_512m)
+                            CloudSplitSize.SIZE_1G ->
+                                context.getString(R.string.cloud_split_size_rec_1g)
+                            CloudSplitSize.SIZE_4G ->
+                                context.getString(R.string.cloud_split_size_note_4g)
+                            else -> null
+                        }
+                        DialogRadioItem(enum = option, title = s, desc = desc)
                     })
                 }
 
                 val splitSize by context.readCloudSplitSize().collectAsStateWithLifecycle(initialValue = CloudSplitSize.DISABLED)
                 val splitSizeIndex by remember(splitSize) { mutableIntStateOf(splitSize.ordinal) }
-                // 行点击打开选择弹窗（关闭 / 128 MB / 256 MB / 512 MB / 1 GB / 2 GB / 4 GB）
+                // 行点击打开选择弹窗（关闭 / 128 MB / 256 MB / 512 MB [推荐] / 1 GB / 2 GB / 4 GB）
                 suspend fun pickSplitSize() {
                     val (state, selectedIndex) = dialogState.select(
                         title = context.getString(R.string.cloud_split_size),
@@ -178,6 +192,61 @@ fun PageBackupSettings() {
                     },
                 ) {
                     pickSplitSize()
+                }
+
+                // T1 + T3：可配基础卷间间隔（默认 0s 自适应）
+                val intervalValues = remember { listOf(0, 2, 5, 10) }
+                val intervalLabels = remember {
+                    listOf(
+                        context.getString(R.string.cloud_upload_part_interval_auto),
+                        context.getString(R.string.cloud_upload_part_interval_2s),
+                        context.getString(R.string.cloud_upload_part_interval_5s),
+                        context.getString(R.string.cloud_upload_part_interval_10s),
+                    )
+                }
+                val intervalDialogItems by remember(intervalLabels) {
+                    mutableStateOf(intervalValues.mapIndexed { idx, sec ->
+                        DialogRadioItem(enum = sec, title = intervalLabels[idx], desc = null)
+                    })
+                }
+                val currentIntervalSec by context.readCloudUploadPartIntervalSec().collectAsStateWithLifecycle(initialValue = 0)
+                val currentIntervalIndex = remember(currentIntervalSec) {
+                    intervalValues.indexOf(currentIntervalSec).takeIf { it >= 0 } ?: 0
+                }
+                Selectable(
+                    title = stringResource(id = R.string.cloud_upload_part_interval),
+                    value = stringResource(id = R.string.cloud_upload_part_interval_desc),
+                    current = intervalLabels[currentIntervalIndex],
+                    titleTrailingContent = {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(SizeTokens.Level16)
+                                .clickable {
+                                    scope.launch {
+                                        dialogState.open(
+                                            initialState = Unit,
+                                            title = context.getString(R.string.cloud_upload_part_interval),
+                                            icon = Icons.Outlined.Info,
+                                            confirmText = context.getString(R.string.got_it),
+                                            dismissText = context.getString(R.string.cancel),
+                                        ) { _ ->
+                                            Text(text = context.getString(R.string.cloud_upload_part_interval_help))
+                                        }
+                                    }
+                                },
+                        )
+                    },
+                ) {
+                    val (state, selectedIndex) = dialogState.select(
+                        title = context.getString(R.string.cloud_upload_part_interval),
+                        defIndex = currentIntervalIndex,
+                        items = intervalDialogItems,
+                    )
+                    if (state.isConfirm) {
+                        context.saveCloudUploadPartIntervalSec(intervalDialogItems[selectedIndex].enum!!)
+                    }
                 }
 
                 Switchable(
