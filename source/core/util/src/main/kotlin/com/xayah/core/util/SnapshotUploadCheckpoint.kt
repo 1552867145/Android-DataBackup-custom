@@ -3,6 +3,7 @@ package com.xayah.core.util
 import com.google.gson.GsonBuilder
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.security.DigestOutputStream
 import java.security.MessageDigest
@@ -237,7 +238,7 @@ class SnapshotCheckpointStore(
         )
     }
 
-    /** 校验本地分卷文件、压缩/序列化 manifest 与 v2 catalog 的存在性、大小与 SHA-256。 */
+    /** 校验本地分卷文件、md5 sidecar、对象拼接 MD5、压缩/序列化 manifest 与 v2 catalog 的存在性、大小与哈希。 */
     fun validateLocalArtifacts(loaded: Loaded): ValidationResult {
         val rec = loaded.record
         if (rec.expiresAt > 0L && clockMs() > rec.expiresAt) {
@@ -249,6 +250,7 @@ class SnapshotCheckpointStore(
         if (rec.`object`.parts.isEmpty()) {
             return ValidationResult(false, "Checkpoint object has no parts")
         }
+        val orderedPartFiles = ArrayList<File>(rec.`object`.parts.size)
         for (part in rec.`object`.parts) {
             val file = File(loaded.stagingDir, part.name)
             if (!file.isFile) {
@@ -257,6 +259,14 @@ class SnapshotCheckpointStore(
             if (file.length() != part.size) {
                 return ValidationResult(false, "Local part size mismatch: ${part.name} actual=${file.length()} expected=${part.size}")
             }
+            orderedPartFiles += file
+        }
+        val sidecarMd5 = FileSnapshotChainUtil.md5Token(rec.md5Text)
+        if (sidecarMd5 == null || !sidecarMd5.equals(rec.`object`.md5, ignoreCase = true)) {
+            return ValidationResult(
+                false,
+                "Local md5 sidecar mismatch: sidecar=$sidecarMd5 expected=${rec.`object`.md5}",
+            )
         }
         if (!loaded.manifestFile.isFile) {
             return ValidationResult(false, "Missing manifest spool: ${loaded.manifestFile.name}")
@@ -286,6 +296,19 @@ class SnapshotCheckpointStore(
             if (rec.representationId.isNullOrBlank() || rec.manifestChecksumText.isNullOrBlank()) {
                 return ValidationResult(false, "Missing v2 representation metadata")
             }
+        }
+        val actualObjectMd5 = try {
+            SnapshotCommitCoordinator.combinedMd5(orderedPartFiles)
+        } catch (e: InterruptedIOException) {
+            throw e
+        } catch (e: IOException) {
+            return ValidationResult(false, "Local object MD5 mismatch: failed to read local parts (${e.message})")
+        }
+        if (!actualObjectMd5.equals(rec.`object`.md5, ignoreCase = true)) {
+            return ValidationResult(
+                false,
+                "Local object MD5 mismatch: actual=$actualObjectMd5 expected=${rec.`object`.md5}",
+            )
         }
         return ValidationResult(true)
     }
@@ -345,6 +368,10 @@ class SnapshotCheckpointStore(
         val oldFile = File(loaded.stagingDir, oldPart.name)
         if (!oldFile.isFile || oldFile.length() != oldPart.size) {
             throw IOException("Local part missing or size mismatch for re-split: ${oldFile.path} expected=${oldPart.size}")
+        }
+        val sidecarMd5 = FileSnapshotChainUtil.md5Token(rec.md5Text)
+        if (sidecarMd5 == null || !sidecarMd5.equals(obj.md5, ignoreCase = true)) {
+            throw IOException("Checkpoint md5 sidecar mismatch for adaptive re-split: ${obj.objectId}")
         }
         require(oldPart.size > targetSubPartBytes) {
             "Part $oldPartName size=${oldPart.size} is already <= targetSubPartBytes=$targetSubPartBytes"
@@ -416,11 +443,17 @@ class SnapshotCheckpointStore(
             if (!origMd5.equals(splitMd5, ignoreCase = true)) {
                 throw IOException("Adaptive re-split MD5 verification failed for ${oldFile.path}: orig=$origMd5 split=$splitMd5")
             }
+            if (obj.parts.size == 1 && !splitMd5.equals(obj.md5, ignoreCase = true)) {
+                throw IOException("Adaptive re-split object MD5 mismatch for ${oldFile.path}: split=$splitMd5 expected=${obj.md5}")
+            }
 
             val updatedParts = buildList(obj.parts.size - 1 + subParts.size) {
                 addAll(obj.parts.subList(0, partIndex))
                 addAll(subParts)
                 addAll(obj.parts.subList(partIndex + 1, obj.parts.size))
+            }
+            if (updatedParts.sumOf { it.size } != obj.totalSize) {
+                throw IOException("Adaptive re-split total size mismatch for ${obj.objectId}")
             }
             val updatedObject = obj.copy(parts = updatedParts)
 

@@ -305,9 +305,13 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 val existingCheckpoint = cpStore.loadBySlotKey(slotKey)
                 if (existingCheckpoint != null) {
                     val rec = existingCheckpoint.record
-                    val localCheck = cpStore.validateLocalArtifacts(existingCheckpoint)
                     val headOk = isCheckpointHeadCompatible(rec, head)
                     val compOk = rec.compressionType == compression
+                    val localCheck = if (headOk && compOk) {
+                        cpStore.validateLocalArtifacts(existingCheckpoint)
+                    } else {
+                        SnapshotCheckpointStore.ValidationResult(false, "skipped (headOk=$headOk compOk=$compOk)")
+                    }
                     if (headOk && compOk && localCheck.valid) {
                         id = rec.snapshotId
                         checkpointPersisted = true
@@ -316,7 +320,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             `object` = rec.`object`,
                             partFiles = partFiles,
                             md5Text = rec.md5Text,
-                            preverifiedMd5 = true,
+                            preverifiedMd5 = false,
                         )
                         val grant = SnapshotCommitCoordinator.ResumeGrant(
                             objectId = rec.`object`.objectId,

@@ -780,4 +780,41 @@ class SnapshotCommitCoordinatorTest {
         coordinator.uploadObject(o1, upload) {}
         assertTrue(store.existsStrict("/remote/objects/s1_base/${p.name}"))
     }
+
+    @Test
+    fun `uploadObjectWithResume enforces local MD5 when resuming existing remote dir even if preverifiedMd5 is true`() {
+        val store = FakeStore()
+        val coordinator = SnapshotCommitCoordinator(store, "/remote")
+        val p1 = tempFile("user.tar.part.aa", "good-1")
+        val p2 = tempFile("user.tar.part.bb", "good-2")
+        val o1 = obj("s1_base", "user.tar", p1.name to p1, p2.name to p2)
+        val dir = "/remote/objects/s1_base"
+        store.mkdirsStrict(dir)
+        store.files["$dir/${p1.name}"] = p1.readBytes()
+
+        // Same-size tampering of p2
+        p2.writeText("evil-2")
+        val upload = SnapshotCommitCoordinator.UploadObject(
+            `object` = o1,
+            partFiles = mapOf(p1.name to p1, p2.name to p2),
+            md5Text = "${o1.md5}\n",
+            preverifiedMd5 = true,
+        )
+        val existing = store.listEntriesStrict(dir)!!
+        store.ops.clear()
+        try {
+            coordinator.uploadObjectWithResume(
+                obj = o1,
+                upload = upload,
+                existingEntries = existing,
+                resumeGrant = SnapshotCommitCoordinator.ResumeGrant(objectId = o1.objectId, uploadedParts = setOf(p1.name)),
+                onProgress = {},
+            )
+            fail("expected local MD5 mismatch failure on resume")
+        } catch (e: SnapshotStoreException) {
+            assertTrue(e.message.orEmpty().contains("md5 mismatch", ignoreCase = true))
+        }
+        assertFalse("$dir/${p2.name}" in store.files)
+        assertTrue(store.ops.none { it.startsWith("upload:") || it.startsWith("write:") || it.startsWith("delete") })
+    }
 }

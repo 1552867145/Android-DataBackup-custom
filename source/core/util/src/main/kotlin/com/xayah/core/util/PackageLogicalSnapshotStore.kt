@@ -2,6 +2,7 @@ package com.xayah.core.util
 
 import java.io.File
 import java.io.FilterInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.CodingErrorAction
@@ -248,6 +249,9 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         require(record.mode == SnapshotCheckpointStore.MODE_V2) {
             "Expected v2 checkpoint mode, actual=${record.mode}"
         }
+        require(resumeGrant.objectId == record.`object`.objectId && upload.`object` == record.`object`) {
+            "Checkpoint objectId mismatch"
+        }
         val repId = requireNotNull(record.representationId) { "Missing v2 representationId in checkpoint" }
         val checksumText = requireNotNull(record.manifestChecksumText) { "Missing v2 checksumText in checkpoint" }
         val expectedHeadId = requireNotNull(record.expectedHeadId) { "Missing v2 expectedHeadId in checkpoint" }
@@ -274,12 +278,46 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             representations = atStart.representations + (record.dataType to repId),
         )
 
+        if (!representationFile.isFile || representationFile.length() != record.manifestSize) {
+            throw SnapshotStoreException("Local v2 representation spool missing or size mismatch: ${representationFile.path}")
+        }
+        val actualRepSha = try {
+            SnapshotCheckpointStore.sha256File(representationFile)
+        } catch (e: IOException) {
+            throw SnapshotStoreException("Failed to hash local v2 representation spool: ${e.message}")
+        }
+        if (!actualRepSha.equals(record.manifestSha256, ignoreCase = true)) {
+            throw SnapshotStoreException("Local v2 representation spool SHA-256 mismatch: ${representationFile.path}")
+        }
+        val catalogRef = record.catalogRef
+        if (catalogRef != null) {
+            val catFile = catalogFile?.takeIf { it.isFile }
+                ?: throw SnapshotStoreException("Missing local v2 catalog spool")
+            if (catFile.length() != catalogRef.size) {
+                throw SnapshotStoreException("Local v2 catalog spool size mismatch: ${catFile.path}")
+            }
+            val actualCatSha = try {
+                SnapshotCheckpointStore.sha256File(catFile)
+            } catch (e: IOException) {
+                throw SnapshotStoreException("Failed to hash local v2 catalog spool: ${e.message}")
+            }
+            if (!actualCatSha.equals(catalogRef.sha256, ignoreCase = true)) {
+                throw SnapshotStoreException("Local v2 catalog spool SHA-256 mismatch: ${catFile.path}")
+            }
+        }
+
         val obj = record.`object`
         val existing = store.listEntriesStrict(legacy.objectDir(obj.objectId))
-        val effectiveObj = legacy.uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
+        val effectiveObj = legacy.uploadObjectWithResume(
+            obj = obj,
+            upload = upload.copy(preverifiedMd5 = false),
+            existingEntries = existing,
+            resumeGrant = resumeGrant,
+            forceVerifyMd5 = true,
+            onProgress = onProgress,
+        )
         legacy.verifyLayout(effectiveObj)
 
-        val catalogRef = record.catalogRef
         if (catalogRef != null) {
             val catFile = requireNotNull(catalogFile?.takeIf { it.isFile }) { "Missing local v2 catalog spool" }
             val catPath = catalogPath(catalogRef)

@@ -564,15 +564,24 @@ class SnapshotCommitCoordinator(
         if (record.expectedHeadId != null && !store.existsStrict(manifestPath(record.expectedHeadId))) {
             throw CheckpointHeadMismatchException("Expected parent manifest missing on remote: ${record.expectedHeadId}")
         }
+        val actualManifestSha = try {
+            SnapshotCheckpointStore.sha256File(compressedManifestFile)
+        } catch (e: IOException) {
+            throw SnapshotStoreException("Failed to hash local compressed manifest spool: ${e.message}")
+        }
+        if (!actualManifestSha.equals(record.manifestSha256, ignoreCase = true)) {
+            throw SnapshotStoreException("Local compressed manifest spool SHA-256 mismatch: ${compressedManifestFile.path}")
+        }
 
         val obj = record.`object`
         val dir = objectDir(obj.objectId)
         val existing = store.listEntriesStrict(dir)
         val effectiveObj = uploadObjectWithResume(
             obj = obj,
-            upload = upload,
+            upload = upload.copy(preverifiedMd5 = false),
             existingEntries = existing,
             resumeGrant = resumeGrant,
+            forceVerifyMd5 = true,
             onProgress = onProgress,
         )
         verifyLayout(effectiveObj)
@@ -752,6 +761,7 @@ class SnapshotCommitCoordinator(
         upload: UploadObject,
         existingEntries: List<SnapshotRemoteStore.RemoteEntry>?,
         resumeGrant: ResumeGrant?,
+        forceVerifyMd5: Boolean = false,
         onProgress: (String) -> Unit,
     ): FileSnapshotChainUtil.SnapshotObject {
         if (upload.`object` != obj) {
@@ -769,7 +779,7 @@ class SnapshotCommitCoordinator(
             }
             file
         }
-        if (!upload.preverifiedMd5) {
+        if (forceVerifyMd5 || existingEntries != null || !upload.preverifiedMd5) {
             val localMd5 = combinedMd5(orderedFiles)
             if (!localMd5.equals(obj.md5, ignoreCase = true)) {
                 throw SnapshotStoreException("Local object md5 mismatch for ${obj.objectId}: $localMd5 != ${obj.md5}")

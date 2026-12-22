@@ -942,4 +942,340 @@ class SnapshotCheckpointResumeTest {
         legacy.verifyObjectRemote(readBack.objects.single { it.objectId == "s1_delta" }, "TAR", sink = restored)
         assertTrue("Restored v2 bytes must match original archive", p1Bytes.contentEquals(restored.toByteArray()))
     }
+
+    @Test
+    fun validateLocalArtifactsRejectsSameSizeTamperingOfUnuploadedUploadedPartAndMd5Sidecar() {
+        val cpRoot = Files.createTempDirectory("r2-tamper-validate").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+
+        val slotKey = cpStore.slotKey("cloudA", "/remote", "com.app", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val part1Orig = "part-1-original!".toByteArray()
+        val part2Orig = "part-2-original!".toByteArray()
+        val p1 = File(staging, "user.tar.zst.part.aaa").apply { writeBytes(part1Orig) }
+        val p2 = File(staging, "user.tar.zst.part.aab").apply { writeBytes(part2Orig) }
+        val obj = Chain.SnapshotObject(
+            objectId = "tamper_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(part1Orig, part2Orig),
+            totalSize = part1Orig.size.toLong() + part2Orig.size.toLong(),
+            parts = listOf(
+                Chain.ObjectPart(p1.name, p1.length()),
+                Chain.ObjectPart(p2.name, p2.length()),
+            ),
+        )
+        val manifestSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME).apply {
+            writeText("compressed-manifest-payload")
+        }
+        val baseRecord = SnapshotCheckpointStore.Record(
+            cloudName = "cloudA",
+            remotePath = "/remote",
+            packageName = "com.app",
+            userId = 0,
+            dataType = "user",
+            mode = SnapshotCheckpointStore.MODE_V1,
+            createdAt = 1000L,
+            updatedAt = 1000L,
+            expiresAt = cpStore.defaultExpiresAt(1000L),
+            snapshotId = "snap1",
+            expectedHeadId = null,
+            compressionType = "ZSTD",
+            sourceDataBytes = 10L,
+            displayBytes = obj.totalSize,
+            `object` = obj,
+            md5Text = "${obj.md5}  user.tar.zst\n",
+            manifestSha256 = SnapshotCheckpointStore.sha256File(manifestSpool),
+            manifestSize = manifestSpool.length(),
+            uploadedParts = setOf(p1.name),
+        )
+        cpStore.save(slotKey, baseRecord)
+
+        // Baseline: unmodified checkpoint passes validation.
+        assertTrue(cpStore.validateLocalArtifacts(cpStore.loadBySlotKey(slotKey)!!).valid)
+
+        // Case 1: Same-size modification of un-uploaded local part (part.aab).
+        val part2Tampered = "part-2-TAMPERED!".toByteArray()
+        assertEquals(part2Orig.size, part2Tampered.size)
+        p2.writeBytes(part2Tampered)
+        val unuploadedResult = cpStore.validateLocalArtifacts(cpStore.loadBySlotKey(slotKey)!!)
+        assertFalse("Same-size tampered un-uploaded part must fail validation", unuploadedResult.valid)
+        assertTrue(
+            "Reason must report MD5 mismatch, got: ${unuploadedResult.reason}",
+            unuploadedResult.reason.orEmpty().contains("MD5 mismatch", ignoreCase = true),
+        )
+        p2.writeBytes(part2Orig)
+        assertTrue(cpStore.validateLocalArtifacts(cpStore.loadBySlotKey(slotKey)!!).valid)
+
+        // Case 2: Same-size modification of already-uploaded local part (part.aaa in uploadedParts).
+        val part1Tampered = "part-1-TAMPERED!".toByteArray()
+        assertEquals(part1Orig.size, part1Tampered.size)
+        p1.writeBytes(part1Tampered)
+        val uploadedResult = cpStore.validateLocalArtifacts(cpStore.loadBySlotKey(slotKey)!!)
+        assertFalse("Same-size tampered already-uploaded part must fail validation", uploadedResult.valid)
+        assertTrue(
+            "Reason must report MD5 mismatch, got: ${uploadedResult.reason}",
+            uploadedResult.reason.orEmpty().contains("MD5 mismatch", ignoreCase = true),
+        )
+        p1.writeBytes(part1Orig)
+        assertTrue(cpStore.validateLocalArtifacts(cpStore.loadBySlotKey(slotKey)!!).valid)
+
+        // Case 3: Same-size modification of md5Text sidecar in checkpoint record.
+        val flippedFirstChar = if (obj.md5.startsWith("0")) "1" else "0"
+        val tamperedMd5 = flippedFirstChar + obj.md5.substring(1)
+        assertEquals(obj.md5.length, tamperedMd5.length)
+        cpStore.save(slotKey, baseRecord.copy(md5Text = "$tamperedMd5  user.tar.zst\n"))
+        val sidecarResult = cpStore.validateLocalArtifacts(cpStore.loadBySlotKey(slotKey)!!)
+        assertFalse("Tampered md5Text sidecar must fail validation", sidecarResult.valid)
+        assertTrue(
+            "Reason must report sidecar mismatch, got: ${sidecarResult.reason}",
+            sidecarResult.reason.orEmpty().contains("sidecar", ignoreCase = true),
+        )
+    }
+
+    @Test
+    fun commitFromCheckpointV1RejectsSameSizeTamperedPartEvenWithPreverifiedMd5True() {
+        val cpRoot = Files.createTempDirectory("r2-v1-tamper").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val remote = FakeRemoteStore()
+        val coordinator = SnapshotCommitCoordinator(remote, "/remote")
+
+        val slotKey = cpStore.slotKey("cloudA", "/remote", "com.app", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val part1Orig = "part-1-content-aaaa".toByteArray()
+        val part2Orig = "part-2-content-bbbb".toByteArray()
+        val p1 = File(staging, "user.tar.zst.part.aaa").apply { writeBytes(part1Orig) }
+        val p2 = File(staging, "user.tar.zst.part.aab").apply { writeBytes(part2Orig) }
+        val obj = Chain.SnapshotObject(
+            objectId = "snap1_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(part1Orig, part2Orig),
+            totalSize = part1Orig.size.toLong() + part2Orig.size.toLong(),
+            parts = listOf(
+                Chain.ObjectPart(p1.name, p1.length()),
+                Chain.ObjectPart(p2.name, p2.length()),
+            ),
+        )
+        val manifest = Chain.SnapshotManifest(
+            snapshotId = "snap1",
+            dataType = "user",
+            createdAt = 1000L,
+            archivePrefix = "com.app",
+            compressionType = "ZSTD",
+            entries = listOf(Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 10, 1, 0b110100100, 1000, 1000, contentSha256 = sha256("a"))),
+            base = obj,
+            ancestorIds = emptyList(),
+        )
+        val manifestSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestSpool) { out ->
+            ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+        }
+        val record = SnapshotCheckpointStore.Record(
+            cloudName = "cloudA",
+            remotePath = "/remote",
+            packageName = "com.app",
+            userId = 0,
+            dataType = "user",
+            mode = SnapshotCheckpointStore.MODE_V1,
+            createdAt = 1000L,
+            updatedAt = 1000L,
+            expiresAt = cpStore.defaultExpiresAt(1000L),
+            snapshotId = "snap1",
+            expectedHeadId = null,
+            compressionType = "ZSTD",
+            sourceDataBytes = 10L,
+            displayBytes = obj.totalSize,
+            `object` = obj,
+            md5Text = "${obj.md5}  user.tar.zst\n",
+            manifestSha256 = mSha,
+            manifestSize = mSize,
+            uploadedParts = setOf(p1.name),
+        )
+        cpStore.save(slotKey, record)
+
+        // Subcase A: Remote dir does not exist yet (e.g. crash before first upload) + same-size tampering + preverifiedMd5 = true.
+        val part2Tampered = "part-2-CORRUPT-bbbb".toByteArray()
+        assertEquals(part2Orig.size, part2Tampered.size)
+        p2.writeBytes(part2Tampered)
+
+        val reloaded = cpStore.loadBySlotKey(slotKey)!!
+        val grant = SnapshotCommitCoordinator.ResumeGrant(
+            objectId = obj.objectId,
+            uploadedParts = reloaded.record.uploadedParts,
+            md5Uploaded = false,
+        )
+        val uploadWithPreverifiedTrue = SnapshotCommitCoordinator.UploadObject(
+            `object` = reloaded.record.`object`,
+            partFiles = cpStore.partFilesMap(reloaded),
+            md5Text = reloaded.record.md5Text,
+            preverifiedMd5 = true,
+        )
+        remote.ops.clear()
+        val exNoRemoteDir = assertThrows(SnapshotStoreException::class.java) {
+            coordinator.commitFromCheckpoint(
+                record = reloaded.record,
+                upload = uploadWithPreverifiedTrue,
+                compressedManifestFile = reloaded.manifestFile,
+                resumeGrant = grant,
+            )
+        }
+        assertTrue(exNoRemoteDir.message.orEmpty().contains("md5 mismatch", ignoreCase = true))
+        assertNull("Head must not be published", coordinator.readHead())
+        assertNull("Manifest must not be published", coordinator.readManifest("snap1"))
+        assertTrue(
+            "Tampered part must not be uploaded",
+            remote.ops.none { it.startsWith("upload:") || it.startsWith("write") || it.startsWith("replace:") },
+        )
+
+        // Subcase B: Remote dir already has part.aaa uploaded from Run 1 + same-size tampering + preverifiedMd5 = true.
+        remote.mkdirsStrict("/remote/objects/snap1_base")
+        remote.files["/remote/objects/snap1_base/${p1.name}"] = part1Orig
+        remote.ops.clear()
+        val exWithRemoteDir = assertThrows(SnapshotStoreException::class.java) {
+            coordinator.commitFromCheckpoint(
+                record = reloaded.record,
+                upload = uploadWithPreverifiedTrue,
+                compressedManifestFile = reloaded.manifestFile,
+                resumeGrant = grant,
+            )
+        }
+        assertTrue(exWithRemoteDir.message.orEmpty().contains("md5 mismatch", ignoreCase = true))
+        assertNull("Head must not be published", coordinator.readHead())
+        assertNull("Manifest must not be published", coordinator.readManifest("snap1"))
+        assertFalse("Tampered part.aab must not exist remotely", "/remote/objects/snap1_base/${p2.name}" in remote.files)
+        assertTrue(
+            "No remote uploads or metadata writes allowed after MD5 mismatch",
+            remote.ops.none { it.startsWith("upload:") || it.startsWith("write") || it.startsWith("replace:") || it.startsWith("delete") },
+        )
+
+        // Positive regression: restoring original bytes passes validation and commits cleanly.
+        p2.writeBytes(part2Orig)
+        assertTrue(cpStore.validateLocalArtifacts(cpStore.loadBySlotKey(slotKey)!!).valid)
+        val publishedHead = coordinator.commitFromCheckpoint(
+            record = reloaded.record,
+            upload = uploadWithPreverifiedTrue,
+            compressedManifestFile = reloaded.manifestFile,
+            resumeGrant = grant,
+        )
+        assertEquals("snap1", publishedHead.snapshots["user"])
+        coordinator.verifyObjectRemote(obj, "ZSTD")
+    }
+
+    @Test
+    fun commitAdvanceFromCheckpointV2RejectsSameSizeTamperedPartEvenWithPreverifiedMd5True() {
+        val cpRoot = Files.createTempDirectory("r2-v2-tamper").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val remote = FakeRemoteStore()
+        val legacy = SnapshotCommitCoordinator(remote, "/remote")
+        val logicalStore = PackageLogicalSnapshotStore(remote, "/remote")
+
+        // Seed v2 r0 head
+        val seedDir = Files.createTempDirectory("r2-v2-tamper-seed").toFile().apply { deleteOnExit() }
+        val f0 = File(seedDir, "old.tar").apply { writeText("old") }
+        val obj0 = Chain.SnapshotObject("old", "old.tar", md5(f0.readBytes()), f0.length(), listOf(Chain.ObjectPart("old.tar", f0.length())))
+        val entry0 = Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 3, 1, 384, 1000, 1000, contentSha256 = sha256("old"), dev = 1, inode = 1)
+        val baseV1 = Chain.SnapshotManifest(
+            snapshotId = "s0", dataType = "user", createdAt = 1000L, archivePrefix = "com.app",
+            compressionType = "TAR", entries = listOf(entry0), base = obj0, ancestorIds = emptyList(),
+        )
+        legacy.commit(baseV1, mapOf("old" to SnapshotCommitCoordinator.UploadObject(obj0, mapOf("old.tar" to f0), "${obj0.md5}\n")))
+        val r0Build = Logical.flatten(baseV1, "r0") { null }
+        r0Build.manifest.catalogs.forEach { ref ->
+            remote.writeNewTextStrict(logicalStore.catalogPath(ref), Logical.serializeCatalog(r0Build.memberCatalogs.getValue(ref.objectId)))
+        }
+        val r0Text = Logical.serializeManifest(r0Build.manifest)
+        remote.writeNewTextStrict(logicalStore.representationPath("r0"), r0Text)
+        remote.writeNewTextStrict(logicalStore.checksumPath("r0"), PackageLogicalSnapshotStore.checksumText(PackageLogicalSnapshotStore.sha256(r0Text), "r0"))
+        val head0 = Chain.SnapshotHead(2, mapOf("user" to "s0"), mapOf("user" to "r0"))
+        remote.replaceTextStrict(legacy.headPath(), Chain.serializeHead(head0))
+
+        // Prepare v2 advance with 2 parts
+        val slotKey = cpStore.slotKey("cloudA", "/remote", "com.app", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val p1Orig = "new-part-1-aaaa".toByteArray()
+        val p2Orig = "new-part-2-bbbb".toByteArray()
+        val p1 = File(staging, "new.tar.part.aaa").apply { writeBytes(p1Orig) }
+        val p2 = File(staging, "new.tar.part.aab").apply { writeBytes(p2Orig) }
+        val obj1 = Chain.SnapshotObject(
+            objectId = "s1_delta",
+            archiveName = "new.tar",
+            md5 = md5(p1Orig, p2Orig),
+            totalSize = p1Orig.size.toLong() + p2Orig.size.toLong(),
+            parts = listOf(Chain.ObjectPart(p1.name, p1.length()), Chain.ObjectPart(p2.name, p2.length())),
+        )
+        val entry1 = Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 3, 2, 384, 1000, 1000, contentSha256 = sha256("new"), dev = 1, inode = 2)
+        val catalog1 = Logical.MemberCatalog(
+            objectId = obj1.objectId,
+            members = listOf(SnapshotTar.Member("a.txt", 3, entry1.contentSha256!!, null)),
+        )
+        val build1 = Logical.advance(r0Build.manifest, listOf(entry1), "s1", "r1", 2000L, obj1, catalog1)
+        val manifestSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestSpool) { out ->
+            out.bufferedWriter(Charsets.UTF_8).use { Logical.writeManifest(build1.manifest, it) }
+        }
+        val catRef = build1.manifest.catalogs.single { it.objectId == obj1.objectId }
+        val catSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.CATALOG_SPOOL_NAME)
+        cpStore.writeSpoolAndHash(catSpool) { out ->
+            out.write(Logical.serializeCatalog(catalog1).toByteArray(Charsets.UTF_8))
+        }
+        val record = SnapshotCheckpointStore.Record(
+            cloudName = "cloudA",
+            remotePath = "/remote",
+            packageName = "com.app",
+            userId = 0,
+            dataType = "user",
+            mode = SnapshotCheckpointStore.MODE_V2,
+            createdAt = 2000L,
+            updatedAt = 2000L,
+            expiresAt = cpStore.defaultExpiresAt(2000L),
+            snapshotId = "s1",
+            representationId = "r1",
+            expectedHeadId = "s0",
+            expectedRepresentationId = "r0",
+            compressionType = "TAR",
+            sourceDataBytes = 3L,
+            displayBytes = build1.manifest.objects.sumOf { it.totalSize },
+            `object` = obj1,
+            md5Text = "${obj1.md5}  new.tar\n",
+            manifestSha256 = mSha,
+            manifestSize = mSize,
+            manifestChecksumText = PackageLogicalSnapshotStore.checksumText(mSha, "r1"),
+            catalogSpoolName = SnapshotCheckpointStore.CATALOG_SPOOL_NAME,
+            catalogRef = catRef,
+            uploadedParts = setOf(p1.name),
+        )
+        cpStore.save(slotKey, record)
+
+        // Run 1 uploaded part 1 remotely, then between runs local part 2 is overwritten with same byte length.
+        remote.mkdirsStrict("/remote/objects/s1_delta")
+        remote.files["/remote/objects/s1_delta/${p1.name}"] = p1Orig
+        val p2Tampered = "new-part-2-EVIL".toByteArray()
+        assertEquals(p2Orig.size, p2Tampered.size)
+        p2.writeBytes(p2Tampered)
+
+        val loaded = cpStore.loadBySlotKey(slotKey)!!
+        assertFalse(cpStore.validateLocalArtifacts(loaded).valid)
+
+        remote.ops.clear()
+        val ex = assertThrows(SnapshotStoreException::class.java) {
+            logicalStore.commitAdvanceFromCheckpoint(
+                record = loaded.record,
+                upload = SnapshotCommitCoordinator.UploadObject(obj1, cpStore.partFilesMap(loaded), record.md5Text, preverifiedMd5 = true),
+                representationFile = loaded.manifestFile,
+                catalogFile = loaded.catalogFile,
+                resumeGrant = SnapshotCommitCoordinator.ResumeGrant(
+                    objectId = obj1.objectId,
+                    uploadedParts = loaded.record.uploadedParts,
+                    md5Uploaded = loaded.record.md5Uploaded,
+                ),
+            )
+        }
+        assertTrue(ex.message.orEmpty().contains("md5 mismatch", ignoreCase = true))
+        assertEquals("Head must remain at r0", head0, legacy.readHead())
+        assertNull("Representation r1 must not be published", logicalStore.readRepresentation("r1"))
+        assertFalse("Tampered part.aab must not exist remotely", "/remote/objects/s1_delta/${p2.name}" in remote.files)
+        assertTrue(
+            "No remote uploads or metadata writes allowed after MD5 mismatch",
+            remote.ops.none { it.startsWith("upload:") || it.startsWith("write") || it.startsWith("replace:") || it.startsWith("delete") },
+        )
+    }
 }
