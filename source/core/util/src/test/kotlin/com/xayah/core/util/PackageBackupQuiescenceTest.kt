@@ -188,4 +188,28 @@ class PackageBackupQuiescenceTest {
         now = 12_000L
         assertTrue(guard.isLeaseExpired())
     }
+
+    @Test
+    fun `lease expiry handles negative monotonic clock values safely`() {
+        var now = -50_000L
+        val control = Control(emptyList())
+        val guard = PackageBackupQuiescence(
+            token = "lease-neg-test",
+            packageName = "com.tencent.mm",
+            userId = 0,
+            uid = 10123,
+            exclusiveUid = true,
+            control = control,
+            leaseTtlMs = 5_000L,
+            clockMs = { now },
+        )
+        guard.begin()
+        assertFalse(guard.isLeaseExpired())
+        now = -45_001L
+        assertFalse(guard.isLeaseExpired())
+        now = -44_999L
+        assertTrue(guard.isLeaseExpired())
+        guard.renewLease()
+        assertFalse(guard.isLeaseExpired())
+    }
 }

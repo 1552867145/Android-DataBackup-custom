@@ -225,7 +225,7 @@ class SnapshotCheckpointStore(
         val record = runCatching {
             gson.fromJson(meta.readText(Charsets.UTF_8), Record::class.java)
         }.getOrNull() ?: return null
-        if (record.schemaVersion != SCHEMA_VERSION) return null
+        if (!isValidRecord(record)) return null
         if (record.expiresAt > 0L && clockMs() > record.expiresAt) return null
         val staging = stagingDir(slotKey)
         val manifestFile = File(dir, record.manifestSpoolName)
@@ -238,6 +238,35 @@ class SnapshotCheckpointStore(
             catalogFile = catalogFile,
             record = record,
         )
+    }
+
+    /**
+     * Gson 反序列化会绕过 Kotlin 非空类型检查，损坏或截断的合法 JSON（如 `{"schemaVersion":1}`）
+     * 可能产生非空字段为 null 的 Record。显式校验关键必填字段，避免后续 NPE 永久阻塞该槽位。
+     */
+    private fun isValidRecord(record: Record?): Boolean {
+        if (record == null || record.schemaVersion != SCHEMA_VERSION) return false
+        if ((record.cloudName as Any?) == null) return false
+        if ((record.remotePath as Any?) == null) return false
+        if ((record.packageName as Any?) == null || record.packageName.isBlank()) return false
+        if ((record.dataType as Any?) == null || record.dataType.isBlank()) return false
+        if ((record.mode as Any?) == null || record.mode.isBlank()) return false
+        if ((record.snapshotId as Any?) == null || record.snapshotId.isBlank()) return false
+        if ((record.compressionType as Any?) == null || record.compressionType.isBlank()) return false
+        if ((record.md5Text as Any?) == null) return false
+        if ((record.manifestSpoolName as Any?) == null || record.manifestSpoolName.isBlank()) return false
+        if ((record.manifestSha256 as Any?) == null || record.manifestSha256.isBlank()) return false
+        if ((record.uploadedParts as Any?) == null) return false
+        val obj = record.`object`
+        if ((obj as Any?) == null) return false
+        if ((obj.objectId as Any?) == null || obj.objectId.isBlank()) return false
+        if ((obj.archiveName as Any?) == null || obj.archiveName.isBlank()) return false
+        if ((obj.md5 as Any?) == null || obj.md5.isBlank()) return false
+        if ((obj.parts as Any?) == null) return false
+        if (obj.parts.any { part -> (part as Any?) == null || (part.name as Any?) == null || part.name.isBlank() }) {
+            return false
+        }
+        return true
     }
 
     /**
@@ -418,6 +447,8 @@ class SnapshotCheckpointStore(
         val createdFiles = mutableListOf<File>()
         val subParts = mutableListOf<FileSnapshotChainUtil.ObjectPart>()
         val subPartFiles = LinkedHashMap<String, File>(subCount)
+        var newManifestFile: File? = null
+        var committed = false
         try {
             val origDigest = MessageDigest.getInstance("MD5")
             val buffer = ByteArray(256 * 1024)
@@ -476,14 +507,20 @@ class SnapshotCheckpointStore(
             }
             val updatedObject = obj.copy(parts = updatedParts)
 
-            // O(1) 内存流式重写 manifest.spool（先写 .tmp 再原子替换）
+            // O(1) 内存流式写入独立代次 manifest.<gen>.spool（绝不覆盖原 manifest.spool），
+            // 确保若随后的 save(checkpoint.json) 失败或进程中止，旧 checkpoint 与旧 manifest 100% 一致。
+            val newManifestSpoolName = "manifest.${UUID.randomUUID().toString().replace("-", "").take(12)}.spool"
+            val targetManifestFile = File(loaded.slotDir, newManifestSpoolName)
+            newManifestFile = targetManifestFile
             val (newManifestSize, newManifestSha256, newChecksumText) = rewriteManifestSpoolForObject(
                 loaded = loaded,
                 updatedObject = updatedObject,
+                targetManifestFile = targetManifestFile,
             )
 
             val updatedRecord = rec.copy(
                 `object` = updatedObject,
+                manifestSpoolName = newManifestSpoolName,
                 manifestSize = newManifestSize,
                 manifestSha256 = newManifestSha256,
                 manifestChecksumText = newChecksumText ?: rec.manifestChecksumText,
@@ -491,9 +528,13 @@ class SnapshotCheckpointStore(
                 updatedAt = clockMs(),
             )
             save(slotKey, updatedRecord)
+            committed = true
 
-            // 仅在 manifest.spool 与 checkpoint.json 均已原子提交后，删除已被替代的原本地分卷
+            // 仅在新代次 manifest 与 checkpoint.json 均已原子提交后，删除已被替代的原分卷与旧 manifest spool
             runCatching { oldFile.delete() }
+            if (loaded.manifestFile.name != newManifestSpoolName) {
+                runCatching { loaded.manifestFile.delete() }
+            }
 
             val allPartFiles = updatedObject.parts.associate { part ->
                 part.name to File(loaded.stagingDir, part.name)
@@ -504,10 +545,13 @@ class SnapshotCheckpointStore(
                 subParts = subParts,
                 subPartFiles = subPartFiles,
                 allPartFiles = allPartFiles,
-                manifestFile = loaded.manifestFile,
+                manifestFile = targetManifestFile,
             )
         } catch (t: Throwable) {
-            createdFiles.forEach { file -> runCatching { file.delete() } }
+            if (!committed) {
+                createdFiles.forEach { file -> runCatching { file.delete() } }
+                newManifestFile?.let { file -> runCatching { file.delete() } }
+            }
             throw t
         }
     }
@@ -515,13 +559,14 @@ class SnapshotCheckpointStore(
     private fun rewriteManifestSpoolForObject(
         loaded: Loaded,
         updatedObject: FileSnapshotChainUtil.SnapshotObject,
+        targetManifestFile: File,
     ): Triple<Long, String, String?> {
         val rec = loaded.record
         val manifestFile = loaded.manifestFile
         if (!manifestFile.isFile) {
             throw IOException("Missing manifest spool for adaptive re-split: ${manifestFile.path}")
         }
-        val rewriteTmp = File(manifestFile.parentFile, "${manifestFile.name}.resplit.tmp")
+        val rewriteTmp = File(targetManifestFile.parentFile, "${targetManifestFile.name}.resplit.tmp")
         try {
             val (newSize, newSha256) = writeSpoolAndHash(rewriteTmp) { out ->
                 if (rec.mode == MODE_V2) {
@@ -554,7 +599,7 @@ class SnapshotCheckpointStore(
                     }
                 }
             }
-            atomicReplace(rewriteTmp, manifestFile)
+            atomicReplace(rewriteTmp, targetManifestFile)
             val checksumText = if (rec.mode == MODE_V2) {
                 val repId = requireNotNull(rec.representationId) { "Missing v2 representationId in checkpoint" }
                 PackageLogicalSnapshotStore.checksumText(newSha256, repId)
@@ -589,23 +634,33 @@ class SnapshotCheckpointStore(
         return removed
     }
 
+    /** 列出已超期、损坏或超过宽限期的孤立断点槽位，供调用方按需结合 root 兜底删除。 */
+    fun findExpiredSlotKeys(): List<String> {
+        if (!rootDir.isDirectory) return emptyList()
+        val now = clockMs()
+        return rootDir.listFiles()
+            ?.filter { it.isDirectory }
+            ?.filter { dir ->
+                val meta = File(dir, METADATA_FILE_NAME)
+                if (!meta.isFile) {
+                    // 未落盘 checkpoint.json 的孤立暂存目录：超过 1 小时即清理
+                    (now - dir.lastModified()) > ORPHAN_STAGING_GRACE_MS
+                } else {
+                    val rec = runCatching {
+                        gson.fromJson(meta.readText(Charsets.UTF_8), Record::class.java)
+                    }.getOrNull()
+                    !isValidRecord(rec) || (rec != null && rec.expiresAt > 0L && now > rec.expiresAt)
+                }
+            }
+            ?.map { it.name }
+            .orEmpty()
+    }
+
     /** 清理已超期或损坏且超过宽限期的断点目录。 */
     fun purgeExpired(rootDeleteFallback: ((String) -> Boolean)? = null): Int {
-        if (!rootDir.isDirectory) return 0
-        val now = clockMs()
         var purged = 0
-        rootDir.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
-            val meta = File(dir, METADATA_FILE_NAME)
-            val shouldPurge = if (!meta.isFile) {
-                // 未落盘 checkpoint.json 的孤立暂存目录：超过 1 小时即清理
-                (now - dir.lastModified()) > ORPHAN_STAGING_GRACE_MS
-            } else {
-                val rec = runCatching {
-                    gson.fromJson(meta.readText(Charsets.UTF_8), Record::class.java)
-                }.getOrNull()
-                rec == null || rec.schemaVersion != SCHEMA_VERSION || (rec.expiresAt > 0L && now > rec.expiresAt)
-            }
-            if (shouldPurge && deleteSlot(dir.name, rootDeleteFallback)) {
+        for (slotKey in findExpiredSlotKeys()) {
+            if (deleteSlot(slotKey, rootDeleteFallback)) {
                 purged++
             }
         }

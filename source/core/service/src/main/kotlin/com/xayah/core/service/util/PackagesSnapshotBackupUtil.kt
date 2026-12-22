@@ -274,7 +274,11 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
     ): PendingHeadUpdate? = withContext(Dispatchers.IO) {
         with(backup) {
             val cpStore = checkpointStore()
-            runCatching { cpStore.purgeExpired() }
+            runCatching {
+                cpStore.findExpiredSlotKeys().forEach { expiredSlotKey ->
+                    deleteSlotStrict(cpStore, expiredSlotKey)
+                }
+            }
             val slotKey = cpStore.slotKey(cloudName, remote, p.packageName, p.userId, type.type)
             var id = UUID.randomUUID().toString()
             var stagingCreatedForFreshRun = false
@@ -338,6 +342,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                     updatedObject = res.updatedObject,
                                     updatedPartFiles = res.allPartFiles,
                                     subParts = res.subParts,
+                                    updatedManifestFile = res.manifestFile,
                                 )
                             },
                             initialOriginStallAbsOffsets = rec.originStallAbsOffsets.orEmpty(),
@@ -640,6 +645,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                     updatedObject = res.updatedObject,
                                     updatedPartFiles = res.allPartFiles,
                                     subParts = res.subParts,
+                                    updatedManifestFile = res.manifestFile,
                                 )
                             },
                             onOriginStallRecorded = { originName, absOffset ->
@@ -733,6 +739,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                     updatedObject = res.updatedObject,
                                     updatedPartFiles = res.allPartFiles,
                                     subParts = res.subParts,
+                                    updatedManifestFile = res.manifestFile,
                                 )
                             },
                             onOriginStallRecorded = { originName, absOffset ->
@@ -790,7 +797,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 }
                 val preservedNote = if (checkpointPersisted) {
                     val saved = cpStore.loadBySlotKey(slotKey)?.record
-                    "\nR2 checkpoint preserved under filesDir (${saved?.uploadedParts?.size ?: 0}/${saved?.`object`?.parts?.size ?: 0} parts uploaded); rerun to resume or discard in Setup/Settings."
+                    val fixedOffsetHint = if (e is com.xayah.core.util.UploadFixedOffsetStallException) {
+                        "\nFixed-offset stall hint: if using plaintext http://, switch WebDAV URL to https:// (enable Insecure option for self-signed certs) and rerun to resume this exact checkpoint; if already on https://, discard checkpoint and repack with a different ZSTD compression level."
+                    } else ""
+                    "\nR2 checkpoint preserved under filesDir (${saved?.uploadedParts?.size ?: 0}/${saved?.`object`?.parts?.size ?: 0} parts uploaded); rerun to resume or discard in Setup/Settings.$fixedOffsetHint"
                 } else ""
                 val failure = snapshotBackupFailureLog(p.packageName, p.userId, type.type, id, stage, source, e) + "\n$stats$preservedNote"
                 LogUtil.log { "PackagesSnapshotBackupUtil" to failure }

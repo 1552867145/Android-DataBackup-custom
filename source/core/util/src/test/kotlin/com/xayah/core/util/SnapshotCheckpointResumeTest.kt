@@ -2,6 +2,7 @@ package com.xayah.core.util
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -665,7 +666,7 @@ class SnapshotCheckpointResumeTest {
             adaptiveResplit = resplitConfig,
             onAdaptiveResplit = { oldPart, targetSize ->
                 val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
-                SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
             },
         )
 
@@ -793,7 +794,7 @@ class SnapshotCheckpointResumeTest {
             adaptiveResplit = resplitConfig,
             onAdaptiveResplit = { oldPart, targetSize ->
                 val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
-                SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
             },
         )
 
@@ -900,7 +901,7 @@ class SnapshotCheckpointResumeTest {
                     adaptiveResplit = resplitConfig,
                     onAdaptiveResplit = { oldPart, targetSize ->
                         val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
-                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
                     },
                 ),
             )
@@ -929,7 +930,7 @@ class SnapshotCheckpointResumeTest {
                 adaptiveResplit = resplitConfig,
                 onAdaptiveResplit = { oldPart, targetSize ->
                     val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
-                    SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                    SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
                 },
             ),
         )
@@ -1389,6 +1390,7 @@ class SnapshotCheckpointResumeTest {
                             updatedObject = res.updatedObject,
                             updatedPartFiles = res.allPartFiles,
                             subParts = res.subParts,
+                            updatedManifestFile = res.manifestFile,
                         )
                     },
                 ),
@@ -1513,6 +1515,7 @@ class SnapshotCheckpointResumeTest {
                         updatedObject = res.updatedObject,
                         updatedPartFiles = res.allPartFiles,
                         subParts = res.subParts,
+                        updatedManifestFile = res.manifestFile,
                     )
                 },
             ),
@@ -1717,7 +1720,7 @@ class SnapshotCheckpointResumeTest {
                     onAdaptiveResplit = { oldName, targetBytes ->
                         resplitCalls += oldName
                         val res = cpStore.replacePartWithSubParts(slotKey, oldName, targetBytes)
-                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
                     },
                     initialOriginStallAbsOffsets = loaded.record.originStallAbsOffsets.orEmpty(),
                     onOriginStallRecorded = { origin, abs -> cpStore.recordOriginStallOffset(slotKey, origin, abs) },
@@ -1819,7 +1822,7 @@ class SnapshotCheckpointResumeTest {
                     adaptiveResplit = resplitConfig,
                     onAdaptiveResplit = { oldName, targetBytes ->
                         val res = cpStore.replacePartWithSubParts(slotKey, oldName, targetBytes)
-                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
                     },
                     initialOriginStallAbsOffsets = loaded1.record.originStallAbsOffsets.orEmpty(),
                     onOriginStallRecorded = { origin, abs -> cpStore.recordOriginStallOffset(slotKey, origin, abs) },
@@ -1851,7 +1854,7 @@ class SnapshotCheckpointResumeTest {
                     onAdaptiveResplit = { oldName, targetBytes ->
                         run2ResplitCalls += oldName
                         val res = cpStore.replacePartWithSubParts(slotKey, oldName, targetBytes)
-                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
                     },
                     initialOriginStallAbsOffsets = loaded2.record.originStallAbsOffsets.orEmpty(),
                     onOriginStallRecorded = { origin, abs -> cpStore.recordOriginStallOffset(slotKey, origin, abs) },
@@ -2208,7 +2211,7 @@ class SnapshotCheckpointResumeTest {
                     adaptiveResplit = resplitConfig,
                     onAdaptiveResplit = { oldName, targetBytes ->
                         val res = cpStore.replacePartWithSubParts(slotKey, oldName, targetBytes)
-                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
                     },
                     onOriginStallRecorded = { origin, abs -> cpStore.recordOriginStallOffset(slotKey, origin, abs) },
                 ),
@@ -2216,5 +2219,221 @@ class SnapshotCheckpointResumeTest {
         }
         assertEquals("Proactively split fresh origin at minSubPartBytes must keep normal retries", false, aacS00AbortFlag)
         assertFalse("Fresh proactively-split origin must NOT throw UploadFixedOffsetStallException without prior parent stall", ex is UploadFixedOffsetStallException)
+    }
+
+    @Test
+    fun replacePartWithSubPartsUsesGenerationManifestSpoolAndCleansUpOldSpoolAfterCommit() {
+        val cpRoot = Files.createTempDirectory("cp-gen-spool").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val slotKey = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+
+        val origBytes = ByteArray(120 * 1024) { ((it * 13) % 251).toByte() }
+        val p1 = File(staging, "user.tar.zst.part.aai").apply { writeBytes(origBytes) }
+        val obj = Chain.SnapshotObject(
+            objectId = "s1_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(origBytes),
+            totalSize = origBytes.size.toLong(),
+            parts = listOf(Chain.ObjectPart(p1.name, p1.length())),
+        )
+        val manifest = Chain.SnapshotManifest(
+            snapshotId = "s1",
+            dataType = "user",
+            createdAt = 1000L,
+            archivePrefix = "com.tencent.mm",
+            compressionType = "ZSTD",
+            entries = listOf(Chain.SnapshotEntry("msg.db", Chain.EntryType.FILE, 100, 1, 384, 1000, 1000, contentSha256 = sha256("msg"))),
+            base = obj,
+            ancestorIds = emptyList(),
+        )
+        val initialSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(initialSpool) { out ->
+            ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+        }
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "dav",
+                remotePath = "/remote",
+                packageName = "com.tencent.mm",
+                userId = 0,
+                dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V1,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+                expiresAt = cpStore.defaultExpiresAt(1000L),
+                snapshotId = "s1",
+                expectedHeadId = null,
+                compressionType = "ZSTD",
+                sourceDataBytes = origBytes.size.toLong(),
+                displayBytes = origBytes.size.toLong(),
+                `object` = obj,
+                md5Text = "${obj.md5}  user.tar.zst\n",
+                manifestSha256 = mSha,
+                manifestSize = mSize,
+            ),
+        )
+
+        val res = cpStore.replacePartWithSubParts(slotKey, p1.name, targetSubPartBytes = 40L * 1024L, minFreeMarginBytes = 0L)
+        assertNotEquals(
+            "Rewritten manifest must use a new generation spool filename rather than overwriting manifest.spool in place",
+            SnapshotCheckpointStore.MANIFEST_SPOOL_NAME,
+            res.updatedRecord.manifestSpoolName,
+        )
+        assertTrue("New generation manifest spool must exist", res.manifestFile.isFile)
+        assertFalse("Superseded initial manifest.spool must be cleaned up after checkpoint commit", initialSpool.exists())
+        val reloaded = cpStore.loadBySlotKey(slotKey)!!
+        assertEquals(res.manifestFile.name, reloaded.manifestFile.name)
+        assertTrue("Reloaded checkpoint must pass full validation", cpStore.validateLocalArtifacts(reloaded).valid)
+
+        // Rollback proof: if save(checkpoint.json) fails after writing the new generation manifest spool,
+        // the previously committed manifest spool, parts, and checkpoint.json MUST stay 100% intact and valid.
+        val blockSaveTmp = File(cpStore.slotDir(slotKey), "${SnapshotCheckpointStore.METADATA_FILE_NAME}.tmp")
+        assertTrue(blockSaveTmp.mkdir())
+        try {
+            val secondPart = reloaded.record.`object`.parts.first()
+            assertThrows(IOException::class.java) {
+                cpStore.replacePartWithSubParts(slotKey, secondPart.name, targetSubPartBytes = 20L * 1024L, minFreeMarginBytes = 0L)
+            }
+            val afterFailedSave = cpStore.loadBySlotKey(slotKey)!!
+            assertEquals("Original generation manifest spool name must stay intact", res.manifestFile.name, afterFailedSave.manifestFile.name)
+            assertTrue("Original generation manifest spool file must stay intact", res.manifestFile.isFile)
+            assertTrue("Checkpoint must remain 100% valid after failed save rollback", cpStore.validateLocalArtifacts(afterFailedSave).valid)
+            val spoolFiles = cpStore.slotDir(slotKey).listFiles()?.filter { it.name.endsWith(".spool") }.orEmpty()
+            assertEquals("Orphan generation spool must be cleaned up on save failure", 1, spoolFiles.size)
+        } finally {
+            blockSaveTmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun loadBySlotKeyAndPurgeExpiredSafelyRejectTruncatedJsonWithoutNpe() {
+        val cpRoot = Files.createTempDirectory("cp-truncated-json").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val slotKey = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+        cpStore.prepareFreshSlot(slotKey)
+
+        // Valid JSON matching schemaVersion=1 but missing Kotlin non-null fields (Gson leaves them null)
+        cpStore.metadataFile(slotKey).writeText("""{"schemaVersion":1}""", Charsets.UTF_8)
+
+        assertNull("loadBySlotKey must return null instead of returning a half-null Record", cpStore.loadBySlotKey(slotKey))
+        assertTrue("listAll must not throw NPE on malformed checkpoint JSON", cpStore.listAll().isEmpty())
+        assertEquals(listOf(slotKey), cpStore.findExpiredSlotKeys())
+        assertEquals(1, cpStore.purgeExpired())
+        assertFalse("Corrupt checkpoint slot must be purged", cpStore.slotDir(slotKey).exists())
+    }
+
+    @Test
+    fun fixedOffsetDetectionLowersMidStreamFloorToAvoidStartOfSubPartBlindSpot() {
+        val cpRoot = Files.createTempDirectory("cp-subpart-blindspot").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val slotKey = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+
+        // Simulate a 4 MiB part split into 2 x 2 MiB where parent stalled at 2 MiB + 512 KiB (only 512 KiB into s01).
+        // With minMidStreamStallBytes = 32 MiB and part.size / 8 = 256 KiB (or 44 MiB on real 357 MiB sub-part),
+        // shouldDetectFixedOffsetStall must cap effectiveMinMidStreamStallBytes at <= 256 KiB.
+        val s00Bytes = ByteArray(2 * 1024 * 1024) { 1 }
+        val s01Bytes = ByteArray(2 * 1024 * 1024) { 2 }
+        val f0 = File(staging, "user.tar.zst.part.aai.s00").apply { writeBytes(s00Bytes) }
+        val f1 = File(staging, "user.tar.zst.part.aai.s01").apply { writeBytes(s01Bytes) }
+        val combined = ByteArrayOutputStream().apply { write(s00Bytes); write(s01Bytes) }.toByteArray()
+        val obj = Chain.SnapshotObject(
+            objectId = "s1_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(combined),
+            totalSize = combined.size.toLong(),
+            parts = listOf(
+                Chain.ObjectPart(f0.name, f0.length()),
+                Chain.ObjectPart(f1.name, f1.length()),
+            ),
+        )
+        val manifest = Chain.SnapshotManifest(
+            snapshotId = "s1",
+            dataType = "user",
+            createdAt = 1000L,
+            archivePrefix = "com.tencent.mm",
+            compressionType = "ZSTD",
+            entries = listOf(Chain.SnapshotEntry("msg.db", Chain.EntryType.FILE, 100, 1, 384, 1000, 1000, contentSha256 = sha256("msg"))),
+            base = obj,
+            ancestorIds = emptyList(),
+        )
+        val spool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(spool) { out ->
+            ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+        }
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "dav",
+                remotePath = "/remote",
+                packageName = "com.tencent.mm",
+                userId = 0,
+                dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V1,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+                expiresAt = cpStore.defaultExpiresAt(1000L),
+                snapshotId = "s1",
+                expectedHeadId = null,
+                compressionType = "ZSTD",
+                sourceDataBytes = combined.size.toLong(),
+                displayBytes = combined.size.toLong(),
+                `object` = obj,
+                md5Text = "${obj.md5}  user.tar.zst\n",
+                manifestSha256 = mSha,
+                manifestSize = mSize,
+                uploadedParts = setOf(f0.name),
+                originStallAbsOffsets = mapOf("user.tar.zst.part.aai" to (2L * 1024L * 1024L + 300L * 1024L)),
+            ),
+        )
+
+        val remote = FakeRemoteStore()
+        remote.mkdirsStrict("/remote/objects/s1_base")
+        remote.uploadNewFileStrict(f0, "/remote/objects/s1_base")
+        var observedMinMidStream = -1L
+        remote.customUploadHandler = { localFile, remoteDir, options ->
+            if (localFile.name == f1.name) {
+                observedMinMidStream = options.minMidStreamStallBytes
+                throw UploadRepeatedStallException(
+                    remotePath = "$remoteDir/${localFile.name}",
+                    stalledAtBytes = 300L * 1024L,
+                    expectedBytes = localFile.length(),
+                    repeatCount = 2,
+                    message = "early sub-part stall",
+                )
+            }
+            false
+        }
+
+        val loaded = cpStore.loadBySlotKey(slotKey)!!
+        val ex = assertThrows(UploadFixedOffsetStallException::class.java) {
+            SnapshotCommitCoordinator(remote, "/remote").commitFromCheckpoint(
+                record = loaded.record,
+                upload = SnapshotCommitCoordinator.UploadObject(loaded.record.`object`, cpStore.partFilesMap(loaded), loaded.record.md5Text),
+                compressedManifestFile = loaded.manifestFile,
+                resumeGrant = SnapshotCommitCoordinator.ResumeGrant(
+                    objectId = obj.objectId,
+                    uploadedParts = loaded.record.uploadedParts,
+                    adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(
+                        // Realistic 32 MiB minMidStreamStallBytes default; part.size/8 would be 256 KiB here,
+                        // and on a 357 MiB sub-part part.size/8 would be 44 MiB without the 256 KiB cap.
+                        minMidStreamStallBytes = 32L * 1024L * 1024L,
+                    ),
+                    onAdaptiveResplit = { oldName, targetBytes ->
+                        val res = cpStore.replacePartWithSubParts(slotKey, oldName, targetBytes, minFreeMarginBytes = 0L)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
+                    },
+                    initialOriginStallAbsOffsets = loaded.record.originStallAbsOffsets.orEmpty(),
+                    onOriginStallRecorded = { origin, abs -> cpStore.recordOriginStallOffset(slotKey, origin, abs) },
+                ),
+            )
+        }
+        assertTrue(
+            "Fixed-offset detection on depth>0 sub-part must cap minMidStreamStallBytes at <=256KiB, actual=$observedMinMidStream",
+            observedMinMidStream in 1L..(256L * 1024L),
+        )
+        assertEquals(2L * 1024L * 1024L + 300L * 1024L, ex.absoluteOriginStallOffset)
     }
 }

@@ -30,6 +30,7 @@ import com.xayah.libsardine.impl.SardineException
 import com.xayah.core.util.UploadPacer
 import com.xayah.core.util.UploadRepeatedStallException
 import okhttp3.Call
+import okhttp3.Connection
 import okhttp3.ConnectionPool
 import okhttp3.EventListener
 import okhttp3.Credentials
@@ -102,7 +103,20 @@ class WebDAVClientImpl internal constructor(
     private val putBytes = AtomicLong()
     private val objectGetBytes = AtomicLong()
     private val objectPutBytes = AtomicLong()
+    private val callProtocols = ConcurrentHashMap<Call, String>()
     private val transfers = object : EventListener() {
+        override fun connectionAcquired(call: Call, connection: Connection) {
+            callProtocols[call] = connection.protocol().toString()
+        }
+
+        override fun callEnd(call: Call) {
+            callProtocols.remove(call)
+        }
+
+        override fun callFailed(call: Call, ioe: IOException) {
+            callProtocols.remove(call)
+        }
+
         override fun responseBodyEnd(call: Call, byteCount: Long) {
             val request = call.request()
             if (request.method == "GET") {
@@ -146,6 +160,7 @@ class WebDAVClientImpl internal constructor(
         private const val MAX_TEXT_BYTES = 4L * 1024L * 1024L
         private const val MAX_XML_BYTES = 16L * 1024L * 1024L
         private const val LARGE_PART_TIMING_LOG_THRESHOLD_BYTES = 32L * 1024L * 1024L
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
         private val DEFAULT_SIZE_CHECK_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
         private val DEFAULT_PARTIAL_CONFIRM_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
         private const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
@@ -272,7 +287,7 @@ class WebDAVClientImpl internal constructor(
                     }
                 )
 
-                val sslContext = SSLContext.getInstance("SSL")
+                val sslContext = SSLContext.getInstance("TLS")
                 sslContext.init(null, trustAllCerts, SecureRandom())
 
                 builder.sslSocketFactory(sslContext.socketFactory, trustAllCerts[0] as X509TrustManager)
@@ -351,7 +366,7 @@ class WebDAVClientImpl internal constructor(
             .put(
                 CountingFileRequestBody(
                     file = srcFile,
-                    contentType = null,
+                    contentType = OCTET_STREAM_MEDIA_TYPE,
                     rateLimiter = uploadPacer::acquireRateTokens,
                 ) { written, total -> onUploading(written, total) }
             )
@@ -900,10 +915,14 @@ class WebDAVClientImpl internal constructor(
         }
     }
 
-    private fun requireRemoteSizeOrNull(path: String, expected: Long): Long? {
+    private fun requireRemoteSizeOrNull(
+        path: String,
+        expected: Long,
+        resetEscalationOnSuccess: Boolean = true,
+    ): Long? {
         var lastActual: Long? = null
         for (attempt in 0..sizeCheckDelaysMs.size) {
-            lastActual = remoteSizeStrict(path)
+            lastActual = remoteSizeStrict(path, resetEscalationOnSuccess = resetEscalationOnSuccess)
             if (lastActual == expected) return lastActual
             if (attempt < sizeCheckDelaysMs.size) {
                 retryPolicy.sleep(sizeCheckDelaysMs[attempt])
@@ -1307,7 +1326,7 @@ class WebDAVClientImpl internal constructor(
             lateinit var requestBody: CountingFileRequestBody
             requestBody = CountingFileRequestBody(
                 file = localFile,
-                contentType = null,
+                contentType = OCTET_STREAM_MEDIA_TYPE,
                 rateLimiter = uploadPacer::acquireRateTokens,
                 isCancelled = {
                     if (watchdog.isTripped) {
@@ -1337,22 +1356,29 @@ class WebDAVClientImpl internal constructor(
                 body = requestBody,
                 headers = mapOf("If-None-Match" to "*"),
             )
+            val requestScheme = request.url.scheme
+            var negotiatedProtocol: String? = null
             try {
                 val call = requireUploadCallClient(expectedSize, followRedirects = false).newCall(request)
                 callRef.set(call)
                 try {
                     call.execute().use { response ->
+                        negotiatedProtocol = response.protocol.toString()
                         if (!response.isSuccessful) {
                             throw httpFailure("PUT", remotePath, response)
                         }
                     }
                 } finally {
+                    val recordedProtocol = callProtocols.remove(call)
+                    if (negotiatedProtocol == null && recordedProtocol != null) {
+                        negotiatedProtocol = recordedProtocol
+                    }
                     writeFinished.set(true)
                     watchdog.stop()
                     callRef.set(null)
                 }
                 val responseDoneNs = System.nanoTime()
-                val verifiedSize = requireRemoteSizeOrNull(remotePath, expectedSize)
+                val verifiedSize = requireRemoteSizeOrNull(remotePath, expectedSize, resetEscalationOnSuccess = false)
                 if (verifiedSize != expectedSize) {
                     throw PartialRemoteFileException(remotePath, verifiedSize, expectedSize)
                 }
@@ -1365,8 +1391,9 @@ class WebDAVClientImpl internal constructor(
                 if (expectedSize >= LARGE_PART_TIMING_LOG_THRESHOLD_BYTES) {
                     val writeMs = requestBody.writeTotalMs
                     val awaitResponseMs = (httpTotalMs - writeMs).coerceAtLeast(0L)
-                    val okMsg = "PUT ok path=$remotePath size=$expectedSize writeMs=$writeMs " +
-                        "awaitResponseMs=$awaitResponseMs verifyMs=$verifyMs totalMs=$totalMs " +
+                    val protocolField = negotiatedProtocol?.let { " protocol=$it" } ?: ""
+                    val okMsg = "PUT ok path=$remotePath size=$expectedSize scheme=$requestScheme$protocolField " +
+                        "writeMs=$writeMs awaitResponseMs=$awaitResponseMs verifyMs=$verifyMs totalMs=$totalMs " +
                         "rateLimitBps=${uploadPacer.currentRateLimitBytesPerSec()}"
                     log { okMsg }
                     options.onStatus(okMsg)
@@ -1391,6 +1418,8 @@ class WebDAVClientImpl internal constructor(
                 val written = requestBody.bytesWritten
                 val phase = if (writeCompletedNormally.get()) "awaitResponse" else "writeTo"
                 val diag = buildString {
+                    append(" scheme=").append(requestScheme)
+                    negotiatedProtocol?.let { append(" protocol=").append(it) }
                     append(" elapsedMs=").append(attemptElapsedMs)
                     append(" writeActiveMs=").append(requestBody.writeActiveMs)
                     if (!writeCompletedNormally.get() && requestBody.writeTotalMs > 0L) {

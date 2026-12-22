@@ -66,6 +66,7 @@ class SnapshotCommitCoordinator(
         val updatedObject: FileSnapshotChainUtil.SnapshotObject,
         val updatedPartFiles: Map<String, File>,
         val subParts: List<FileSnapshotChainUtil.ObjectPart>,
+        val updatedManifestFile: File? = null,
     )
 
     /**
@@ -435,6 +436,7 @@ class SnapshotCommitCoordinator(
         // 任何未知未引用目录继续拒绝覆盖、零删除。
         val referencedObjectIds by lazy { FileSnapshotChainUtil.referencedObjectIds(readAllManifests()) }
         val updatedObjects = mutableMapOf<String, FileSnapshotChainUtil.SnapshotObject>()
+        var activePreCompressedManifestFile = preCompressedManifestFile
         objects.forEach { obj ->
             val known = verified[obj.objectId]
             if (known != null) {
@@ -449,7 +451,14 @@ class SnapshotCommitCoordinator(
                     val upload = uploads[obj.objectId]
                         ?: throw SnapshotStoreException("Missing local upload for object ${obj.objectId}")
                     val grant = resumeGrant?.takeIf { it.objectId == obj.objectId }
-                    val finalObj = uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = grant, onProgress = onProgress)
+                    val finalObj = uploadObjectWithResume(
+                        obj = obj,
+                        upload = upload,
+                        existingEntries = null,
+                        resumeGrant = grant,
+                        onManifestFileUpdated = { activePreCompressedManifestFile = it },
+                        onProgress = onProgress,
+                    )
                     if (finalObj != obj) updatedObjects[obj.objectId] = finalObj
                 }
                 obj.objectId in referencedObjectIds -> {
@@ -458,7 +467,14 @@ class SnapshotCommitCoordinator(
                 resumeGrant != null && resumeGrant.objectId == obj.objectId -> {
                     val upload = uploads[obj.objectId]
                         ?: throw SnapshotStoreException("Missing local upload for resumed object ${obj.objectId}")
-                    val finalObj = uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
+                    val finalObj = uploadObjectWithResume(
+                        obj = obj,
+                        upload = upload,
+                        existingEntries = existing,
+                        resumeGrant = resumeGrant,
+                        onManifestFileUpdated = { activePreCompressedManifestFile = it },
+                        onProgress = onProgress,
+                    )
                     if (finalObj != obj) updatedObjects[obj.objectId] = finalObj
                 }
                 else -> {
@@ -504,9 +520,10 @@ class SnapshotCommitCoordinator(
             onProgress("Reused identical committed manifest ${effectiveManifest.snapshotId}")
         } else {
             onProgress("Compressing and uploading manifest ${effectiveManifest.snapshotId} entries=${effectiveManifest.entries.size}")
-            if (preCompressedManifestFile != null && preCompressedManifestFile.isFile) {
+            val manifestSpool = activePreCompressedManifestFile
+            if (manifestSpool != null && manifestSpool.isFile) {
                 store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
-                    preCompressedManifestFile.inputStream().use { it.copyTo(out) }
+                    manifestSpool.inputStream().use { it.copyTo(out) }
                 }
             } else {
                 store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
@@ -588,12 +605,14 @@ class SnapshotCommitCoordinator(
         val obj = record.`object`
         val dir = objectDir(obj.objectId)
         val existing = store.listEntriesStrict(dir)
+        var activeManifestFile = compressedManifestFile
         val effectiveObj = uploadObjectWithResume(
             obj = obj,
             upload = upload.copy(preverifiedMd5 = false),
             existingEntries = existing,
             resumeGrant = resumeGrant,
             forceVerifyMd5 = true,
+            onManifestFileUpdated = { activeManifestFile = it },
             onProgress = onProgress,
         )
         verifyLayout(effectiveObj)
@@ -607,9 +626,9 @@ class SnapshotCommitCoordinator(
             }
             onProgress("Resume: reused already-uploaded manifest ${record.snapshotId}")
         } else {
-            onProgress("Resume: uploading pre-compressed manifest ${record.snapshotId} (${compressedManifestFile.length()} bytes)")
+            onProgress("Resume: uploading pre-compressed manifest ${record.snapshotId} (${activeManifestFile.length()} bytes)")
             store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
-                compressedManifestFile.inputStream().use { it.copyTo(out) }
+                activeManifestFile.inputStream().use { it.copyTo(out) }
             }
             if (!store.existsStrict(manifestRemotePath)) throw SnapshotStoreException("Missing new manifest")
             onProgress("Resume: committed manifest ${record.snapshotId}")
@@ -774,6 +793,7 @@ class SnapshotCommitCoordinator(
         existingEntries: List<SnapshotRemoteStore.RemoteEntry>?,
         resumeGrant: ResumeGrant?,
         forceVerifyMd5: Boolean = false,
+        onManifestFileUpdated: ((File) -> Unit)? = null,
         onProgress: (String) -> Unit,
     ): FileSnapshotChainUtil.SnapshotObject {
         if (upload.`object` != obj) {
@@ -906,6 +926,7 @@ class SnapshotCommitCoordinator(
                     val origin = partOrigins[part.name] ?: part.name
                     val baseOffset = partOriginOffsets[part.name] ?: 0L
                     proactivelyResplitOrigins.add(origin)
+                    applied.updatedManifestFile?.let { onManifestFileUpdated?.invoke(it) }
                     currentObj = applied.updatedObject
                     currentPartFiles = applied.updatedPartFiles
                     activeParts.removeAt(index)
@@ -939,7 +960,12 @@ class SnapshotCommitCoordinator(
                 depth > 0 &&
                 (hasPriorOriginStall || (!canAdaptiveResplit && currentOrigin !in proactivelyResplitOrigins))
             val effectiveMinMidStreamStallBytes = if (depth > 0 && resplitConfig != null) {
-                minOf(resplitConfig.minMidStreamStallBytes, (part.size / 8L).coerceAtLeast(1L))
+                val baseScaled = minOf(resplitConfig.minMidStreamStallBytes, (part.size / 8L).coerceAtLeast(1L))
+                if (shouldDetectFixedOffsetStall) {
+                    minOf(baseScaled, FIXED_OFFSET_MIN_MID_STREAM_STALL_BYTES)
+                } else {
+                    baseScaled
+                }
             } else {
                 resplitConfig?.minMidStreamStallBytes
                     ?: SnapshotRemoteStore.UploadOptions.DEFAULT_MIN_MID_STREAM_STALL_BYTES
@@ -1056,6 +1082,7 @@ class SnapshotCommitCoordinator(
                             "maxPartBytes=$sessionLearnedMaxPartBytes"
                     )
                 }
+                applied.updatedManifestFile?.let { onManifestFileUpdated?.invoke(it) }
                 currentObj = applied.updatedObject
                 currentPartFiles = applied.updatedPartFiles
                 activeParts.removeAt(index)
@@ -1108,6 +1135,7 @@ class SnapshotCommitCoordinator(
         internal val SNAPSHOT_STORE_LOCK = Any()
         private val rootLocks = ConcurrentHashMap<String, Any>()
         private const val FIXED_OFFSET_STALL_TOLERANCE_BYTES: Long = 8L * 1024L * 1024L
+        private const val FIXED_OFFSET_MIN_MID_STREAM_STALL_BYTES: Long = 256L * 1024L
         private val ADAPTIVE_SUBPART_SUFFIX_REGEX = Regex("""(\.s\d{2})+$""")
 
         internal data class InferredPartLineage(
@@ -1243,7 +1271,8 @@ class SnapshotCommitCoordinator(
                             throw InterruptedIOException("MD5 calculation interrupted")
                         }
                         val read = input.read(buffer)
-                        if (read <= 0) break
+                        if (read < 0) break
+                        if (read == 0) continue
                         digest.update(buffer, 0, read)
                     }
                 }

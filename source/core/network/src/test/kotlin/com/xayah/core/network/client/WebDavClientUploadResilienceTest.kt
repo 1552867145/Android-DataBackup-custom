@@ -189,6 +189,7 @@ class WebDavClientUploadResilienceTest {
             logger = { logs += it },
             partialConfirmDelaysMs = longArrayOf(10L, 20L),
             sizeCheckDelaysMs = longArrayOf(10L, 20L),
+            circuitBreaker = WebDavCircuitBreaker(sleeper = { sleeps += it }),
         )
         client.connectForTest(OkHttpClient.Builder().addInterceptor(backend.interceptor()).build())
         return client to pacer

@@ -28,6 +28,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -911,6 +912,77 @@ class WebDavCircuitBreakerAndWatchdogTest {
         assertEquals(300L * 1024L, body.bytesWritten)
         assertEquals(1_000L, body.writeActiveMs)
         assertEquals(2_000L, body.writeTotalMs)
+    }
+
+    @Test
+    fun webDavUploadStrictSendsOctetStreamContentTypeAndLogsSchemeAndProtocolOnFailure() {
+        val seenContentTypes = CopyOnWriteArrayList<String>()
+        val logs = CopyOnWriteArrayList<String>()
+        val putHits = AtomicInteger(0)
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    putHits.incrementAndGet()
+                    seenContentTypes += req.body?.contentType()?.toString().orEmpty()
+                    throw java.net.SocketTimeoutException("simulated timeout")
+                }
+                "PROPFIND" -> {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body("".toResponseBody(null))
+                        .build()
+                }
+                else -> error("Unexpected method ${req.method}")
+            }
+        }
+
+        val tmp = File(Files.createTempDirectory("dav-ct").toFile().apply { deleteOnExit() }, "part.aai").apply {
+            writeBytes(ByteArray(1024) { 7 })
+            deleteOnExit()
+        }
+        val entity = CloudEntity("ct", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(
+                transientDelaysMs = longArrayOf(10L),
+                rateLimitDelaysMs = longArrayOf(10L),
+                jitterUnitRandom = { 0.0 },
+                sleeper = {},
+            ),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = { logs += it },
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {}),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add("obj")
+
+        assertThrows(java.net.SocketTimeoutException::class.java) {
+            client.uploadNewFileStrict(
+                tmp,
+                "obj",
+                SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+            )
+        }
+        assertTrue("Expected at least one PUT attempt", putHits.get() >= 1)
+        assertTrue(
+            "Binary PUT must send application/octet-stream Content-Type, saw=$seenContentTypes",
+            seenContentTypes.all { it.startsWith("application/octet-stream") },
+        )
+        assertTrue(
+            "Failure diagnostics must log scheme=http, saw=$logs",
+            logs.any { "scheme=http" in it && "SocketTimeoutException" in it },
+        )
     }
 
     private fun readLine(input: java.io.InputStream): String {

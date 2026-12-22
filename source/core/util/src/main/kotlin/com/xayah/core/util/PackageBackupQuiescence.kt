@@ -19,7 +19,7 @@ class PackageBackupQuiescence(
     private val token: String, val packageName: String, val userId: Int, val uid: Int,
     private val exclusiveUid: Boolean, private val control: ProcessControl,
     private val leaseTtlMs: Long = DEFAULT_LEASE_TTL_MS,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val event: (String) -> Unit = {},
 ) {
     interface ProcessControl {

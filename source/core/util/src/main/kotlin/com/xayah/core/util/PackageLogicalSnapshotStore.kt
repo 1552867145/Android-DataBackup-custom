@@ -313,12 +313,14 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
 
         val obj = record.`object`
         val existing = store.listEntriesStrict(legacy.objectDir(obj.objectId))
+        var activeRepresentationFile = representationFile
         val effectiveObj = legacy.uploadObjectWithResume(
             obj = obj,
             upload = upload.copy(preverifiedMd5 = false),
             existingEntries = existing,
             resumeGrant = resumeGrant,
             forceVerifyMd5 = true,
+            onManifestFileUpdated = { activeRepresentationFile = it },
             onProgress = onProgress,
         )
         legacy.verifyLayout(effectiveObj)
@@ -340,11 +342,11 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         val repPath = representationPath(repId)
         if (!store.existsStrict(repPath)) {
             store.writeNewBytesStreamStrict(repPath, "application/json; charset=utf-8") { out ->
-                representationFile.inputStream().use { it.copyTo(out) }
+                activeRepresentationFile.inputStream().use { it.copyTo(out) }
             }
         }
         val effectiveChecksumText = if (effectiveObj != obj) {
-            checksumText(SnapshotCheckpointStore.sha256File(representationFile), repId)
+            checksumText(SnapshotCheckpointStore.sha256File(activeRepresentationFile), repId)
         } else {
             checksumText
         }
