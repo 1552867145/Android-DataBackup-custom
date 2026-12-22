@@ -26,8 +26,15 @@ class SnapshotCheckpointResumeTest {
         val files = linkedMapOf<String, ByteArray>()
         val dirs = linkedSetOf<String>()
         val ops = mutableListOf<String>()
+        val pacingCalls = mutableListOf<Int>()
         var failUpload: ((String) -> Boolean)? = null
         var customUploadHandler: ((localFile: File, remoteDir: String, options: SnapshotRemoteStore.UploadOptions) -> Boolean)? = null
+
+        override fun awaitInterPartPacing(partIndex: Int, onStatus: (String) -> Unit) {
+            if (partIndex > 0) {
+                pacingCalls += partIndex
+            }
+        }
 
         private fun norm(p: String) = p.trimEnd('/')
         private fun parent(p: String): String {
@@ -2472,5 +2479,196 @@ class SnapshotCheckpointResumeTest {
             observedMinMidStream in 1L..(256L * 1024L),
         )
         assertEquals(2L * 1024L * 1024L + 300L * 1024L, ex.absoluteOriginStallOffset)
+    }
+
+    @Test
+    fun resplitDoesNotRepeatInterPartPacingAndDepthOneWithoutHistoryCapsMinStallThreshold() {
+        val cpRoot = Files.createTempDirectory("cp-nopacing-dup").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val slotKey = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+
+        // Legacy depth-1 checkpoint (s00 + s01, NO originStallAbsOffsets persisted)
+        val s00Bytes = ByteArray(4 * 1024 * 1024) { 11 }
+        val s01Bytes = ByteArray(4 * 1024 * 1024) { 22 }
+        val f0 = File(staging, "user.tar.zst.part.aai.s00").apply { writeBytes(s00Bytes) }
+        val f1 = File(staging, "user.tar.zst.part.aai.s01").apply { writeBytes(s01Bytes) }
+        val combined = ByteArrayOutputStream().apply { write(s00Bytes); write(s01Bytes) }.toByteArray()
+        val obj = Chain.SnapshotObject(
+            objectId = "s1_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(combined),
+            totalSize = combined.size.toLong(),
+            parts = listOf(
+                Chain.ObjectPart(f0.name, f0.length()),
+                Chain.ObjectPart(f1.name, f1.length()),
+            ),
+        )
+        val manifest = Chain.SnapshotManifest(
+            snapshotId = "s1",
+            dataType = "user",
+            createdAt = 1000L,
+            archivePrefix = "com.tencent.mm",
+            compressionType = "ZSTD",
+            entries = listOf(Chain.SnapshotEntry("msg.db", Chain.EntryType.FILE, 100, 1, 384, 1000, 1000, contentSha256 = sha256("msg"))),
+            base = obj,
+            ancestorIds = emptyList(),
+        )
+        val spool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(spool) { out ->
+            ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+        }
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "dav",
+                remotePath = "/remote",
+                packageName = "com.tencent.mm",
+                userId = 0,
+                dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V1,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+                expiresAt = cpStore.defaultExpiresAt(1000L),
+                snapshotId = "s1",
+                expectedHeadId = null,
+                compressionType = "ZSTD",
+                sourceDataBytes = combined.size.toLong(),
+                displayBytes = combined.size.toLong(),
+                `object` = obj,
+                md5Text = "${obj.md5}  user.tar.zst\n",
+                manifestSha256 = mSha,
+                manifestSize = mSize,
+                originStallAbsOffsets = null,
+            ),
+        )
+
+        val remote = FakeRemoteStore()
+        var s01ObservedMinMidStream = -1L
+        remote.customUploadHandler = { localFile, remoteDir, options ->
+            if (localFile.name == "user.tar.zst.part.aai.s01") {
+                s01ObservedMinMidStream = options.minMidStreamStallBytes
+                // Stall at 1.5 MiB into s01 -> triggers depth-2 re-split into s01.s00 & s01.s01 (uploadedThisRun stays 1!)
+                throw UploadRepeatedStallException(
+                    remotePath = "$remoteDir/${localFile.name}",
+                    stalledAtBytes = 1_536L * 1024L,
+                    expectedBytes = localFile.length(),
+                    repeatCount = 2,
+                    message = "depth-1 stall",
+                )
+            }
+            false
+        }
+
+        val loaded = cpStore.loadBySlotKey(slotKey)!!
+        SnapshotCommitCoordinator(remote, "/remote").commitFromCheckpoint(
+            record = loaded.record,
+            upload = SnapshotCommitCoordinator.UploadObject(loaded.record.`object`, cpStore.partFilesMap(loaded), loaded.record.md5Text),
+            compressedManifestFile = loaded.manifestFile,
+            resumeGrant = SnapshotCommitCoordinator.ResumeGrant(
+                objectId = obj.objectId,
+                uploadedParts = loaded.record.uploadedParts,
+                onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+                adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(
+                    minSubPartBytes = 1024L * 1024L,
+                    maxSubPartBytes = 4L * 1024L * 1024L,
+                    alignBytes = 256L * 1024L,
+                    maxResplitDepth = 2,
+                    minMidStreamStallBytes = 32L * 1024L * 1024L,
+                ),
+                onAdaptiveResplit = { oldName, targetBytes ->
+                    val res = cpStore.replacePartWithSubParts(slotKey, oldName, targetBytes, minFreeMarginBytes = 0L)
+                    SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts, res.manifestFile)
+                },
+                initialOriginStallAbsOffsets = loaded.record.originStallAbsOffsets.orEmpty(),
+                onOriginStallRecorded = { origin, abs -> cpStore.recordOriginStallOffset(slotKey, origin, abs) },
+            ),
+        )
+
+        // Depth-1 sub-part without originStallAbsOffsets must still cap minMidStreamStallBytes <= 256 KiB (not 512 KiB / 32 MiB)
+        assertTrue(
+            "Depth-1 sub-part must cap minMidStreamStallBytes <= 256 KiB, actual=$s01ObservedMinMidStream",
+            s01ObservedMinMidStream in 1L..(256L * 1024L),
+        )
+        // Pacing must NOT fire twice for uploadedThisRun=1 across the s01 resplit boundary!
+        assertEquals(
+            "Inter-part pacing must fire once per unique uploadedThisRun count (no duplicate sleep after resplit)",
+            remote.pacingCalls.distinct(),
+            remote.pacingCalls,
+        )
+        assertTrue("Expected pacing for subsequent uploaded parts", remote.pacingCalls.firstOrNull() == 1)
+    }
+
+    @Test
+    fun loadBySlotKeyRejectsNullStallOffsetValueAndUnsafePartNameWithoutNpe() {
+        val cpRoot = Files.createTempDirectory("cp-null-offset-npe").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+
+        // Case 1: originStallAbsOffsets contains a JSON null value -> must return null without Kotlin Long unboxing NPE
+        val slot1 = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+        cpStore.prepareFreshSlot(slot1)
+        File(cpStore.slotDir(slot1), "checkpoint.json").writeText(
+            """
+            {
+              "schemaVersion": 1,
+              "checkpointId": "cp1",
+              "cloudName": "dav",
+              "remotePath": "/remote",
+              "packageName": "com.tencent.mm",
+              "userId": 0,
+              "dataType": "user",
+              "mode": "v1",
+              "createdAt": 1000,
+              "updatedAt": 1000,
+              "expiresAt": 999999999,
+              "snapshotId": "s1",
+              "compressionType": "ZSTD",
+              "sourceDataBytes": 10,
+              "displayBytes": 10,
+              "object": {"objectId": "o1", "archiveName": "user.tar.zst", "md5": "abc", "totalSize": 10, "parts": [{"name": "user.tar.zst.part.aaa", "size": 10}]},
+              "md5Text": "abc  user.tar.zst\n",
+              "manifestSpoolName": "manifest.spool",
+              "manifestSha256": "deadbeef",
+              "manifestSize": 10,
+              "uploadedParts": [],
+              "originStallAbsOffsets": {"user.tar.zst.part.aai": null}
+            }
+            """.trimIndent(),
+            Charsets.UTF_8,
+        )
+        assertNull("JSON null inside originStallAbsOffsets must be rejected cleanly without NPE", cpStore.loadBySlotKey(slot1))
+
+        // Case 2: Path traversal in object.parts[].name -> must be rejected cleanly
+        val slot2 = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "data")
+        cpStore.prepareFreshSlot(slot2)
+        File(cpStore.slotDir(slot2), "checkpoint.json").writeText(
+            """
+            {
+              "schemaVersion": 1,
+              "checkpointId": "cp2",
+              "cloudName": "dav",
+              "remotePath": "/remote",
+              "packageName": "com.tencent.mm",
+              "userId": 0,
+              "dataType": "data",
+              "mode": "v1",
+              "createdAt": 1000,
+              "updatedAt": 1000,
+              "expiresAt": 999999999,
+              "snapshotId": "s2",
+              "compressionType": "ZSTD",
+              "sourceDataBytes": 10,
+              "displayBytes": 10,
+              "object": {"objectId": "o2", "archiveName": "data.tar.zst", "md5": "abc", "totalSize": 10, "parts": [{"name": "../escape.bin", "size": 10}]},
+              "md5Text": "abc  data.tar.zst\n",
+              "manifestSpoolName": "manifest.spool",
+              "manifestSha256": "deadbeef",
+              "manifestSize": 10,
+              "uploadedParts": []
+            }
+            """.trimIndent(),
+            Charsets.UTF_8,
+        )
+        assertNull("Path-traversal part name must be rejected cleanly", cpStore.loadBySlotKey(slot2))
     }
 }

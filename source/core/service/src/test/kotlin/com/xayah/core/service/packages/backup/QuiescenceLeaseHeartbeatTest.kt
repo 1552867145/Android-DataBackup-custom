@@ -134,4 +134,27 @@ class QuiescenceLeaseHeartbeatTest {
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         assertTrue("stop() must return bounded by stopTimeoutMs, actual=${elapsedMs}ms", elapsedMs < 500L)
     }
+
+    @Test
+    fun heartbeatDefaultToleranceSurvivesMoreThanThreeTransientErrors() = runBlocking {
+        val attempts = AtomicInteger(0)
+        val errors = AtomicInteger(0)
+        val handle = QuiescenceLeaseHeartbeat.start(
+            parentContext = coroutineContext,
+            intervalMs = 15L,
+            errorRetryDelayMs = 10L,
+            dispatcher = coroutineContext,
+            onError = { errors.incrementAndGet() },
+        ) {
+            val n = attempts.incrementAndGet()
+            if (n <= 5) {
+                throw java.io.IOException("transient binder glitch #$n")
+            }
+        }
+        delay(160L)
+        assertTrue("Default heartbeat tolerance must survive 5 transient errors and recover", handle.isActive)
+        assertEquals(5, errors.get())
+        assertTrue("Expected successful renewals after recovery, got ${attempts.get()}", attempts.get() >= 7)
+        handle.stop()
+    }
 }

@@ -96,6 +96,8 @@ class CountingFileRequestBody(
                     onProgress(written, total)
                 }
             }
+            // 将 Okio RealBufferedSink 尾部残留缓冲（最多 8191B）在看门狗仍活跃时刷出到底层 socket
+            sink.flush()
         } finally {
             writeEndNsCounter.set(clockNs())
             onWriteEnd?.invoke()

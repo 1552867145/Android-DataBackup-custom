@@ -284,8 +284,10 @@ class SnapshotCheckpointStore(
         if ((record.uploadedParts as Any?) == null) return false
         if (record.uploadedParts.any { (it as Any?) == null || it.isBlank() }) return false
         val stallOffsets = record.originStallAbsOffsets
-        if (stallOffsets != null && stallOffsets.entries.any { (k, v) ->
-                (k as Any?) == null || k.isBlank() || (v as Any?) == null || v < 0L
+        if (stallOffsets != null && (stallOffsets as Map<*, *>).entries.any { entry ->
+                val k = entry.key
+                val v = entry.value
+                k !is String || k.isBlank() || v !is Number || v.toLong() < 0L
             }
         ) {
             return false
@@ -296,7 +298,12 @@ class SnapshotCheckpointStore(
         if ((obj.archiveName as Any?) == null || obj.archiveName.isBlank()) return false
         if ((obj.md5 as Any?) == null || obj.md5.isBlank()) return false
         if ((obj.parts as Any?) == null) return false
-        if (obj.parts.any { part -> (part as Any?) == null || (part.name as Any?) == null || part.name.isBlank() }) {
+        if (obj.parts.any { part ->
+                (part as Any?) == null ||
+                    (part.name as Any?) == null ||
+                    !isSafeLocalFileName(part.name)
+            }
+        ) {
             return false
         }
         return true

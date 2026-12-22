@@ -23,7 +23,7 @@ import kotlin.coroutines.CoroutineContext
 internal object QuiescenceLeaseHeartbeat {
     const val DEFAULT_INTERVAL_MS: Long = 10L * 60L * 1000L // 10 min (< 30 min TTL)
     const val DEFAULT_ERROR_RETRY_DELAY_MS: Long = 30L * 1000L // 30s retry on transient IPC error
-    const val DEFAULT_MAX_CONSECUTIVE_ERRORS: Int = 3
+    const val DEFAULT_MAX_CONSECUTIVE_ERRORS: Int = 10
     const val DEFAULT_STOP_TIMEOUT_MS: Long = 5L * 1000L
 
     class Handle internal constructor(

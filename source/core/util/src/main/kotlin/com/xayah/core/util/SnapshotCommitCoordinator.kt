@@ -884,6 +884,7 @@ class SnapshotCommitCoordinator(
         var sessionLearnedMaxPartBytes: Long? = null
 
         var uploadedThisRun = 0
+        var lastPacedUploadedCount = 0
         var index = 0
         while (index < activeParts.size) {
             val part = activeParts[index]
@@ -961,11 +962,7 @@ class SnapshotCommitCoordinator(
                 (hasPriorOriginStall || (!canAdaptiveResplit && currentOrigin !in proactivelyResplitOrigins))
             val effectiveMinMidStreamStallBytes = if (depth > 0 && resplitConfig != null) {
                 val baseScaled = minOf(resplitConfig.minMidStreamStallBytes, (part.size / 8L).coerceAtLeast(1L))
-                if (shouldDetectFixedOffsetStall) {
-                    minOf(baseScaled, FIXED_OFFSET_MIN_MID_STREAM_STALL_BYTES)
-                } else {
-                    baseScaled
-                }
+                minOf(baseScaled, FIXED_OFFSET_MIN_MID_STREAM_STALL_BYTES)
             } else {
                 resplitConfig?.minMidStreamStallBytes
                     ?: SnapshotRemoteStore.UploadOptions.DEFAULT_MIN_MID_STREAM_STALL_BYTES
@@ -980,7 +977,10 @@ class SnapshotCommitCoordinator(
                     ?: SnapshotRemoteStore.UploadOptions.DEFAULT_REPEATED_STALL_ABORT_THRESHOLD,
             )
 
-            store.awaitInterPartPacing(uploadedThisRun, onProgress)
+            if (uploadedThisRun > lastPacedUploadedCount) {
+                store.awaitInterPartPacing(uploadedThisRun, onProgress)
+                lastPacedUploadedCount = uploadedThisRun
+            }
             onProgress("Uploading ${currentObj.objectId} ${index + 1}/${activeParts.size}: ${part.name}")
             try {
                 store.uploadNewFileStrict(currentPartFiles.getValue(part.name), dir, uploadOptions)

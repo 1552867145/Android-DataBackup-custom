@@ -45,6 +45,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.internal.http2.ConnectionShutdownException
 import okhttp3.internal.http2.StreamResetException
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
@@ -904,7 +905,8 @@ class WebDAVClientImpl internal constructor(
             requireMetadataClient().newCall(request).execute().use { response ->
                 if (response.code == 404) return@executeMetadataWithRetry null
                 if (!response.isSuccessful) throw httpFailure("HEAD", path, response)
-                response.header("Content-Length")?.trim()?.toLongOrNull()
+                // HEAD 200 未返回 Content-Length 时返回 -1L（文件存在但长度未知），绝不与 404(null) 混淆
+                response.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
             }
         }
     }
@@ -1267,10 +1269,15 @@ class WebDAVClientImpl internal constructor(
     private fun isMidStreamTransportReset(error: Throwable): Boolean =
         generateSequence(error) { it.cause }.take(6).any { t ->
             t is StreamResetException ||
-                (t is java.net.SocketException && (
+                t is ConnectionShutdownException ||
+                (t is java.io.EOFException && (
+                    t.message?.contains("unexpected end of stream", ignoreCase = true) == true ||
+                        t.message?.contains("closed", ignoreCase = true) == true
+                    )) ||
+                ((t is java.net.SocketException || t is javax.net.ssl.SSLException) && (
                     t.message?.contains("reset", ignoreCase = true) == true ||
                         t.message?.contains("broken pipe", ignoreCase = true) == true ||
-                        t.message?.contains("aborted", ignoreCase = true) == true
+                        t.message?.contains("abort", ignoreCase = true) == true
                     ))
         }
 
@@ -1525,12 +1532,13 @@ class WebDAVClientImpl internal constructor(
                     }
                     WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO -> {
                         if (longTimeoutOrStall) {
-                            // 首次写入期停滞即刻降速，避免下一次重试继续满速撞墙
-                            uploadPacer.onStallSignal()
+                            // 首次写入期停滞即刻降速，避免下一次重试继续满速撞墙；
+                            // 若已命中同位停滞准备立即中止重切，不再二次惩罚 Pacer，避免连续重切把间隔推到 60s / 1.5MiB/s 地板。
                             if (!shouldAbortRepeatedStall) {
+                                uploadPacer.onStallSignal()
                                 circuitTripped = circuitBreaker.onLongTimeoutOrStallHit()
                             }
-                        } else {
+                        } else if (!shouldAbortRepeatedStall) {
                             uploadPacer.onTransientFailureSignal()
                         }
                     }

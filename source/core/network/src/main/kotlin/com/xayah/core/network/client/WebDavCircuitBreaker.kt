@@ -2,6 +2,7 @@ package com.xayah.core.network.client
 
 import com.xayah.core.util.UploadPacer
 import java.io.IOException
+import java.io.InterruptedIOException
 
 /**
  * 会话级熔断器在多轮冷却+探针恢复仍失败后抛出的体面暂停异常（B2）。
@@ -122,6 +123,14 @@ class WebDavCircuitBreaker(
                 onStatus("Circuit breaker CLOSED: lightweight probe succeeded, resuming upload")
                 return
             } catch (probeFailure: IOException) {
+                if (probeFailure is InterruptedIOException && Thread.currentThread().isInterrupted) {
+                    synchronized(lock) {
+                        if (state == State.HALF_OPEN) {
+                            state = State.OPEN
+                        }
+                    }
+                    throw probeFailure
+                }
                 synchronized(lock) {
                     cooldownCyclesCompleted++
                     if (cooldownCyclesCompleted >= maxCooldownCycles) {
@@ -133,6 +142,14 @@ class WebDavCircuitBreaker(
                     }
                     openLocked()
                 }
+            } catch (nonIo: Throwable) {
+                // 避免取消/运行时异常导致熔断器永久卡死在 HALF_OPEN 状态
+                synchronized(lock) {
+                    if (state == State.HALF_OPEN) {
+                        state = State.OPEN
+                    }
+                }
+                throw nonIo
             }
         }
     }
