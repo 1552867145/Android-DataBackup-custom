@@ -606,15 +606,28 @@ class SnapshotCommitCoordinator(
         val dir = objectDir(obj.objectId)
         val existing = store.listEntriesStrict(dir)
         var activeManifestFile = compressedManifestFile
+        var manifestFileSynced = true
         val effectiveObj = uploadObjectWithResume(
             obj = obj,
             upload = upload.copy(preverifiedMd5 = false),
             existingEntries = existing,
             resumeGrant = resumeGrant,
             forceVerifyMd5 = true,
-            onManifestFileUpdated = { activeManifestFile = it },
+            onManifestFileUpdated = { updated ->
+                if (updated != null) {
+                    activeManifestFile = updated
+                    manifestFileSynced = true
+                } else {
+                    manifestFileSynced = false
+                }
+            },
             onProgress = onProgress,
         )
+        if (effectiveObj != obj && !manifestFileSynced) {
+            throw SnapshotStoreException(
+                "Adaptive re-split updated object ${effectiveObj.objectId} without an updated manifest spool"
+            )
+        }
         verifyLayout(effectiveObj)
 
         val manifestRemotePath = manifestPath(record.snapshotId)
@@ -793,7 +806,7 @@ class SnapshotCommitCoordinator(
         existingEntries: List<SnapshotRemoteStore.RemoteEntry>?,
         resumeGrant: ResumeGrant?,
         forceVerifyMd5: Boolean = false,
-        onManifestFileUpdated: ((File) -> Unit)? = null,
+        onManifestFileUpdated: ((File?) -> Unit)? = null,
         onProgress: (String) -> Unit,
     ): FileSnapshotChainUtil.SnapshotObject {
         if (upload.`object` != obj) {
@@ -927,7 +940,7 @@ class SnapshotCommitCoordinator(
                     val origin = partOrigins[part.name] ?: part.name
                     val baseOffset = partOriginOffsets[part.name] ?: 0L
                     proactivelyResplitOrigins.add(origin)
-                    applied.updatedManifestFile?.let { onManifestFileUpdated?.invoke(it) }
+                    onManifestFileUpdated?.invoke(applied.updatedManifestFile)
                     currentObj = applied.updatedObject
                     currentPartFiles = applied.updatedPartFiles
                     activeParts.removeAt(index)
@@ -1082,7 +1095,7 @@ class SnapshotCommitCoordinator(
                             "maxPartBytes=$sessionLearnedMaxPartBytes"
                     )
                 }
-                applied.updatedManifestFile?.let { onManifestFileUpdated?.invoke(it) }
+                onManifestFileUpdated?.invoke(applied.updatedManifestFile)
                 currentObj = applied.updatedObject
                 currentPartFiles = applied.updatedPartFiles
                 activeParts.removeAt(index)

@@ -1440,16 +1440,291 @@ class WebDavCircuitBreakerAndWatchdogTest {
             deleteOnExit()
         }
         var flushedBeforeWriteEnd = false
+        var completedAtWriteEnd = false
         val downstream = Buffer()
         val bufferedSink = downstream.buffer() // RealBufferedSink buffers up to 8192 bytes until flush()
         val body = com.xayah.core.network.io.CountingFileRequestBody(
             file = tmp,
             contentType = null,
-            onWriteEnd = { flushedBeforeWriteEnd = downstream.size == 100L },
+            onWriteEnd = {
+                flushedBeforeWriteEnd = downstream.size == 100L
+                completedAtWriteEnd = true
+            },
             onProgress = { _, _ -> },
         )
         body.writeTo(bufferedSink)
         assertTrue("writeTo must flush tail bytes before onWriteEnd stops watchdog", flushedBeforeWriteEnd)
+        assertTrue(completedAtWriteEnd)
+        assertTrue("isWriteCompleted must be true after flush succeeds", body.isWriteCompleted)
+        assertEquals(com.xayah.core.network.io.CountingFileRequestBody.STAGE_DONE, body.activeStage)
+    }
+
+    @Test
+    fun countingFileRequestBodyFlushFailureKeepsWriteIncompleteAndRecordsFlushStage() {
+        val tmp = File(Files.createTempDirectory("counting-flush-fail").toFile().apply { deleteOnExit() }, "tail.bin").apply {
+            writeBytes(ByteArray(100) { it.toByte() })
+            deleteOnExit()
+        }
+        val failingSink = object : ForwardingSink(Buffer()) {
+            override fun flush() {
+                throw IOException("simulated flush reset")
+            }
+        }.buffer()
+        val body = com.xayah.core.network.io.CountingFileRequestBody(
+            file = tmp,
+            contentType = null,
+            onProgress = { _, _ -> },
+        )
+        assertThrows(IOException::class.java) {
+            body.writeTo(failingSink)
+        }
+        assertEquals(100L, body.bytesWritten)
+        assertFalse("isWriteCompleted must remain false when sink.flush() throws", body.isWriteCompleted)
+        assertEquals(com.xayah.core.network.io.CountingFileRequestBody.STAGE_FLUSH, body.activeStage)
+    }
+
+    @Test
+    fun midStreamResetsDetectOkHttpUnexpectedEndOfStreamAndConscryptSslAndLogStageAndProbe() {
+        val dir = "backup/objects/obj_ssl_eof"
+        val cases = listOf<Pair<String, () -> IOException>>(
+            "okhttp-eof" to { IOException("unexpected end of stream on http://127.0.0.1:5244/...", java.io.EOFException("\\n not found: limit=0")) },
+            "conscrypt-closed" to { javax.net.ssl.SSLException("Connection closed by peer") },
+            "conscrypt-timeout" to { javax.net.ssl.SSLException("Write error: ssl=0x123: I/O error during system call, Connection timed out") },
+        )
+        for ((label, errorFactory) in cases) {
+            val statusLogs = CopyOnWriteArrayList<String>()
+            val putAttempts = AtomicInteger(0)
+            val interceptor = Interceptor { chain ->
+                val req = chain.request()
+                when (req.method) {
+                    "PUT" -> {
+                        putAttempts.incrementAndGet()
+                        // Write half the file, then throw mid-stream transport error
+                        val body = req.body!!
+                        val limitedSink = object : ForwardingSink(Buffer()) {
+                            private var seen = 0L
+                            override fun write(source: Buffer, byteCount: Long) {
+                                val next = seen + byteCount
+                                if (next > 512 * 1024L) {
+                                    throw errorFactory()
+                                }
+                                seen = next
+                                super.write(source, byteCount)
+                            }
+                        }.buffer()
+                        body.writeTo(limitedSink)
+                        error("unreachable")
+                    }
+                    "PROPFIND" -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                        .code(404).message("Not Found").body(ByteArray(0).toResponseBody()).build()
+                    else -> error("Unexpected ${req.method}")
+                }
+            }
+            val entity = CloudEntity("test-$label", CloudType.WEBDAV, "https://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = true),
+                retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+                circuitBreaker = WebDavCircuitBreaker(tripThreshold = 5, sleeper = {}),
+            )
+            client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(dir)
+
+            val tmp = File(Files.createTempDirectory("mid-$label").toFile().apply { deleteOnExit() }, "part.bin").apply {
+                writeBytes(ByteArray(1024 * 1024) { 7 })
+                deleteOnExit()
+            }
+            val ex = assertThrows("Case $label must abort on repeated same-offset mid-stream error", UploadRepeatedStallException::class.java) {
+                client.uploadNewFileStrict(
+                    tmp,
+                    dir,
+                    SnapshotRemoteStore.UploadOptions(
+                        skipInitialExistsCheck = true,
+                        ownedUnreferencedTarget = true,
+                        abortOnRepeatedSameOffsetStall = true,
+                        minMidStreamStallBytes = 256L * 1024L,
+                        repeatedStallAbortThreshold = 2,
+                        onStatus = { statusLogs += it },
+                    ),
+                )
+            }
+            assertEquals("Case $label should abort after 2 attempts", 2, putAttempts.get())
+            assertTrue("Abort message should include probeResult=absent: ${ex.message}", ex.message!!.contains("probeResult=absent"))
+            assertTrue("Abort message should include writeStage=: ${ex.message}", ex.message!!.contains("writeStage="))
+            assertTrue("Abort message should include readMs= and socketWriteMs=: ${ex.message}", ex.message!!.contains("readMs=") && ex.message!!.contains("socketWriteMs="))
+        }
+    }
+
+    @Test
+    fun lostResponsePutAcceptedWithoutPenalizingPacerOrTrippingCircuitBreakerAndRetriesOnReconfirmRollback() {
+        val dir = "backup/objects/obj_lost_resp"
+        val stored = ConcurrentHashMap<String, ByteArray>()
+        val putHits = AtomicInteger(0)
+        val probeCounts = ConcurrentHashMap<String, AtomicInteger>()
+        val breakerSleeps = CopyOnWriteArrayList<Long>()
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val rel = req.url.encodedPath.removePrefix("/dav").trim('/')
+            when (req.method) {
+                "PUT" -> {
+                    putHits.incrementAndGet()
+                    val data = Buffer().also { req.body!!.writeTo(it) }.readByteArray()
+                    stored[rel] = data
+                    // Simulate readTimeout during awaitResponse after server received full body
+                    throw java.net.SocketTimeoutException("timeout")
+                }
+                "PROPFIND" -> {
+                    val c = probeCounts.computeIfAbsent(rel) { AtomicInteger(0) }.incrementAndGet()
+                    // For rollback.bin: first probe returns full size, second reconfirm probe rolls back (404),
+                    // forcing retry; on 2nd PUT, both probes confirm full size.
+                    val data = if (rel.endsWith("rollback.bin") && c == 2) {
+                        stored.remove(rel)
+                        null
+                    } else {
+                        stored[rel]
+                    }
+                    if (data == null) {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(404).message("Not Found").body(ByteArray(0).toResponseBody()).build()
+                    } else {
+                        val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/$rel</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>${data.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(207).message("Multi-Status").body(xml.toResponseBody()).build()
+                    }
+                }
+                else -> error("Unexpected ${req.method}")
+            }
+        }
+
+        val entity = CloudEntity("lost-resp", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val pacer = UploadPacer(sleeper = {})
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 2,
+            cooldownScheduleMs = longArrayOf(300_000L),
+            sleeper = { breakerSleeps += it },
+        )
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = pacer,
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = breaker,
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmpDir = Files.createTempDirectory("lost-resp").toFile().apply { deleteOnExit() }
+        // 3 consecutive lost-response PUTs that actually succeeded on server must NOT throttle pacer or open breaker!
+        repeat(3) { idx ->
+            val f = File(tmpDir, "ok_$idx.bin").apply { writeBytes(ByteArray(4096) { idx.toByte() }) }
+            client.uploadNewFileStrict(
+                f,
+                dir,
+                SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+            )
+        }
+        assertEquals("Accepted lost-response PUTs must not trigger circuit breaker sleeps", emptyList<Long>(), breakerSleeps)
+        assertEquals("Accepted lost-response PUTs must not throttle UploadPacer", 0L, pacer.currentRateLimitBytesPerSec())
+        assertEquals(WebDavCircuitBreaker.State.CLOSED, breaker.snapshot().state)
+
+        // Rollback during reconfirm probe must cleanly retry instead of abandoning immediately
+        val rbFile = File(tmpDir, "rollback.bin").apply { writeBytes(ByteArray(4096) { 9 }) }
+        val beforePuts = putHits.get()
+        client.uploadNewFileStrict(
+            rbFile,
+            dir,
+            SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+        )
+        assertEquals("Rollback on reconfirm must retry and succeed on 2nd PUT", beforePuts + 2, putHits.get())
+    }
+
+    @Test
+    fun probeEntryMatchesLiteralPlusSignInRemotePath() {
+        val dir = "backup/My+Cloud"
+        val fileRel = "$dir/part+1.bin"
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            assertEquals("PROPFIND", req.method)
+            // RFC 3986 server returning %2B for '+' while OkHttp keeps literal '+' in request URL
+            val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/backup/My%2BCloud/part%2B1.bin</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1234</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                .code(207).message("Multi-Status").body(xml.toResponseBody()).build()
+        }
+        val entity = CloudEntity("plus-path", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        assertTrue("existsStrict must match '+' when server returns %2B", client.existsStrict(fileRel))
+    }
+
+    @Test
+    fun circuitBreakerSerializesConcurrentHalfOpenProbes() {
+        val nowMs = AtomicLong(1_000L)
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 1,
+            cooldownScheduleMs = longArrayOf(0L),
+            maxCooldownCycles = 2,
+            clockMs = { nowMs.get() },
+            sleeper = {},
+        )
+        assertTrue(breaker.onRateLimitHit(429))
+
+        val probeStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseProbe = java.util.concurrent.CountDownLatch(1)
+        val secondFinished = java.util.concurrent.CountDownLatch(1)
+        val probeCalls = AtomicInteger(0)
+        val errors = CopyOnWriteArrayList<Throwable>()
+
+        val t1 = Thread {
+            runCatching {
+                breaker.beforeDataUpload(probe = {
+                    probeCalls.incrementAndGet()
+                    probeStarted.countDown()
+                    assertTrue(releaseProbe.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                })
+            }.onFailure { errors += it }
+        }
+        val t2 = Thread {
+            runCatching {
+                assertTrue(probeStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                breaker.beforeDataUpload(probe = {
+                    probeCalls.incrementAndGet()
+                })
+                secondFinished.countDown()
+            }.onFailure { errors += it }
+        }
+        t1.start()
+        t2.start()
+        assertTrue(probeStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // Thread 2 must NOT bypass HALF_OPEN while Thread 1's probe is still in flight
+        assertFalse("Second caller must wait until in-flight HALF_OPEN probe completes", secondFinished.await(150, java.util.concurrent.TimeUnit.MILLISECONDS))
+        releaseProbe.countDown()
+        t1.join(5_000L)
+        t2.join(5_000L)
+        assertTrue("Unexpected thread errors: $errors", errors.isEmpty())
+        assertEquals("Only one probe should run for concurrent HALF_OPEN waiters", 1, probeCalls.get())
+        assertEquals(WebDavCircuitBreaker.State.CLOSED, breaker.snapshot().state)
     }
 
     private fun readLine(input: java.io.InputStream): String {

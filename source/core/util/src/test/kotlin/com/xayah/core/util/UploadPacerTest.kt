@@ -150,4 +150,32 @@ class UploadPacerTest {
         repeat(8) { pacer.acquireRateTokens(256 * 1024) }
         assertTrue("Expected token bucket sleeps, got $sleeps", sleeps.sum() >= 1_000L)
     }
+
+    @Test
+    fun acquireRateTokensHandlesZeroNanoClockAndUsesCeilForSubMillisecondDeficit() {
+        var nowNs = 0L // Legitimate 0L nanoTime value must NOT trigger repeated burst refills
+        val sleeps = mutableListOf<Long>()
+        val pacer = UploadPacer(
+            minRateLimitBytesPerSec = 1_536L * 1024L,
+            nanoClock = { nowNs },
+            sleeper = { ms ->
+                sleeps += ms
+                nowNs += ms * 1_000_000L
+            },
+        )
+        pacer.onPartSuccess(bytes = 4L * 1024L * 1024L, elapsedMs = 1_000L) // 4 MiB/s
+        pacer.onRateLimitSignal(429) // halves to 2 MiB/s, burst cap = 512 KiB
+
+        // Consume initial 512 KiB burst at nowNs = 0L, then request 256 KiB while still at nowNs = 0L:
+        // must sleep (125ms), NOT refill burst again!
+        pacer.acquireRateTokens(512 * 1024)
+        assertEquals(emptyList<Long>(), sleeps)
+        pacer.acquireRateTokens(256 * 1024)
+        assertEquals("Expected single 125ms sleep at 2 MiB/s, not burst refill", listOf(125L), sleeps)
+
+        // Sub-0.5ms deficit: at 2 MiB/s (2,097,152 B/s), 1000 bytes = 0.476ms -> ceil = 1ms (single sleep, no extra wake)
+        sleeps.clear()
+        pacer.acquireRateTokens(1000)
+        assertEquals("Sub-0.5ms deficit should wake once with ceil(ms)", listOf(1L), sleeps)
+    }
 }

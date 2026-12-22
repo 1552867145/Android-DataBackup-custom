@@ -248,13 +248,17 @@ class WebDAVClientImpl internal constructor(
     }
 
     override fun awaitInterPartPacing(partIndex: Int, onStatus: (String) -> Unit) {
-        uploadPacer.paceBeforeNextPart(partIndex) { waitMs ->
+        val waitedMs = uploadPacer.paceBeforeNextPart(partIndex) { waitMs ->
             val snap = uploadPacer.snapshot()
             val msg = "Inter-part pacing: waiting ${waitMs}ms before part #${partIndex + 1} " +
                 "(baseDelayMs=${snap.baseInterPartDelayMs}, currentDelayMs=${snap.currentInterPartDelayMs}, " +
                 "rateLimitBps=${snap.currentRateLimitBytesPerSec})"
             log { msg }
             onStatus(msg)
+        }
+        if (waitedMs > 0L) {
+            // 卷间停顿（15-60s）后清理上传连接池空闲连接，避免 <32MiB 分卷复用服务端已半关闭的 keep-alive 连接
+            runCatching { uploadClient?.connectionPool?.evictAll() }
         }
     }
 
@@ -880,18 +884,49 @@ class WebDAVClientImpl internal constructor(
             requireMetadataClient(followRedirects = false)
         }
 
+    private fun decodePercentOnly(segment: String): String {
+        if ('%' !in segment) return segment
+        val out = java.io.ByteArrayOutputStream(segment.length)
+        var i = 0
+        var plainStart = 0
+        while (i < segment.length) {
+            if (segment[i] == '%' && i + 2 < segment.length) {
+                val hi = Character.digit(segment[i + 1], 16)
+                val lo = Character.digit(segment[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    if (plainStart < i) {
+                        out.write(segment.substring(plainStart, i).toByteArray(Charsets.UTF_8))
+                    }
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    plainStart = i
+                    continue
+                }
+            }
+            i++
+        }
+        if (plainStart < segment.length) {
+            out.write(segment.substring(plainStart).toByteArray(Charsets.UTF_8))
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun decodeHrefSegments(raw: String): List<String> {
         val path = runCatching { java.net.URI(raw).rawPath }.getOrNull() ?: raw
-        return path.split('/').filter { it.isNotEmpty() }.map { segment ->
-            runCatching { java.net.URLDecoder.decode(segment, "UTF-8") }.getOrDefault(segment)
-        }
+        return path.split('/').filter { it.isNotEmpty() }.map(::decodePercentOnly)
     }
 
     private fun probeEntry(path: String, resetEscalationOnSuccess: Boolean = true): DavResponse? {
         val responses = propfind(path, 0, resetEscalationOnSuccess = resetEscalationOnSuccess) ?: return null
-        val expectedSegments = decodeHrefSegments(getPath(path))
-        val matched = responses.firstOrNull { decodeHrefSegments(it.href) == expectedSegments }
-            ?: if (responses.size == 1 && expectedSegments.isEmpty()) responses.first() else null
+        val targetUrl = runCatching { getPath(path).toHttpUrl() }.getOrNull()
+        val expectedSegments = targetUrl?.pathSegments?.filter { it.isNotEmpty() }
+            ?: decodeHrefSegments(getPath(path))
+        val matched = responses.firstOrNull { resp ->
+            val resolved = targetUrl?.resolve(resp.href)
+            val segments = resolved?.pathSegments?.filter { it.isNotEmpty() }
+                ?: decodeHrefSegments(resp.href)
+            segments == expectedSegments
+        } ?: if (responses.size == 1 && expectedSegments.isEmpty()) responses.first() else null
         return matched
             ?: throw IOException("WebDAV PROPFIND returned no matching href for path: $path")
     }
@@ -1259,25 +1294,37 @@ class WebDAVClientImpl internal constructor(
     }
 
     private fun isLongTimeoutOrStall(error: Throwable): Boolean =
-        generateSequence(error) { it.cause }.take(6).any { t ->
+        generateSequence(error) { it.cause }.take(8).any { t ->
             t is UploadStallException ||
                 t is java.net.SocketTimeoutException ||
                 (t is java.io.InterruptedIOException && t.message?.contains("timeout", ignoreCase = true) == true) ||
-                (t is java.net.SocketException && t.message?.contains("timed out", ignoreCase = true) == true)
+                ((t is java.net.SocketException || t is javax.net.ssl.SSLException ||
+                    (t is IOException && t !is WebDavHttpException)) &&
+                    t.message?.contains("timed out", ignoreCase = true) == true)
         }
 
     private fun isMidStreamTransportReset(error: Throwable): Boolean =
-        generateSequence(error) { it.cause }.take(6).any { t ->
+        generateSequence(error) { it.cause }.take(8).any { t ->
             t is StreamResetException ||
                 t is ConnectionShutdownException ||
-                (t is java.io.EOFException && (
-                    t.message?.contains("unexpected end of stream", ignoreCase = true) == true ||
-                        t.message?.contains("closed", ignoreCase = true) == true
-                    )) ||
-                ((t is java.net.SocketException || t is javax.net.ssl.SSLException) && (
+                t is java.io.EOFException ||
+                (t is java.net.SocketException && (
                     t.message?.contains("reset", ignoreCase = true) == true ||
                         t.message?.contains("broken pipe", ignoreCase = true) == true ||
                         t.message?.contains("abort", ignoreCase = true) == true
+                    )) ||
+                (t is javax.net.ssl.SSLException && (
+                    t.message?.contains("reset", ignoreCase = true) == true ||
+                        t.message?.contains("broken pipe", ignoreCase = true) == true ||
+                        t.message?.contains("abort", ignoreCase = true) == true ||
+                        t.message?.contains("closed", ignoreCase = true) == true
+                    )) ||
+                (t is IOException && t !is WebDavHttpException && (
+                    t.message?.contains("unexpected end of stream", ignoreCase = true) == true ||
+                        t.message?.contains("connection reset", ignoreCase = true) == true ||
+                        t.message?.contains("broken pipe", ignoreCase = true) == true ||
+                        t.message?.contains("software caused connection abort", ignoreCase = true) == true ||
+                        t.message?.contains("stream was reset", ignoreCase = true) == true
                     ))
         }
 
@@ -1326,7 +1373,7 @@ class WebDAVClientImpl internal constructor(
             val writeCompletedNormally = AtomicBoolean(false)
             val stallAbortedWrite = AtomicBoolean(false)
             val watchdog = stallWatchdogFactory {
-                if (!writeFinished.get()) {
+                if (writeFinished.compareAndSet(false, true)) {
                     val activeCall = callRef.get()
                     if (activeCall != null) {
                         stallAbortedWrite.set(true)
@@ -1340,11 +1387,11 @@ class WebDAVClientImpl internal constructor(
                 contentType = OCTET_STREAM_MEDIA_TYPE,
                 rateLimiter = uploadPacer::acquireRateTokens,
                 isCancelled = {
-                    if (watchdog.isTripped) {
+                    if (watchdog.isTripped && writeFinished.compareAndSet(false, true)) {
                         stallAbortedWrite.set(true)
                         true
                     } else {
-                        false
+                        stallAbortedWrite.get()
                     }
                 },
                 onWriteStart = {
@@ -1354,9 +1401,11 @@ class WebDAVClientImpl internal constructor(
                     watchdog.start { requestBody.bytesWritten }
                 },
                 onWriteEnd = {
-                    writeFinished.set(true)
-                    if (requestBody.bytesWritten >= expectedSize && !watchdog.isTripped && !stallAbortedWrite.get()) {
+                    val claimedCompletion = requestBody.isWriteCompleted && writeFinished.compareAndSet(false, true)
+                    if (claimedCompletion) {
                         writeCompletedNormally.set(true)
+                    } else {
+                        writeFinished.set(true)
                     }
                     watchdog.stop()
                 },
@@ -1442,8 +1491,12 @@ class WebDAVClientImpl internal constructor(
                         append(" stalledForMs=").append(requestBody.stalledForMs())
                     }
                     append(" phase=").append(phase)
+                    append(" writeStage=").append(requestBody.activeStage)
+                    append(" readMs=").append(requestBody.readMs)
+                    append(" throttleMs=").append(requestBody.throttleMs)
+                    append(" socketWriteMs=").append(requestBody.socketWriteMs)
                     append(" rateLimitBps=").append(uploadPacer.currentRateLimitBytesPerSec())
-                    if (watchdog.isTripped) {
+                    if (stallAbortedWrite.get()) {
                         append(" watchdogTripped=true")
                         watchdog.tripReason?.let { append(" watchdogReason=[").append(sanitizeLogValue(it, 160)).append(']') }
                     }
@@ -1502,6 +1555,38 @@ class WebDAVClientImpl internal constructor(
                     throw e
                 }
 
+                var preProbedRemoteSize: Long? = null
+                var hasPreProbedRemoteSize = false
+                if (decision.category == WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO &&
+                    writeCompletedNormally.get() &&
+                    written >= expectedSize &&
+                    e !is WebDavHttpException &&
+                    ownershipConfirmed
+                ) {
+                    // 客户端已完整写出并 flush 全部字节，仅在等待 HTTP 响应阶段超时/断连：
+                    // 先探测并复核远端是否已完整落盘，避免对已成功的上传误惩罚 Pacer 或触发 5-15 分钟熔断冷却。
+                    val probedSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                    if (probedSize == expectedSize) {
+                        val reconfirmed = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                        if (reconfirmed == expectedSize) {
+                            val msg = "PUT accepted after lost response path=$remotePath written=$written " +
+                                "remoteSize=$reconfirmed attempt=$attempt$diag"
+                            log { msg }
+                            options.onStatus(msg)
+                            retryPolicy.recordSuccess()
+                            circuitBreaker.onSuccess()
+                            evictConnectionPools()
+                            uploadPacer.onPartSuccess(expectedSize, attemptElapsedMs.coerceAtLeast(1L))
+                            return
+                        }
+                        preProbedRemoteSize = reconfirmed
+                        hasPreProbedRemoteSize = true
+                    } else {
+                        preProbedRemoteSize = probedSize
+                        hasPreProbedRemoteSize = true
+                    }
+                }
+
                 val longTimeoutOrStall = isLongTimeoutOrStall(e)
                 val midStreamReset = !longTimeoutOrStall && isMidStreamTransportReset(e)
                 val isMidStreamWriteStall = (longTimeoutOrStall || midStreamReset) &&
@@ -1558,12 +1643,17 @@ class WebDAVClientImpl internal constructor(
                     val remoteSize = runCatching {
                         remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
                     }.getOrNull()
+                    val probeLabel = when {
+                        remoteSize == null -> "absent"
+                        remoteSize == expectedSize -> "full($remoteSize)"
+                        else -> "partial($remoteSize)"
+                    }
                     if (remoteSize != null && remoteSize != expectedSize && ownershipConfirmed) {
                         deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
                     }
                     val abortMsg = "PUT repeated same-offset stall abort path=$remotePath attempt=${attempt + 1} " +
                         "written=$written/$expectedSize repeatCount=$sameOffsetStallCount " +
-                        "nextRateLimitBps=${uploadPacer.currentRateLimitBytesPerSec()}$diag"
+                        "probeResult=$probeLabel nextRateLimitBps=${uploadPacer.currentRateLimitBytesPerSec()}$diag"
                     log { abortMsg }
                     options.onStatus(abortMsg)
                     throw UploadRepeatedStallException(
@@ -1665,7 +1755,11 @@ class WebDAVClientImpl internal constructor(
                         )
                     }
                     // TRANSIENT_SERVER_OR_IO：先探测远端，区分 404 / 残缺卷 / 发完丢回包
-                    val remoteSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                    val remoteSize = if (hasPreProbedRemoteSize && !circuitTripped) {
+                        preProbedRemoteSize
+                    } else {
+                        remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                    }
                     val probeLabel = when {
                         remoteSize == null -> "absent"
                         remoteSize == expectedSize -> "full($remoteSize)"
@@ -1698,8 +1792,8 @@ class WebDAVClientImpl internal constructor(
                                     e,
                                 )
                             }
-                            if (e !is WebDavHttpException && ownershipConfirmed) {
-                                // 客户端已完整写出全部字节且仅因断连/超时丢回包，复核一次远端大小一致即可接受
+                            if (e !is WebDavHttpException && ownershipConfirmed && writeCompletedNormally.get()) {
+                                // 客户端已完整写出并 flush 全部字节且仅因断连/超时丢回包，复核一次远端大小一致即可接受
                                 val reconfirmed = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
                                 if (reconfirmed == expectedSize) {
                                     val msg = "PUT accepted after lost response path=$remotePath written=$written " +
@@ -1708,10 +1802,30 @@ class WebDAVClientImpl internal constructor(
                                     options.onStatus(msg)
                                     retryPolicy.recordSuccess()
                                     circuitBreaker.onSuccess()
-                                    val acceptedElapsedMs = (((System.nanoTime() - startedAtNs).coerceAtLeast(0L)) / 1_000_000L).coerceAtLeast(1L)
-                                    uploadPacer.onPartSuccess(expectedSize, acceptedElapsedMs)
+                                    uploadPacer.onPartSuccess(expectedSize, attemptElapsedMs.coerceAtLeast(1L))
                                     return
                                 }
+                                // 二次复核发现服务端回滚或截断：清理残留（若存在）后继续按正常瞬态重试，不提前放弃
+                                if (reconfirmed != null && reconfirmed != expectedSize) {
+                                    deleteOwnedPartialAndConfirmAbsent(remotePath, reconfirmed, expectedSize, options.onStatus)
+                                }
+                                val reconfirmLabel = if (reconfirmed == null) "reconfirm_absent" else "deleted_reconfirm_partial($reconfirmed)"
+                                if (!decision.shouldRetry) {
+                                    log {
+                                        "PUT retries exhausted after lost-response reconfirm mismatch path=$remotePath attempt=$attempt " +
+                                            "code=${decision.statusCode} written=$written/$expectedSize probeResult=$reconfirmLabel$diag"
+                                    }
+                                    throw e
+                                }
+                                val msg = "PUT transient retry after lost-response reconfirm mismatch path=$remotePath " +
+                                    "attempt=${attempt + 1}/${decision.maxRetries} code=${decision.statusCode} " +
+                                    "written=$written/$expectedSize escalated=${decision.escalated} " +
+                                    "backoffMs=${if (circuitTripped) 0L else decision.delayMs} probeResult=$reconfirmLabel$diag"
+                                log { msg }
+                                options.onStatus(msg)
+                                if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
+                                attempt++
+                                continue
                             }
                             // 若收到显式 5xx 但远端落了同尺寸文件且我们拥有独占归属，保守删掉重传避免半坏内容
                             if (e is WebDavHttpException && ownershipConfirmed) {

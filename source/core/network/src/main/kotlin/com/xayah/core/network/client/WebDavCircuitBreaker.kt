@@ -26,7 +26,7 @@ class WebDavCircuitBreaker(
     val tripThreshold: Int = DEFAULT_TRIP_THRESHOLD,
     val cooldownScheduleMs: LongArray = DEFAULT_COOLDOWN_SCHEDULE_MS,
     val maxCooldownCycles: Int = DEFAULT_MAX_COOLDOWN_CYCLES,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sleeper: (Long) -> Unit = UploadPacer::interruptibleSleep,
 ) {
     enum class State {
@@ -42,11 +42,12 @@ class WebDavCircuitBreaker(
         val openUntilMs: Long,
     )
 
-    private val lock = Any()
+    private val lock = Object()
     private var state: State = State.CLOSED
     private var consecutiveSignals: Int = 0
     private var cooldownCyclesCompleted: Int = 0
     private var openUntilMs: Long = 0L
+    private var probeInFlight: Boolean = false
 
     fun snapshot(): Snapshot = synchronized(lock) {
         Snapshot(state, consecutiveSignals, cooldownCyclesCompleted, openUntilMs)
@@ -60,6 +61,8 @@ class WebDavCircuitBreaker(
         consecutiveSignals = 0
         cooldownCyclesCompleted = 0
         openUntilMs = 0L
+        probeInFlight = false
+        lock.notifyAll()
     }
 
     /** 记录一次限流信号（418/429/503）；返回 true 表示本次信号触发了熔断开启。 */
@@ -95,6 +98,14 @@ class WebDavCircuitBreaker(
     ) {
         while (true) {
             val waitAndCycle: Pair<Long, Int>? = synchronized(lock) {
+                while (probeInFlight) {
+                    try {
+                        lock.wait()
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw InterruptedIOException("Circuit breaker wait interrupted").apply { initCause(e) }
+                    }
+                }
                 if (state != State.OPEN) return
                 if (cooldownCyclesCompleted >= maxCooldownCycles) {
                     throw WebDavCircuitOpenException(
@@ -113,9 +124,30 @@ class WebDavCircuitBreaker(
                 )
                 sleeper(waitMs)
             }
-            synchronized(lock) {
-                state = State.HALF_OPEN
+            val claimedProbe = synchronized(lock) {
+                while (probeInFlight) {
+                    try {
+                        lock.wait()
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw InterruptedIOException("Circuit breaker wait interrupted").apply { initCause(e) }
+                    }
+                }
+                if (state != State.OPEN) return
+                if (cooldownCyclesCompleted >= maxCooldownCycles) {
+                    throw WebDavCircuitOpenException(
+                        "Upload paused by circuit breaker after $cooldownCyclesCompleted cooldown cycle(s); checkpoint preserved for resume"
+                    )
+                }
+                if (cooldownCyclesCompleted + 1 != cycleNumber) {
+                    false
+                } else {
+                    state = State.HALF_OPEN
+                    probeInFlight = true
+                    true
+                }
             }
+            if (!claimedProbe) continue
             onStatus("Circuit breaker HALF_OPEN: sending lightweight PROPFIND probe (cycle $cycleNumber/$maxCooldownCycles)")
             try {
                 probe()
@@ -128,19 +160,24 @@ class WebDavCircuitBreaker(
                         if (state == State.HALF_OPEN) {
                             state = State.OPEN
                         }
+                        probeInFlight = false
+                        lock.notifyAll()
                     }
                     throw probeFailure
                 }
                 synchronized(lock) {
+                    probeInFlight = false
                     cooldownCyclesCompleted++
                     if (cooldownCyclesCompleted >= maxCooldownCycles) {
                         state = State.OPEN
+                        lock.notifyAll()
                         throw WebDavCircuitOpenException(
                             "Upload paused by circuit breaker: probe failed after $cooldownCyclesCompleted/$maxCooldownCycles cooldown cycle(s) (${probeFailure.message}); checkpoint preserved",
                             probeFailure,
                         )
                     }
                     openLocked()
+                    lock.notifyAll()
                 }
             } catch (nonIo: Throwable) {
                 // 避免取消/运行时异常导致熔断器永久卡死在 HALF_OPEN 状态
@@ -148,6 +185,8 @@ class WebDavCircuitBreaker(
                     if (state == State.HALF_OPEN) {
                         state = State.OPEN
                     }
+                    probeInFlight = false
+                    lock.notifyAll()
                 }
                 throw nonIo
             }

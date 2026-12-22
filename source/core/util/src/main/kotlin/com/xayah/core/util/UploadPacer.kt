@@ -1,6 +1,7 @@
 package com.xayah.core.util
 
 import java.io.InterruptedIOException
+import kotlin.math.ceil
 import kotlin.math.roundToLong
 import kotlin.random.Random
 
@@ -45,6 +46,7 @@ class UploadPacer(
     private val tokenLock = Any()
     private var tokenBucketBytes: Double = 0.0
     private var lastTokenRefillNanos: Long = 0L
+    private var tokenBucketInitialized: Boolean = false
 
     fun snapshot(): Snapshot = synchronized(lock) {
         Snapshot(
@@ -171,7 +173,8 @@ class UploadPacer(
             if (rate <= 0L) return
             val waitMs: Long = synchronized(tokenLock) {
                 val now = nanoClock()
-                if (lastTokenRefillNanos == 0L) {
+                if (!tokenBucketInitialized) {
+                    tokenBucketInitialized = true
                     lastTokenRefillNanos = now
                     // Allow a small burst (up to 1 second of rate or 512 KiB) so initial chunk writes smoothly.
                     tokenBucketBytes = minOf(rate.toDouble(), MAX_BURST_BYTES.toDouble())
@@ -187,7 +190,7 @@ class UploadPacer(
                     0L
                 } else {
                     val deficit = bytes.toDouble() - tokenBucketBytes
-                    ((deficit / rate.toDouble()) * 1000.0).roundToLong().coerceAtLeast(1L)
+                    ceil((deficit / rate.toDouble()) * 1000.0).toLong().coerceAtLeast(1L)
                 }
             }
             if (waitMs <= 0L) return
@@ -219,6 +222,7 @@ class UploadPacer(
 
     private fun resetTokenBucketLocked() {
         synchronized(tokenLock) {
+            tokenBucketInitialized = false
             lastTokenRefillNanos = 0L
             tokenBucketBytes = 0.0
         }

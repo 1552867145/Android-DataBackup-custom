@@ -314,15 +314,28 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         val obj = record.`object`
         val existing = store.listEntriesStrict(legacy.objectDir(obj.objectId))
         var activeRepresentationFile = representationFile
+        var representationFileSynced = true
         val effectiveObj = legacy.uploadObjectWithResume(
             obj = obj,
             upload = upload.copy(preverifiedMd5 = false),
             existingEntries = existing,
             resumeGrant = resumeGrant,
             forceVerifyMd5 = true,
-            onManifestFileUpdated = { activeRepresentationFile = it },
+            onManifestFileUpdated = { updated ->
+                if (updated != null) {
+                    activeRepresentationFile = updated
+                    representationFileSynced = true
+                } else {
+                    representationFileSynced = false
+                }
+            },
             onProgress = onProgress,
         )
+        if (effectiveObj != obj && !representationFileSynced) {
+            throw SnapshotStoreException(
+                "Adaptive re-split updated v2 object ${effectiveObj.objectId} without an updated representation spool"
+            )
+        }
         legacy.verifyLayout(effectiveObj)
 
         if (catalogRef != null) {

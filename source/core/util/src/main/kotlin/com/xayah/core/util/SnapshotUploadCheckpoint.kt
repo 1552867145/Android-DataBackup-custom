@@ -176,11 +176,17 @@ class SnapshotCheckpointStore(
             tmp.outputStream().buffered(64 * 1024).use { rawOut ->
                 val counting = object : OutputStream() {
                     override fun write(b: Int) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedIOException("Spool write interrupted: ${target.name}")
+                        }
                         rawOut.write(b)
                         bytes++
                     }
 
                     override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedIOException("Spool write interrupted: ${target.name}")
+                        }
                         rawOut.write(b, off, len)
                         bytes += len
                     }
@@ -218,7 +224,9 @@ class SnapshotCheckpointStore(
         dataType: String,
     ): Loaded? = loadBySlotKey(slotKey(cloudName, remotePath, packageName, userId, dataType))
 
-    fun loadBySlotKey(slotKey: String): Loaded? {
+    fun loadBySlotKey(slotKey: String): Loaded? = loadBySlotKeyInternal(slotKey, allowExpired = false)
+
+    private fun loadBySlotKeyInternal(slotKey: String, allowExpired: Boolean): Loaded? {
         val dir = slotDir(slotKey)
         val meta = metadataFile(slotKey)
         if (!meta.isFile) return null
@@ -226,7 +234,7 @@ class SnapshotCheckpointStore(
             gson.fromJson(meta.readText(Charsets.UTF_8), Record::class.java)
         }.getOrNull() ?: return null
         if (!isValidRecord(record)) return null
-        if (record.expiresAt > 0L && clockMs() > record.expiresAt) return null
+        if (!allowExpired && record.expiresAt > 0L && clockMs() > record.expiresAt) return null
         val effectiveManifestSpoolName = (record.manifestSpoolName as String?)
             ?.takeIf { it.isNotBlank() }
             ?: MANIFEST_SPOOL_NAME
@@ -297,15 +305,26 @@ class SnapshotCheckpointStore(
         if ((obj.objectId as Any?) == null || obj.objectId.isBlank()) return false
         if ((obj.archiveName as Any?) == null || obj.archiveName.isBlank()) return false
         if ((obj.md5 as Any?) == null || obj.md5.isBlank()) return false
-        if ((obj.parts as Any?) == null) return false
-        if (obj.parts.any { part ->
-                (part as Any?) == null ||
-                    (part.name as Any?) == null ||
-                    !isSafeLocalFileName(part.name)
+        if ((obj.parts as Any?) == null || obj.parts.isEmpty()) return false
+        if (obj.totalSize <= 0L || record.manifestSize <= 0L) return false
+        val seenNames = HashSet<String>(obj.parts.size)
+        var sumParts = 0L
+        for (part in obj.parts) {
+            if ((part as Any?) == null ||
+                (part.name as Any?) == null ||
+                !isSafeLocalFileName(part.name) ||
+                part.size <= 0L ||
+                !seenNames.add(part.name)
+            ) {
+                return false
             }
-        ) {
-            return false
+            sumParts = try {
+                Math.addExact(sumParts, part.size)
+            } catch (_: ArithmeticException) {
+                return false
+            }
         }
+        if (sumParts != obj.totalSize) return false
         return true
     }
 
@@ -351,7 +370,13 @@ class SnapshotCheckpointStore(
         if (loaded.manifestFile.length() != rec.manifestSize) {
             return ValidationResult(false, "Manifest spool size mismatch: actual=${loaded.manifestFile.length()} expected=${rec.manifestSize}")
         }
-        val actualManifestHash = runCatching { sha256File(loaded.manifestFile) }.getOrNull()
+        val actualManifestHash = try {
+            sha256File(loaded.manifestFile)
+        } catch (e: InterruptedIOException) {
+            throw e
+        } catch (_: IOException) {
+            null
+        }
         if (actualManifestHash == null || !actualManifestHash.equals(rec.manifestSha256, ignoreCase = true)) {
             return ValidationResult(false, "Manifest spool SHA-256 mismatch")
         }
@@ -365,7 +390,13 @@ class SnapshotCheckpointStore(
                 if (catFile.length() != catRef.size) {
                     return ValidationResult(false, "v2 catalog spool size mismatch")
                 }
-                val actualCatHash = runCatching { sha256File(catFile) }.getOrNull()
+                val actualCatHash = try {
+                    sha256File(catFile)
+                } catch (e: InterruptedIOException) {
+                    throw e
+                } catch (_: IOException) {
+                    null
+                }
                 if (actualCatHash == null || !actualCatHash.equals(catRef.sha256, ignoreCase = true)) {
                     return ValidationResult(false, "v2 catalog spool SHA-256 mismatch")
                 }
@@ -395,26 +426,33 @@ class SnapshotCheckpointStore(
     fun partFilesMap(loaded: Loaded): Map<String, File> =
         loaded.record.`object`.parts.associate { part -> part.name to File(loaded.stagingDir, part.name) }
 
+    private fun refreshedExpiresAt(existingExpiresAt: Long, nowMs: Long): Long =
+        if (existingExpiresAt > 0L) maxOf(existingExpiresAt, nowMs + ttlMs) else 0L
+
     fun markPartUploaded(slotKey: String, partName: String) {
-        val loaded = loadBySlotKey(slotKey) ?: return
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
+        val now = clockMs()
         val updated = loaded.record.copy(
             uploadedParts = loaded.record.uploadedParts + partName,
-            updatedAt = clockMs(),
+            updatedAt = now,
+            expiresAt = refreshedExpiresAt(loaded.record.expiresAt, now),
         )
         save(slotKey, updated)
     }
 
     fun markMd5Uploaded(slotKey: String) {
-        val loaded = loadBySlotKey(slotKey) ?: return
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
+        val now = clockMs()
         val updated = loaded.record.copy(
             md5Uploaded = true,
-            updatedAt = clockMs(),
+            updatedAt = now,
+            expiresAt = refreshedExpiresAt(loaded.record.expiresAt, now),
         )
         save(slotKey, updated)
     }
 
     fun recordFailure(slotKey: String, errorMessage: String?) {
-        val loaded = loadBySlotKey(slotKey) ?: return
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
         val updated = loaded.record.copy(
             lastError = errorMessage?.take(500),
             updatedAt = clockMs(),
@@ -423,10 +461,12 @@ class SnapshotCheckpointStore(
     }
 
     fun recordOriginStallOffset(slotKey: String, originPartName: String, absOriginOffset: Long) {
-        val loaded = loadBySlotKey(slotKey) ?: return
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
+        val now = clockMs()
         val updated = loaded.record.copy(
             originStallAbsOffsets = loaded.record.originStallAbsOffsets.orEmpty() + (originPartName to absOriginOffset),
-            updatedAt = clockMs(),
+            updatedAt = now,
+            expiresAt = refreshedExpiresAt(loaded.record.expiresAt, now),
         )
         save(slotKey, updated)
     }
@@ -445,7 +485,7 @@ class SnapshotCheckpointStore(
         minFreeMarginBytes: Long = DEFAULT_RESPLIT_FREE_MARGIN_BYTES,
     ): ResplitResult {
         require(targetSubPartBytes > 0L) { "targetSubPartBytes must be positive: $targetSubPartBytes" }
-        val loaded = loadBySlotKey(slotKey)
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true)
             ?: throw IOException("Checkpoint missing for adaptive re-split: slot=$slotKey")
         val rec = loaded.record
         val obj = rec.`object`
@@ -507,6 +547,9 @@ class SnapshotCheckpointStore(
                     var writtenForSub = 0L
                     subFile.outputStream().buffered(256 * 1024).use { out ->
                         while (writtenForSub < plannedSize) {
+                            if (Thread.currentThread().isInterrupted) {
+                                throw InterruptedIOException("Adaptive re-split interrupted while splitting ${oldFile.name}")
+                            }
                             val toRead = minOf(buffer.size.toLong(), plannedSize - writtenForSub).toInt()
                             val n = input.read(buffer, 0, toRead)
                             if (n < 0) throw IOException("Unexpected EOF while splitting ${oldFile.path}")
@@ -558,6 +601,7 @@ class SnapshotCheckpointStore(
                 targetManifestFile = targetManifestFile,
             )
 
+            val now = clockMs()
             val updatedRecord = rec.copy(
                 `object` = updatedObject,
                 manifestSpoolName = newManifestSpoolName,
@@ -565,7 +609,8 @@ class SnapshotCheckpointStore(
                 manifestSha256 = newManifestSha256,
                 manifestChecksumText = newChecksumText ?: rec.manifestChecksumText,
                 uploadedParts = rec.uploadedParts - oldPartName,
-                updatedAt = clockMs(),
+                updatedAt = now,
+                expiresAt = refreshedExpiresAt(rec.expiresAt, now),
             )
             save(slotKey, updatedRecord)
             committed = true

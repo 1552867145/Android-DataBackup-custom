@@ -29,10 +29,37 @@ class CountingFileRequestBody(
     private val writeStartNsCounter = AtomicLong(UNSET_NS)
     private val lastProgressNsCounter = AtomicLong(UNSET_NS)
     private val writeEndNsCounter = AtomicLong(UNSET_NS)
+    private val readNsCounter = AtomicLong(0L)
+    private val throttleNsCounter = AtomicLong(0L)
+    private val socketWriteNsCounter = AtomicLong(0L)
+    @Volatile
+    private var writeCompleted: Boolean = false
+    @Volatile
+    private var currentStage: String = STAGE_IDLE
 
     /** 本次 attempt 实际写入 sink 的字节数。 */
     val bytesWritten: Long
         get() = writtenCounter.get()
+
+    /** 本次 attempt 是否完整写完所有字节并成功完成尾部 [BufferedSink.flush]。 */
+    val isWriteCompleted: Boolean
+        get() = writeCompleted
+
+    /** 当前（或失败停滞时所处的）写体阶段：idle/read/throttle/sinkWrite/flush/done。 */
+    val activeStage: String
+        get() = currentStage
+
+    /** 累计本地文件读取耗时（毫秒）。 */
+    val readMs: Long
+        get() = readNsCounter.get().coerceAtLeast(0L) / 1_000_000L
+
+    /** 累计令牌桶限速等待耗时（毫秒）。 */
+    val throttleMs: Long
+        get() = throttleNsCounter.get().coerceAtLeast(0L) / 1_000_000L
+
+    /** 累计写入底层 sink 与尾部 flush 耗时（毫秒）。 */
+    val socketWriteMs: Long
+        get() = socketWriteNsCounter.get().coerceAtLeast(0L) / 1_000_000L
 
     /** 从 writeTo 开始到最近一次成功推进字节数的有效写入耗时（毫秒）。 */
     val writeActiveMs: Long
@@ -70,6 +97,11 @@ class CountingFileRequestBody(
     override fun writeTo(sink: BufferedSink) {
         val total = file.length()
         writtenCounter.set(0L)
+        writeCompleted = false
+        currentStage = STAGE_READ
+        readNsCounter.set(0L)
+        throttleNsCounter.set(0L)
+        socketWriteNsCounter.set(0L)
         writeStartNsCounter.set(clockNs())
         lastProgressNsCounter.set(UNSET_NS)
         writeEndNsCounter.set(UNSET_NS)
@@ -82,22 +114,44 @@ class CountingFileRequestBody(
                     if (Thread.currentThread().isInterrupted || isCancelled()) {
                         throw InterruptedIOException("Upload cancelled while writing request body")
                     }
+                    currentStage = STAGE_READ
+                    val readStart = clockNs()
                     val n = input.read(buffer)
+                    val afterRead = clockNs()
+                    readNsCounter.addAndGet((afterRead - readStart).coerceAtLeast(0L))
                     if (n < 0) break
                     if (n == 0) continue
-                    rateLimiter?.invoke(n)
+                    val limiter = rateLimiter
+                    val writeStart = if (limiter != null) {
+                        currentStage = STAGE_THROTTLE
+                        limiter.invoke(n)
+                        val afterThrottle = clockNs()
+                        throttleNsCounter.addAndGet((afterThrottle - afterRead).coerceAtLeast(0L))
+                        afterThrottle
+                    } else {
+                        afterRead
+                    }
                     if (Thread.currentThread().isInterrupted || isCancelled()) {
                         throw InterruptedIOException("Upload cancelled while writing request body")
                     }
+                    currentStage = STAGE_SINK_WRITE
                     sink.write(buffer, 0, n)
+                    val afterWrite = clockNs()
+                    socketWriteNsCounter.addAndGet((afterWrite - writeStart).coerceAtLeast(0L))
                     written += n
                     writtenCounter.set(written)
-                    lastProgressNsCounter.set(clockNs())
+                    lastProgressNsCounter.set(afterWrite)
                     onProgress(written, total)
                 }
             }
             // 将 Okio RealBufferedSink 尾部残留缓冲（最多 8191B）在看门狗仍活跃时刷出到底层 socket
+            currentStage = STAGE_FLUSH
+            val flushStart = clockNs()
             sink.flush()
+            val afterFlush = clockNs()
+            socketWriteNsCounter.addAndGet((afterFlush - flushStart).coerceAtLeast(0L))
+            currentStage = STAGE_DONE
+            writeCompleted = true
         } finally {
             writeEndNsCounter.set(clockNs())
             onWriteEnd?.invoke()
@@ -106,5 +160,11 @@ class CountingFileRequestBody(
 
     companion object {
         private const val UNSET_NS: Long = Long.MIN_VALUE
+        const val STAGE_IDLE: String = "idle"
+        const val STAGE_READ: String = "read"
+        const val STAGE_THROTTLE: String = "throttle"
+        const val STAGE_SINK_WRITE: String = "sinkWrite"
+        const val STAGE_FLUSH: String = "flush"
+        const val STAGE_DONE: String = "done"
     }
 }
