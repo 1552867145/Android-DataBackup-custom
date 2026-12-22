@@ -860,6 +860,7 @@ class SnapshotCommitCoordinator(
         val originPartSizes = inferredLineage.originPartSizes.toMutableMap()
         val originStallAbsOffsets = resumeGrant?.initialOriginStallAbsOffsets.orEmpty().toMutableMap()
         val distinctStalledOrigins = linkedSetOf<String>()
+        val proactivelyResplitOrigins = hashSetOf<String>()
         var sessionLearnedMaxPartBytes: Long? = null
 
         var uploadedThisRun = 0
@@ -904,6 +905,7 @@ class SnapshotCommitCoordinator(
                     val applied = outcome.getOrThrow()
                     val origin = partOrigins[part.name] ?: part.name
                     val baseOffset = partOriginOffsets[part.name] ?: 0L
+                    proactivelyResplitOrigins.add(origin)
                     currentObj = applied.updatedObject
                     currentPartFiles = applied.updatedPartFiles
                     activeParts.removeAt(index)
@@ -935,7 +937,7 @@ class SnapshotCommitCoordinator(
             val hasPriorOriginStall = currentOrigin in originStallAbsOffsets
             val shouldDetectFixedOffsetStall = resplitConfig != null &&
                 depth > 0 &&
-                (hasPriorOriginStall || !canAdaptiveResplit)
+                (hasPriorOriginStall || (!canAdaptiveResplit && currentOrigin !in proactivelyResplitOrigins))
             val effectiveMinMidStreamStallBytes = if (depth > 0 && resplitConfig != null) {
                 minOf(resplitConfig.minMidStreamStallBytes, (part.size / 8L).coerceAtLeast(1L))
             } else {
@@ -972,7 +974,9 @@ class SnapshotCommitCoordinator(
                     val fixedMsg = "Fixed-offset stall detected across re-split for ${part.name} " +
                         "(origin=$origin, originOffset=$originOffset, partStalledAt=${stall.stalledAtBytes}, " +
                         "absOriginOffset=$absOriginOffset, prevAbsOriginOffset=$prevAbsOriginOffset, delta=${delta}B): " +
-                        "stall tracks a fixed byte range/content offset rather than a per-file size ceiling; aborting further re-split"
+                        "stall tracks a fixed byte range/content offset rather than a per-file size ceiling; " +
+                        "check plaintext HTTP DPI/IPS, VPN LAN bypass, or host antivirus/proxy inspection " +
+                        "(switching WebDAV to HTTPS isolates/bypasses plaintext inspection); aborting further re-split"
                     onProgress(fixedMsg)
                     throw UploadFixedOffsetStallException(
                         remotePath = stall.remotePath,
@@ -990,13 +994,17 @@ class SnapshotCommitCoordinator(
                 val activeResplitConfig = resplitConfig
                 val activeResplitHandler = resplitHandler
                 if (!canAdaptiveResplit || activeResplitConfig == null || activeResplitHandler == null) {
-                    if (depth > 0 && activeResplitConfig != null) {
+                    if (depth > 0 && activeResplitConfig != null &&
+                        (prevAbsOriginOffset != null || origin !in proactivelyResplitOrigins)
+                    ) {
                         originStallAbsOffsets[origin] = absOriginOffset
                         runCatching { resumeGrant?.onOriginStallRecorded?.invoke(origin, absOriginOffset) }
                         val fixedMsg = "Fixed-offset stall detected on already-resplit sub-part ${part.name} " +
                             "(depth=$depth, origin=$origin, originOffset=$originOffset, partStalledAt=${stall.stalledAtBytes}, " +
                             "absOriginOffset=$absOriginOffset): cannot split further and repeated identical mid-stream stall confirms " +
-                            "a deterministic byte-offset/content stall; aborting futile retries"
+                            "a deterministic byte-offset/content stall; check plaintext HTTP DPI/IPS, VPN LAN bypass, " +
+                            "or host antivirus/proxy inspection (switching WebDAV to HTTPS isolates/bypasses plaintext inspection); " +
+                            "aborting futile retries"
                         onProgress(fixedMsg)
                         throw UploadFixedOffsetStallException(
                             remotePath = stall.remotePath,

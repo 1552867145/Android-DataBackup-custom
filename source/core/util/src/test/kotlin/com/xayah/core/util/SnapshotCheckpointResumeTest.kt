@@ -12,8 +12,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.Locale
 import com.xayah.core.util.FileSnapshotChainUtil as Chain
 import com.xayah.core.util.PackageLogicalSnapshot as Logical
 
@@ -1939,5 +1941,280 @@ class SnapshotCheckpointResumeTest {
                 resumeGrant = SnapshotCommitCoordinator.ResumeGrant(objectId = obj.objectId),
             )
         }
+    }
+
+    @Test
+    fun replacePartWithSubPartsUsesAsciiDigitsUnderNonAsciiLocaleAndEnforcesMaxSubParts() {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale("ar", "EG"))
+            val cpRoot = Files.createTempDirectory("cp-locale-resplit").toFile().apply { deleteOnExit() }
+            val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+            val slotKey = cpStore.slotKey("dav", "/remote", "com.example.app", 0, "user")
+            val staging = cpStore.prepareFreshSlot(slotKey)
+
+            val p1Bytes = ByteArray(1024) { (it % 251).toByte() }
+            val p1 = File(staging, "user.tar.zst.part.aai").apply { writeBytes(p1Bytes) }
+            val obj = Chain.SnapshotObject(
+                objectId = "s1_base",
+                archiveName = "user.tar.zst",
+                md5 = md5(p1Bytes),
+                totalSize = p1Bytes.size.toLong(),
+                parts = listOf(Chain.ObjectPart(p1.name, p1.length())),
+            )
+            val manifest = Chain.SnapshotManifest(
+                snapshotId = "s1",
+                dataType = "user",
+                createdAt = 1000L,
+                archivePrefix = "com.example.app",
+                compressionType = "ZSTD",
+                entries = listOf(Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 10, 1, 384, 1000, 1000, contentSha256 = sha256("a"))),
+                base = obj,
+                ancestorIds = emptyList(),
+            )
+            val spool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+            val (mSize, mSha) = cpStore.writeSpoolAndHash(spool) { out ->
+                ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+            }
+            cpStore.save(
+                slotKey,
+                SnapshotCheckpointStore.Record(
+                    cloudName = "dav",
+                    remotePath = "/remote",
+                    packageName = "com.example.app",
+                    userId = 0,
+                    dataType = "user",
+                    mode = SnapshotCheckpointStore.MODE_V1,
+                    createdAt = 1000L,
+                    updatedAt = 1000L,
+                    expiresAt = cpStore.defaultExpiresAt(1000L),
+                    snapshotId = "s1",
+                    expectedHeadId = null,
+                    compressionType = "ZSTD",
+                    sourceDataBytes = p1Bytes.size.toLong(),
+                    displayBytes = p1Bytes.size.toLong(),
+                    `object` = obj,
+                    md5Text = "${obj.md5}  user.tar.zst\n",
+                    manifestSha256 = mSha,
+                    manifestSize = mSize,
+                ),
+            )
+
+            // Excessive subCount (> 99) must be rejected before writing files
+            assertThrows(IllegalArgumentException::class.java) {
+                cpStore.replacePartWithSubParts(slotKey, p1.name, targetSubPartBytes = 4L)
+            }
+
+            // Re-split under Arabic locale must still emit ASCII ".s00" / ".s01"
+            val result = cpStore.replacePartWithSubParts(slotKey, p1.name, targetSubPartBytes = 512L)
+            assertEquals(listOf("user.tar.zst.part.aai.s00", "user.tar.zst.part.aai.s01"), result.subParts.map { it.name })
+            val lineage = SnapshotCommitCoordinator.inferPartLineage("user.tar.zst", result.updatedObject.parts)
+            assertEquals(1, lineage.partDepths["user.tar.zst.part.aai.s00"])
+            assertEquals("user.tar.zst.part.aai", lineage.partOrigins["user.tar.zst.part.aai.s01"])
+            assertEquals(512L, lineage.partOriginOffsets["user.tar.zst.part.aai.s01"])
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun commitAdvanceFromCheckpointRethrowsInterruptedIoWithoutMarkingLocalCorruption() {
+        val cpRoot = Files.createTempDirectory("r2-v2-interrupt").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val remote = FakeRemoteStore()
+        val legacy = SnapshotCommitCoordinator(remote, "/remote")
+        val logicalStore = PackageLogicalSnapshotStore(remote, "/remote")
+
+        val seedDir = Files.createTempDirectory("r2-v2-int-seed").toFile().apply { deleteOnExit() }
+        val f0 = File(seedDir, "old.tar").apply { writeText("old") }
+        val obj0 = Chain.SnapshotObject("old", "old.tar", md5(f0.readBytes()), f0.length(), listOf(Chain.ObjectPart("old.tar", f0.length())))
+        val entry0 = Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 3, 1, 384, 1000, 1000, contentSha256 = sha256("old"), dev = 1, inode = 1)
+        val baseV1 = Chain.SnapshotManifest(
+            snapshotId = "s0", dataType = "user", createdAt = 1000L, archivePrefix = "com.app",
+            compressionType = "TAR", entries = listOf(entry0), base = obj0, ancestorIds = emptyList(),
+        )
+        legacy.commit(baseV1, mapOf("old" to SnapshotCommitCoordinator.UploadObject(obj0, mapOf("old.tar" to f0), "${obj0.md5}\n")))
+        val r0Build = Logical.flatten(baseV1, "r0") { null }
+        r0Build.manifest.catalogs.forEach { ref ->
+            remote.writeNewTextStrict(logicalStore.catalogPath(ref), Logical.serializeCatalog(r0Build.memberCatalogs.getValue(ref.objectId)))
+        }
+        val r0Text = Logical.serializeManifest(r0Build.manifest)
+        remote.writeNewTextStrict(logicalStore.representationPath("r0"), r0Text)
+        remote.writeNewTextStrict(logicalStore.checksumPath("r0"), PackageLogicalSnapshotStore.checksumText(PackageLogicalSnapshotStore.sha256(r0Text), "r0"))
+        remote.replaceTextStrict(legacy.headPath(), Chain.serializeHead(Chain.SnapshotHead(2, mapOf("user" to "s0"), mapOf("user" to "r0"))))
+
+        val slotKey = cpStore.slotKey("cloudA", "/remote", "com.app", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val p1Bytes = "new-part-1-aaaa".toByteArray()
+        val p1 = File(staging, "new.tar").apply { writeBytes(p1Bytes) }
+        val obj1 = Chain.SnapshotObject("s1_delta", "new.tar", md5(p1Bytes), p1Bytes.size.toLong(), listOf(Chain.ObjectPart(p1.name, p1.length())))
+        val entry1 = Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 3, 2, 384, 1000, 1000, contentSha256 = sha256("new"), dev = 1, inode = 2)
+        val catalog1 = Logical.MemberCatalog(
+            objectId = obj1.objectId,
+            members = listOf(SnapshotTar.Member("a.txt", 3, entry1.contentSha256!!, null)),
+        )
+        val build1 = Logical.advance(r0Build.manifest, listOf(entry1), "s1", "r1", 2000L, obj1, catalog1)
+        val manifestSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestSpool) { out ->
+            out.bufferedWriter(Charsets.UTF_8).use { Logical.writeManifest(build1.manifest, it) }
+        }
+        val catRef = build1.manifest.catalogs.single { it.objectId == obj1.objectId }
+        val catSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.CATALOG_SPOOL_NAME)
+        cpStore.writeSpoolAndHash(catSpool) { out ->
+            out.write(Logical.serializeCatalog(catalog1).toByteArray(Charsets.UTF_8))
+        }
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "cloudA",
+                remotePath = "/remote",
+                packageName = "com.app",
+                userId = 0,
+                dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V2,
+                createdAt = 2000L,
+                updatedAt = 2000L,
+                expiresAt = cpStore.defaultExpiresAt(2000L),
+                snapshotId = "s1",
+                representationId = "r1",
+                expectedHeadId = "s0",
+                expectedRepresentationId = "r0",
+                compressionType = "TAR",
+                sourceDataBytes = 3L,
+                displayBytes = build1.manifest.objects.sumOf { it.totalSize },
+                `object` = obj1,
+                md5Text = "${obj1.md5}  new.tar\n",
+                manifestSha256 = mSha,
+                manifestSize = mSize,
+                manifestChecksumText = PackageLogicalSnapshotStore.checksumText(mSha, "r1"),
+                catalogSpoolName = SnapshotCheckpointStore.CATALOG_SPOOL_NAME,
+                catalogRef = catRef,
+            ),
+        )
+
+        val loaded = cpStore.loadBySlotKey(slotKey)!!
+        try {
+            Thread.currentThread().interrupt()
+            val thrown = assertThrows(InterruptedIOException::class.java) {
+                logicalStore.commitAdvanceFromCheckpoint(
+                    record = loaded.record,
+                    upload = SnapshotCommitCoordinator.UploadObject(obj1, cpStore.partFilesMap(loaded), loaded.record.md5Text),
+                    representationFile = loaded.manifestFile,
+                    catalogFile = loaded.catalogFile,
+                    resumeGrant = SnapshotCommitCoordinator.ResumeGrant(objectId = obj1.objectId),
+                )
+            }
+            assertFalse("InterruptedIOException must NOT be wrapped as CheckpointLocalCorruptionException", thrown is CheckpointLocalCorruptionException)
+        } finally {
+            Thread.interrupted() // clear interrupt flag for subsequent tests
+        }
+    }
+
+    @Test
+    fun proactiveResplitToMinSubPartSizeDoesNotFalseTriggerFixedOffsetStallWithoutParentStall() {
+        val cpRoot = Files.createTempDirectory("cp-proactive-min").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val slotKey = cpStore.slotKey("dav", "/remote", "com.example.app", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+
+        val partBytes = { seed: Int -> ByteArray(32 * 1024) { ((it + seed) % 251).toByte() } }
+        val b1 = partBytes(1)
+        val b2 = partBytes(2)
+        val b3 = partBytes(3)
+        val f1 = File(staging, "user.tar.zst.part.aaa").apply { writeBytes(b1) }
+        val f2 = File(staging, "user.tar.zst.part.aab").apply { writeBytes(b2) }
+        val f3 = File(staging, "user.tar.zst.part.aac").apply { writeBytes(b3) }
+        val obj = Chain.SnapshotObject(
+            objectId = "s1_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(b1, b2, b3),
+            totalSize = (b1.size + b2.size + b3.size).toLong(),
+            parts = listOf(
+                Chain.ObjectPart(f1.name, f1.length()),
+                Chain.ObjectPart(f2.name, f2.length()),
+                Chain.ObjectPart(f3.name, f3.length()),
+            ),
+        )
+        val manifest = Chain.SnapshotManifest(
+            snapshotId = "s1",
+            dataType = "user",
+            createdAt = 1000L,
+            archivePrefix = "com.example.app",
+            compressionType = "ZSTD",
+            entries = listOf(Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 10, 1, 384, 1000, 1000, contentSha256 = sha256("a"))),
+            base = obj,
+            ancestorIds = emptyList(),
+        )
+        val spool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(spool) { out ->
+            ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+        }
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "dav",
+                remotePath = "/remote",
+                packageName = "com.example.app",
+                userId = 0,
+                dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V1,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+                expiresAt = cpStore.defaultExpiresAt(1000L),
+                snapshotId = "s1",
+                expectedHeadId = null,
+                compressionType = "ZSTD",
+                sourceDataBytes = obj.totalSize,
+                displayBytes = obj.totalSize,
+                `object` = obj,
+                md5Text = "${obj.md5}  user.tar.zst\n",
+                manifestSha256 = mSha,
+                manifestSize = mSize,
+            ),
+        )
+
+        val remote = FakeRemoteStore()
+        var aacS00AbortFlag: Boolean? = null
+        remote.customUploadHandler = { localFile, remoteDir, options ->
+            when (localFile.name) {
+                "user.tar.zst.part.aaa", "user.tar.zst.part.aab" ->
+                    throw UploadRepeatedStallException("$remoteDir/${localFile.name}", 20L * 1024L, localFile.length(), 2, "parent stall")
+                "user.tar.zst.part.aac.s00" -> {
+                    aacS00AbortFlag = options.abortOnRepeatedSameOffsetStall
+                    throw UploadRepeatedStallException("$remoteDir/${localFile.name}", 8L * 1024L, localFile.length(), 2, "proactive child stall")
+                }
+                else -> false
+            }
+        }
+
+        val resplitConfig = SnapshotCommitCoordinator.AdaptiveResplitConfig(
+            minSubPartBytes = 16L * 1024L,
+            maxSubPartBytes = 24L * 1024L,
+            alignBytes = 4L * 1024L,
+            maxResplitDepth = 2,
+            minMidStreamStallBytes = 4L * 1024L,
+            sessionLearnThreshold = 2,
+        )
+        val loaded = cpStore.loadBySlotKey(slotKey)!!
+        val ex = assertThrows(UploadRepeatedStallException::class.java) {
+            SnapshotCommitCoordinator(remote, "/remote").commitFromCheckpoint(
+                record = loaded.record,
+                upload = SnapshotCommitCoordinator.UploadObject(loaded.record.`object`, cpStore.partFilesMap(loaded), loaded.record.md5Text),
+                compressedManifestFile = loaded.manifestFile,
+                resumeGrant = SnapshotCommitCoordinator.ResumeGrant(
+                    objectId = obj.objectId,
+                    uploadedParts = loaded.record.uploadedParts,
+                    onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+                    adaptiveResplit = resplitConfig,
+                    onAdaptiveResplit = { oldName, targetBytes ->
+                        val res = cpStore.replacePartWithSubParts(slotKey, oldName, targetBytes)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                    },
+                    onOriginStallRecorded = { origin, abs -> cpStore.recordOriginStallOffset(slotKey, origin, abs) },
+                ),
+            )
+        }
+        assertEquals("Proactively split fresh origin at minSubPartBytes must keep normal retries", false, aacS00AbortFlag)
+        assertFalse("Fresh proactively-split origin must NOT throw UploadFixedOffsetStallException without prior parent stall", ex is UploadFixedOffsetStallException)
     }
 }

@@ -36,7 +36,7 @@ class UploadStallWatchdog(
     val checkIntervalMs: Long = DEFAULT_CHECK_INTERVAL_MS,
     val minBytesPerSec: Long = DEFAULT_MIN_BYTES_PER_SEC,
     private val activeRateLimitProvider: () -> Long = { 0L },
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val onTrip: () -> Unit = {},
 ) {
     private data class Sample(val timeMs: Long, val bytes: Long)

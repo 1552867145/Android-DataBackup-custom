@@ -425,9 +425,9 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                             quiescenceHeartbeat?.stop()
                             quiescenceHeartbeat = null
                         }
-                        mRootService.assertPackageQuiescence(p.packageName, p.userId)
 
                         if (pkg.isSuccess) {
+                            mRootService.assertPackageQuiescence(p.packageName, p.userId)
                             if (!onPackageBackupCommit(p = p, t = pkg)) {
                                 pkg.update(state = OperationState.ERROR)
                                 mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)

@@ -3,6 +3,7 @@ package com.xayah.core.util
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.CodingErrorAction
@@ -283,6 +284,8 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         }
         val actualRepSha = try {
             SnapshotCheckpointStore.sha256File(representationFile)
+        } catch (e: InterruptedIOException) {
+            throw e
         } catch (e: IOException) {
             throw CheckpointLocalCorruptionException("Failed to hash local v2 representation spool: ${e.message}")
         }
@@ -298,6 +301,8 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             }
             val actualCatSha = try {
                 SnapshotCheckpointStore.sha256File(catFile)
+            } catch (e: InterruptedIOException) {
+                throw e
             } catch (e: IOException) {
                 throw CheckpointLocalCorruptionException("Failed to hash local v2 catalog spool: ${e.message}")
             }

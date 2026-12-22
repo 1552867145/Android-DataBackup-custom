@@ -478,4 +478,36 @@ class UploadStallWatchdogTest {
         assertFalse(watchdog.evaluate(5_000L, 0L))
         assertEquals(0, tripCount.get())
     }
+
+    @Test
+    fun monotonicClockWorksWithNegativeTimestamps() {
+        val tripCount = AtomicInteger(0)
+        val watchdog = UploadStallWatchdog(
+            windowMs = 90_000L,
+            checkIntervalMs = 60_000L,
+            minBytesPerSec = 32L * 1024L,
+            clockMs = { -5_000_000L },
+            onTrip = { tripCount.incrementAndGet() },
+        )
+
+        var now = -5_000_000L
+        assertFalse(watchdog.evaluate(now, 0L))
+        // Healthy 400 KiB/s across negative monotonic timestamps must not trip
+        repeat(10) {
+            now += 10_000L
+            assertFalse(watchdog.evaluate(now, (it + 1) * 4_096_000L))
+        }
+        assertEquals(0, tripCount.get())
+
+        // Zero progress for 80s still averages ~45.5 KiB/s (>= 32 KiB/s); 90s drops to 0 B/s and must trip
+        val frozenBytes = 10 * 4_096_000L
+        repeat(8) {
+            now += 10_000L
+            assertFalse(watchdog.evaluate(now, frozenBytes))
+        }
+        now += 10_000L
+        assertTrue(watchdog.evaluate(now, frozenBytes))
+        assertEquals(1, tripCount.get())
+        assertTrue(watchdog.isTripped)
+    }
 }

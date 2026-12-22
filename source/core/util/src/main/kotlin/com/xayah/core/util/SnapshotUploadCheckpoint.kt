@@ -7,6 +7,7 @@ import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.security.DigestOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -405,7 +406,7 @@ class SnapshotCheckpointStore(
         }
 
         val subCount = ((oldPart.size + targetSubPartBytes - 1L) / targetSubPartBytes).toInt()
-        require(subCount >= 2) { "Adaptive re-split requires at least 2 sub-parts, got $subCount" }
+        require(subCount in 2..99) { "Adaptive re-split requires 2..99 sub-parts, got $subCount" }
         val evenChunkSize = (oldPart.size + subCount - 1L) / subCount
         val existingNames = obj.parts.mapTo(HashSet()) { it.name }
         val namePrefix = if (oldPart.name == obj.archiveName) {
@@ -425,7 +426,7 @@ class SnapshotCheckpointStore(
                 for (i in 0 until subCount) {
                     if (remainingTotal <= 0L) break
                     val plannedSize = minOf(evenChunkSize, remainingTotal)
-                    val subName = "$namePrefix%02d".format(i)
+                    val subName = String.format(Locale.US, "%s%02d", namePrefix, i)
                     require(subName !in existingNames) { "Adaptive sub-part name collision: $subName" }
                     val subFile = File(loaded.stagingDir, subName)
                     if (subFile.exists() && !subFile.delete()) {
@@ -686,6 +687,9 @@ class SnapshotCheckpointStore(
             val buffer = ByteArray(64 * 1024)
             file.inputStream().use { input ->
                 while (true) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedIOException("Interrupted while hashing ${file.path}")
+                    }
                     val n = input.read(buffer)
                     if (n < 0) break
                     if (n > 0) digest.update(buffer, 0, n)
