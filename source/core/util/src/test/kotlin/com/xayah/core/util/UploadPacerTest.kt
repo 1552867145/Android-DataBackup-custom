@@ -108,6 +108,29 @@ class UploadPacerTest {
     }
 
     @Test
+    fun stallSignalImmediatelyThrottlesAndStepsDelayOnFirstOccurrence() {
+        val pacer = UploadPacer(
+            baseInterPartDelayMs = 0L,
+            consecutiveTransientThreshold = 2,
+            jitterUnitRandom = { 0.0 },
+            sleeper = {},
+        )
+        // Observe ~8 MiB/s throughput on prior parts
+        pacer.onPartSuccess(bytes = 8L * 1024L * 1024L, elapsedMs = 1_000L)
+        assertEquals(0L, pacer.currentRateLimitBytesPerSec())
+
+        // Very first write-phase stall immediately halves rate (~4 MiB/s) and steps inter-part delay (5s)
+        val afterFirstStall = pacer.onStallSignal()
+        assertEquals(5_000L, afterFirstStall.currentInterPartDelayMs)
+        assertEquals(4L * 1024L * 1024L, afterFirstStall.currentRateLimitBytesPerSec)
+
+        // Second stall cuts again to 2 MiB/s and steps delay to 15s
+        val afterSecondStall = pacer.onStallSignal()
+        assertEquals(15_000L, afterSecondStall.currentInterPartDelayMs)
+        assertEquals(2L * 1024L * 1024L, afterSecondStall.currentRateLimitBytesPerSec)
+    }
+
+    @Test
     fun tokenBucketThrottlesWhenRateLimitActive() {
         var nowNanos = 1_000_000_000L
         val sleeps = mutableListOf<Long>()

@@ -100,6 +100,15 @@ class SnapshotCheckpointStore(
         val lowSpace: Boolean,
     )
 
+    data class ResplitResult(
+        val updatedRecord: Record,
+        val updatedObject: FileSnapshotChainUtil.SnapshotObject,
+        val subParts: List<FileSnapshotChainUtil.ObjectPart>,
+        val subPartFiles: Map<String, File>,
+        val allPartFiles: Map<String, File>,
+        val manifestFile: File,
+    )
+
     private val gson = GsonBuilder().disableHtmlEscaping().create()
 
     fun slotKey(
@@ -311,6 +320,202 @@ class SnapshotCheckpointStore(
         save(slotKey, updated)
     }
 
+    /**
+     * 自适应单卷重切：将本地暂存中反复停滞的单个分卷 [oldPartName] 无损切成若干个不超过
+     * [targetSubPartBytes] 的子卷，校验逐字节 MD5 一致后流式重写 `manifest.spool`（O(1) 内存）
+     * 并原子落盘 `checkpoint.json`，最后删除已被替代的原本地分卷以释放空间。
+     *
+     * 任一步失败时自动清理半成品子卷，保持原分卷、原 manifest 与原 checkpoint 完好无损。
+     */
+    fun replacePartWithSubParts(
+        slotKey: String,
+        oldPartName: String,
+        targetSubPartBytes: Long,
+        minFreeMarginBytes: Long = DEFAULT_RESPLIT_FREE_MARGIN_BYTES,
+    ): ResplitResult {
+        require(targetSubPartBytes > 0L) { "targetSubPartBytes must be positive: $targetSubPartBytes" }
+        val loaded = loadBySlotKey(slotKey)
+            ?: throw IOException("Checkpoint missing for adaptive re-split: slot=$slotKey")
+        val rec = loaded.record
+        val obj = rec.`object`
+        val partIndex = obj.parts.indexOfFirst { it.name == oldPartName }
+        require(partIndex >= 0) { "Part $oldPartName not found in checkpoint object ${obj.objectId}" }
+        require(oldPartName !in rec.uploadedParts) { "Refusing to re-split already uploaded part $oldPartName" }
+        val oldPart = obj.parts[partIndex]
+        val oldFile = File(loaded.stagingDir, oldPart.name)
+        if (!oldFile.isFile || oldFile.length() != oldPart.size) {
+            throw IOException("Local part missing or size mismatch for re-split: ${oldFile.path} expected=${oldPart.size}")
+        }
+        require(oldPart.size > targetSubPartBytes) {
+            "Part $oldPartName size=${oldPart.size} is already <= targetSubPartBytes=$targetSubPartBytes"
+        }
+
+        val usable = runCatching { loaded.stagingDir.usableSpace }.getOrDefault(0L)
+        val needed = oldPart.size + minFreeMarginBytes.coerceAtLeast(0L)
+        if (usable in 1L until needed) {
+            throw IOException(
+                "Insufficient local storage to adaptively re-split $oldPartName: " +
+                    "usable=$usable needed=$needed dir=${loaded.stagingDir.path}"
+            )
+        }
+
+        val subCount = ((oldPart.size + targetSubPartBytes - 1L) / targetSubPartBytes).toInt()
+        require(subCount >= 2) { "Adaptive re-split requires at least 2 sub-parts, got $subCount" }
+        val evenChunkSize = (oldPart.size + subCount - 1L) / subCount
+        val existingNames = obj.parts.mapTo(HashSet()) { it.name }
+        val namePrefix = if (oldPart.name == obj.archiveName) {
+            "${obj.archiveName}${FileSnapshotChainUtil.PART_INFIX}s"
+        } else {
+            "${oldPart.name}.s"
+        }
+
+        val createdFiles = mutableListOf<File>()
+        val subParts = mutableListOf<FileSnapshotChainUtil.ObjectPart>()
+        val subPartFiles = LinkedHashMap<String, File>(subCount)
+        try {
+            val origDigest = MessageDigest.getInstance("MD5")
+            val buffer = ByteArray(256 * 1024)
+            var remainingTotal = oldPart.size
+            oldFile.inputStream().use { input ->
+                for (i in 0 until subCount) {
+                    if (remainingTotal <= 0L) break
+                    val plannedSize = minOf(evenChunkSize, remainingTotal)
+                    val subName = "$namePrefix%02d".format(i)
+                    require(subName !in existingNames) { "Adaptive sub-part name collision: $subName" }
+                    val subFile = File(loaded.stagingDir, subName)
+                    if (subFile.exists() && !subFile.delete()) {
+                        throw IOException("Cannot overwrite stale sub-part file: ${subFile.path}")
+                    }
+                    createdFiles += subFile
+                    var writtenForSub = 0L
+                    subFile.outputStream().buffered(256 * 1024).use { out ->
+                        while (writtenForSub < plannedSize) {
+                            val toRead = minOf(buffer.size.toLong(), plannedSize - writtenForSub).toInt()
+                            val n = input.read(buffer, 0, toRead)
+                            if (n < 0) throw IOException("Unexpected EOF while splitting ${oldFile.path}")
+                            if (n == 0) continue
+                            origDigest.update(buffer, 0, n)
+                            out.write(buffer, 0, n)
+                            writtenForSub += n
+                        }
+                        out.flush()
+                    }
+                    if (subFile.length() != plannedSize) {
+                        throw IOException("Sub-part length mismatch: ${subFile.path} actual=${subFile.length()} expected=$plannedSize")
+                    }
+                    subParts += FileSnapshotChainUtil.ObjectPart(name = subName, size = writtenForSub)
+                    subPartFiles[subName] = subFile
+                    remainingTotal -= writtenForSub
+                }
+                if (remainingTotal != 0L || input.read() != -1) {
+                    throw IOException("Adaptive split byte count mismatch for ${oldFile.path}")
+                }
+            }
+            val origMd5 = hex(origDigest.digest())
+            val splitMd5 = SnapshotCommitCoordinator.combinedMd5(createdFiles)
+            if (!origMd5.equals(splitMd5, ignoreCase = true)) {
+                throw IOException("Adaptive re-split MD5 verification failed for ${oldFile.path}: orig=$origMd5 split=$splitMd5")
+            }
+
+            val updatedParts = buildList(obj.parts.size - 1 + subParts.size) {
+                addAll(obj.parts.subList(0, partIndex))
+                addAll(subParts)
+                addAll(obj.parts.subList(partIndex + 1, obj.parts.size))
+            }
+            val updatedObject = obj.copy(parts = updatedParts)
+
+            // O(1) 内存流式重写 manifest.spool（先写 .tmp 再原子替换）
+            val (newManifestSize, newManifestSha256, newChecksumText) = rewriteManifestSpoolForObject(
+                loaded = loaded,
+                updatedObject = updatedObject,
+            )
+
+            val updatedRecord = rec.copy(
+                `object` = updatedObject,
+                manifestSize = newManifestSize,
+                manifestSha256 = newManifestSha256,
+                manifestChecksumText = newChecksumText ?: rec.manifestChecksumText,
+                uploadedParts = rec.uploadedParts - oldPartName,
+                updatedAt = clockMs(),
+            )
+            save(slotKey, updatedRecord)
+
+            // 仅在 manifest.spool 与 checkpoint.json 均已原子提交后，删除已被替代的原本地分卷
+            runCatching { oldFile.delete() }
+
+            val allPartFiles = updatedObject.parts.associate { part ->
+                part.name to File(loaded.stagingDir, part.name)
+            }
+            return ResplitResult(
+                updatedRecord = updatedRecord,
+                updatedObject = updatedObject,
+                subParts = subParts,
+                subPartFiles = subPartFiles,
+                allPartFiles = allPartFiles,
+                manifestFile = loaded.manifestFile,
+            )
+        } catch (t: Throwable) {
+            createdFiles.forEach { file -> runCatching { file.delete() } }
+            throw t
+        }
+    }
+
+    private fun rewriteManifestSpoolForObject(
+        loaded: Loaded,
+        updatedObject: FileSnapshotChainUtil.SnapshotObject,
+    ): Triple<Long, String, String?> {
+        val rec = loaded.record
+        val manifestFile = loaded.manifestFile
+        if (!manifestFile.isFile) {
+            throw IOException("Missing manifest spool for adaptive re-split: ${manifestFile.path}")
+        }
+        val rewriteTmp = File(manifestFile.parentFile, "${manifestFile.name}.resplit.tmp")
+        try {
+            val (newSize, newSha256) = writeSpoolAndHash(rewriteTmp) { out ->
+                if (rec.mode == MODE_V2) {
+                    manifestFile.inputStream().buffered(64 * 1024).reader(Charsets.UTF_8).use { reader ->
+                        out.writer(Charsets.UTF_8).buffered(64 * 1024).use { writer ->
+                            val replaced = PackageLogicalSnapshot.rewriteManifestObjectStreaming(
+                                reader = reader,
+                                writer = writer,
+                                updated = updatedObject,
+                            )
+                            if (!replaced) {
+                                throw IOException("Target object ${updatedObject.objectId} not found in v2 manifest spool")
+                            }
+                        }
+                    }
+                } else {
+                    manifestFile.inputStream().buffered(64 * 1024).use { rawIn ->
+                        ManifestCompression.openDecodedReader(rawIn).buffered(64 * 1024).use { reader ->
+                            ManifestCompression.writeCompressedUtf8(out) { writer ->
+                                val replaced = FileSnapshotChainUtil.rewriteManifestObjectStreaming(
+                                    reader = reader,
+                                    writer = writer,
+                                    updated = updatedObject,
+                                )
+                                if (!replaced) {
+                                    throw IOException("Target object ${updatedObject.objectId} not found in v1 manifest spool")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            atomicReplace(rewriteTmp, manifestFile)
+            val checksumText = if (rec.mode == MODE_V2) {
+                val repId = requireNotNull(rec.representationId) { "Missing v2 representationId in checkpoint" }
+                PackageLogicalSnapshotStore.checksumText(newSha256, repId)
+            } else {
+                null
+            }
+            return Triple(newSize, newSha256, checksumText)
+        } catch (t: Throwable) {
+            runCatching { rewriteTmp.delete() }
+            throw t
+        }
+    }
+
     fun deleteSlot(
         slotKey: String,
         rootDeleteFallback: ((String) -> Boolean)? = null,
@@ -420,6 +625,7 @@ class SnapshotCheckpointStore(
         const val MODE_V2 = "v2"
         const val DEFAULT_TTL_MS: Long = 7L * 24L * 3600L * 1000L // 7 days
         const val DEFAULT_LOW_SPACE_MARGIN_BYTES: Long = 1024L * 1024L * 1024L // 1 GiB
+        const val DEFAULT_RESPLIT_FREE_MARGIN_BYTES: Long = 64L * 1024L * 1024L // 64 MiB
         private const val ORPHAN_STAGING_GRACE_MS: Long = 3600L * 1000L // 1 hour
 
         fun defaultRootDir(filesDir: File): File = File(filesDir, CHECKPOINT_DIR_NAME)

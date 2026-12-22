@@ -8,6 +8,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
+import com.google.gson.stream.JsonWriter
 import java.io.Reader
 import java.io.StringWriter
 import java.io.Writer
@@ -308,6 +309,106 @@ object FileSnapshotChainUtil {
         val json = gson.newJsonWriter(writer)
         gson.toJson(canonical(manifest), SnapshotManifest::class.java, json)
         json.flush()
+    }
+
+    /**
+     * O(1) 内存流式重写 v1 清单中的指定 [SnapshotObject]（仅替换 `base` 或 `deltaSteps[*].object` 中
+     * `objectId` 匹配者，其余 80 万级 `entries` 逐 token 透传不落堆）。返回是否命中并替换。
+     */
+    fun rewriteManifestObjectStreaming(
+        reader: Reader,
+        writer: Writer,
+        updated: SnapshotObject,
+    ): Boolean {
+        val input = JsonReader(reader).apply { isLenient = false }
+        val output = gson.newJsonWriter(writer)
+        var replaced = false
+        input.beginObject()
+        output.beginObject()
+        while (input.hasNext()) {
+            val fieldName = input.nextName()
+            output.name(fieldName)
+            when (fieldName) {
+                "base" -> {
+                    val existing = JsonParser.parseReader(input).asObjectOrNull()?.toSnapshotObject()
+                        ?: throw IllegalArgumentException("Invalid base object in manifest")
+                    if (existing.objectId == updated.objectId) {
+                        gson.toJson(updated, SnapshotObject::class.java, output)
+                        replaced = true
+                    } else {
+                        gson.toJson(existing, SnapshotObject::class.java, output)
+                    }
+                }
+                "deltaSteps" -> {
+                    input.beginArray()
+                    output.beginArray()
+                    while (input.hasNext()) {
+                        input.beginObject()
+                        output.beginObject()
+                        while (input.hasNext()) {
+                            val stepField = input.nextName()
+                            output.name(stepField)
+                            if (stepField == "object" && input.peek() != JsonToken.NULL) {
+                                val existing = JsonParser.parseReader(input).asObjectOrNull()?.toSnapshotObject()
+                                    ?: throw IllegalArgumentException("Invalid delta object in manifest")
+                                if (existing.objectId == updated.objectId) {
+                                    gson.toJson(updated, SnapshotObject::class.java, output)
+                                    replaced = true
+                                } else {
+                                    gson.toJson(existing, SnapshotObject::class.java, output)
+                                }
+                            } else {
+                                copyJsonValue(input, output)
+                            }
+                        }
+                        input.endObject()
+                        output.endObject()
+                    }
+                    input.endArray()
+                    output.endArray()
+                }
+                else -> copyJsonValue(input, output)
+            }
+        }
+        input.endObject()
+        output.endObject()
+        if (input.peek() != JsonToken.END_DOCUMENT) {
+            throw IllegalArgumentException("Trailing JSON token in manifest")
+        }
+        output.flush()
+        return replaced
+    }
+
+    internal fun copyJsonValue(input: JsonReader, output: JsonWriter) {
+        when (input.peek()) {
+            JsonToken.BEGIN_OBJECT -> {
+                input.beginObject()
+                output.beginObject()
+                while (input.hasNext()) {
+                    output.name(input.nextName())
+                    copyJsonValue(input, output)
+                }
+                input.endObject()
+                output.endObject()
+            }
+            JsonToken.BEGIN_ARRAY -> {
+                input.beginArray()
+                output.beginArray()
+                while (input.hasNext()) {
+                    copyJsonValue(input, output)
+                }
+                input.endArray()
+                output.endArray()
+            }
+            JsonToken.STRING -> output.value(input.nextString())
+            JsonToken.NUMBER -> output.jsonValue(input.nextString())
+            JsonToken.BOOLEAN -> output.value(input.nextBoolean())
+            JsonToken.NULL -> {
+                input.nextNull()
+                output.nullValue()
+            }
+            else -> throw IllegalArgumentException("Unexpected JSON token: ${input.peek()}")
+        }
     }
 
     // Scanner results are already ordered. Legacy manifests may be unordered; sort references only in that case.

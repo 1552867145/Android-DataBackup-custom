@@ -80,6 +80,21 @@ class UploadPacer(
         snapshot()
     }
 
+    /** 写入期停滞/长超时强信号：首次即刻减半速率并拉大卷间间隔，避免下一次重试继续满速撞墙。 */
+    fun onStallSignal(): Snapshot = synchronized(lock) {
+        consecutiveSuccesses = 0
+        consecutiveTransientErrors++
+        currentDelayMs = nextTransientDelay(currentDelayMs)
+        val referenceRate = when {
+            currentRateBytesPerSec > 0L -> currentRateBytesPerSec
+            observedBytesPerSec > 0L -> observedBytesPerSec
+            else -> DEFAULT_FALLBACK_REFERENCE_BYTES_PER_SEC
+        }
+        currentRateBytesPerSec = (referenceRate / 2L).coerceAtLeast(minRateLimitBytesPerSec)
+        resetTokenBucketLocked()
+        snapshot()
+    }
+
     /** 服务端 5xx / 写超时 / 断连弱信号：连续达到阈值时视同隐性限流并降速。 */
     fun onTransientFailureSignal(): Snapshot = synchronized(lock) {
         consecutiveSuccesses = 0

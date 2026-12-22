@@ -324,6 +324,15 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             md5Uploaded = rec.md5Uploaded,
                             onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
                             onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                            adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
+                            onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
+                                val res = cpStore.replacePartWithSubParts(slotKey, oldPartName, targetSubPartBytes)
+                                SnapshotCommitCoordinator.AdaptiveResplitOutcome(
+                                    updatedObject = res.updatedObject,
+                                    updatedPartFiles = res.allPartFiles,
+                                    subParts = res.subParts,
+                                )
+                            },
                         )
                         val uploadedBefore = rec.uploadedParts.size
                         val totalParts = rec.`object`.parts.size
@@ -604,6 +613,15 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             objectId = upload.`object`.objectId,
                             onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
                             onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                            adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
+                            onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
+                                val res = cpStore.replacePartWithSubParts(slotKey, oldPartName, targetSubPartBytes)
+                                SnapshotCommitCoordinator.AdaptiveResplitOutcome(
+                                    updatedObject = res.updatedObject,
+                                    updatedPartFiles = res.allPartFiles,
+                                    subParts = res.subParts,
+                                )
+                            },
                         )
                     }
 
@@ -685,6 +703,15 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             objectId = upload.`object`.objectId,
                             onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
                             onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                            adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
+                            onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
+                                val res = cpStore.replacePartWithSubParts(slotKey, oldPartName, targetSubPartBytes)
+                                SnapshotCommitCoordinator.AdaptiveResplitOutcome(
+                                    updatedObject = res.updatedObject,
+                                    updatedPartFiles = res.allPartFiles,
+                                    subParts = res.subParts,
+                                )
+                            },
                         )
                     }
 

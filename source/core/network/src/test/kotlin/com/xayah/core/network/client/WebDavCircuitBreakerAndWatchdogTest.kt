@@ -7,6 +7,9 @@ import com.xayah.core.network.io.UploadStallException
 import com.xayah.core.network.io.UploadStallWatchdog
 import com.xayah.core.util.SnapshotRemoteStore
 import com.xayah.core.util.UploadPacer
+import com.xayah.core.util.UploadRepeatedStallException
+import okio.ForwardingSink
+import okio.buffer
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -573,6 +576,277 @@ class WebDavCircuitBreakerAndWatchdogTest {
         }
         assertEquals(403, ex.statusCode)
         assertEquals("Non-retryable 403 must not be retried or misclassified as stall", 1, putHits.get())
+    }
+
+    @Test
+    fun putRetryLogsIncludeDiagnosticErrorCausePhaseElapsedAndRateLimit() {
+        val dir = "backup/objects/obj_diag"
+        val files = linkedMapOf<String, ByteArray>()
+        val putHits = AtomicInteger(0)
+        val logs = mutableListOf<String>()
+        val statuses = mutableListOf<String>()
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val rel = req.url.encodedPath.removePrefix("/dav").trim('/')
+            when (req.method) {
+                "PUT" -> {
+                    val n = putHits.incrementAndGet()
+                    if (n == 1) {
+                        // Simulate OkHttp callTimeout (InterruptedIOException("timeout")) after partial write
+                        val partialBuf = Buffer()
+                        val failingSink = object : ForwardingSink(partialBuf) {
+                            var seen = 0L
+                            override fun write(source: Buffer, byteCount: Long) {
+                                val take = minOf(byteCount, 8L * 1024L)
+                                super.write(source, take)
+                                seen += take
+                                if (seen >= 8L * 1024L) {
+                                    throw java.io.InterruptedIOException("timeout").apply {
+                                        initCause(java.net.SocketTimeoutException("write timed out"))
+                                    }
+                                }
+                            }
+                        }.buffer()
+                        req.body?.writeTo(failingSink)
+                        error("unreachable")
+                    } else {
+                        val body = req.body?.let { Buffer().also(it::writeTo).readByteArray() } ?: byteArrayOf()
+                        files[rel] = body
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(201).message("Created").body(ByteArray(0).toResponseBody()).build()
+                    }
+                }
+                "PROPFIND" -> {
+                    val stored = files[rel]
+                    if (stored == null) {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(404).message("Not Found").body(ByteArray(0).toResponseBody()).build()
+                    } else {
+                        val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/$rel</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>${stored.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(207).message("Multi-Status").body(xml.toResponseBody()).build()
+                    }
+                }
+                else -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(405).message("Method Not Allowed").body(ByteArray(0).toResponseBody()).build()
+            }
+        }
+
+        val entity = CloudEntity("diag", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val pacer = UploadPacer(sleeper = {})
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = pacer,
+            logger = { logs += it },
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = WebDavCircuitBreaker(sleeper = {}),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("diag-test").toFile().apply { deleteOnExit() }, "part.aai").apply {
+            writeBytes(ByteArray(32 * 1024) { 7 })
+            deleteOnExit()
+        }
+        client.uploadNewFileStrict(
+            tmp,
+            dir,
+            SnapshotRemoteStore.UploadOptions(
+                skipInitialExistsCheck = true,
+                ownedUnreferencedTarget = true,
+                onStatus = { statuses += it },
+            ),
+        )
+
+        assertEquals(2, putHits.get())
+        // First stall immediately throttled pacer (did not wait for 2nd failure!)
+        assertTrue("First callTimeout stall must immediately throttle pacer", pacer.currentRateLimitBytesPerSec() > 0L)
+        val retryLog = logs.firstOrNull { it.contains("PUT transient retry") }
+        assertTrue("Expected PUT transient retry log, got $logs", retryLog != null)
+        assertTrue("Retry log must include elapsedMs: $retryLog", retryLog!!.contains("elapsedMs="))
+        assertTrue("Retry log must include phase=writeTo: $retryLog", retryLog.contains("phase=writeTo"))
+        assertTrue("Retry log must include error class: $retryLog", retryLog.contains("error=InterruptedIOException(timeout)"))
+        assertTrue("Retry log must include root cause: $retryLog", retryLog.contains("cause=SocketTimeoutException(write timed out)"))
+        assertTrue("Retry log must include nextRateLimitBps: $retryLog", retryLog.contains("nextRateLimitBps="))
+        assertTrue("Status callback should mirror diagnostic retry log", statuses.any { it.contains("error=InterruptedIOException") })
+    }
+
+    @Test
+    fun repeatedSameOffsetMidStreamStallAbortsEarlyCleansPartialAndSkipsCircuitCooldown() {
+        val dir = "backup/objects/obj_repeat"
+        val files = linkedMapOf<String, ByteArray>()
+        val putHits = AtomicInteger(0)
+        val deleteHits = AtomicInteger(0)
+        val circuitSleeps = mutableListOf<Long>()
+        val logs = mutableListOf<String>()
+        val payloadBytes = ByteArray(1024 * 1024) { (it % 251).toByte() } // 1 MiB (4 × 256 KiB chunks)
+        val stallCutoff = 512L * 1024L // stalls after 2 × 256 KiB = 512 KiB written
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val rel = req.url.encodedPath.removePrefix("/dav").trim('/')
+            when (req.method) {
+                "PUT" -> {
+                    putHits.incrementAndGet()
+                    // Write first 512 KiB cleanly, then fail on the 3rd 256 KiB chunk (simulating deterministic wall)
+                    val sink = object : ForwardingSink(Buffer()) {
+                        var total = 0L
+                        override fun write(source: Buffer, byteCount: Long) {
+                            if (total >= stallCutoff) {
+                                // Leave a partial file on server on attempt 2 to verify cleanup
+                                if (putHits.get() == 2) {
+                                    files[rel] = ByteArray(1234)
+                                }
+                                throw java.net.SocketTimeoutException("simulated server zero-window stall")
+                            }
+                            super.write(source, byteCount)
+                            total += byteCount
+                        }
+                    }.buffer()
+                    req.body?.writeTo(sink)
+                    error("unreachable")
+                }
+                "DELETE" -> {
+                    deleteHits.incrementAndGet()
+                    files.remove(rel)
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                        .code(204).message("No Content").body(ByteArray(0).toResponseBody()).build()
+                }
+                "PROPFIND" -> {
+                    val stored = files[rel]
+                    if (stored == null) {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(404).message("Not Found").body(ByteArray(0).toResponseBody()).build()
+                    } else {
+                        val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/$rel</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>${stored.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(207).message("Multi-Status").body(xml.toResponseBody()).build()
+                    }
+                }
+                else -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(405).message("Method Not Allowed").body(ByteArray(0).toResponseBody()).build()
+            }
+        }
+
+        val entity = CloudEntity("repeat", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val pacer = UploadPacer(sleeper = {})
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 2,
+            cooldownScheduleMs = longArrayOf(300_000L),
+            sleeper = { circuitSleeps += it },
+        )
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = pacer,
+            logger = { logs += it },
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = breaker,
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("repeat-stall").toFile().apply { deleteOnExit() }, "user.tar.zst.part.aai").apply {
+            writeBytes(payloadBytes)
+            deleteOnExit()
+        }
+        val ex = assertThrows(UploadRepeatedStallException::class.java) {
+            client.uploadNewFileStrict(
+                tmp,
+                dir,
+                SnapshotRemoteStore.UploadOptions(
+                    skipInitialExistsCheck = true,
+                    ownedUnreferencedTarget = true,
+                    abortOnRepeatedSameOffsetStall = true,
+                    minMidStreamStallBytes = 64L * 1024L,
+                    repeatedStallAbortThreshold = 2,
+                ),
+            )
+        }
+
+        assertEquals("Should abort after exactly 2 same-offset stalls instead of burning 5 retries", 2, putHits.get())
+        assertEquals(stallCutoff, ex.stalledAtBytes)
+        assertEquals(payloadBytes.size.toLong(), ex.expectedBytes)
+        assertEquals(2, ex.repeatCount)
+        assertEquals("Owned remote partial must be cleaned before throwing", 1, deleteHits.get())
+        assertFalse("Remote partial must be absent after cleanup", "$dir/user.tar.zst.part.aai" in files)
+        assertTrue("Must not enter 300s circuit cooldown when aborting for adaptive re-split", circuitSleeps.isEmpty())
+        assertTrue("Pacer must be throttled after stall", pacer.currentRateLimitBytesPerSec() > 0L)
+        assertTrue("Expected repeated stall abort log", logs.any { it.contains("PUT repeated same-offset stall abort") })
+    }
+
+    @Test
+    fun zeroByteStallDoesNotTriggerRepeatedMidStreamAbort() {
+        val dir = "backup/objects/obj_zero"
+        val putHits = AtomicInteger(0)
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    putHits.incrementAndGet()
+                    // Fail immediately at 0 bytes written (pure network outage, NOT mid-stream server buffer wall)
+                    throw java.net.SocketTimeoutException("connect/write immediately timed out")
+                }
+                "PROPFIND" -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(404).message("Not Found").body(ByteArray(0).toResponseBody()).build()
+                else -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(405).message("Method Not Allowed").body(ByteArray(0).toResponseBody()).build()
+            }
+        }
+
+        val entity = CloudEntity("zero", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(
+                transientDelaysMs = longArrayOf(10L, 10L),
+                rateLimitDelaysMs = longArrayOf(10L, 10L),
+                jitterUnitRandom = { 0.0 },
+                sleeper = {},
+            ),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {}),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("zero-stall").toFile().apply { deleteOnExit() }, "part.aaa").apply {
+            writeBytes(ByteArray(256 * 1024))
+            deleteOnExit()
+        }
+        val ex = assertThrows(java.net.SocketTimeoutException::class.java) {
+            client.uploadNewFileStrict(
+                tmp,
+                dir,
+                SnapshotRemoteStore.UploadOptions(
+                    skipInitialExistsCheck = true,
+                    ownedUnreferencedTarget = true,
+                    abortOnRepeatedSameOffsetStall = true,
+                    minMidStreamStallBytes = 64L * 1024L,
+                    repeatedStallAbortThreshold = 2,
+                ),
+            )
+        }
+        assertFalse("0-byte timeout must NOT be misclassified as UploadRepeatedStallException", ex is UploadRepeatedStallException)
+        assertEquals("Normal retry budget (initial + 2 retries = 3 attempts) must run", 3, putHits.get())
     }
 
     private fun readLine(input: java.io.InputStream): String {

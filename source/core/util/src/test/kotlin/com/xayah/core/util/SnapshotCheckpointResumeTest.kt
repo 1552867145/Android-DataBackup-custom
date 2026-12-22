@@ -24,6 +24,7 @@ class SnapshotCheckpointResumeTest {
         val dirs = linkedSetOf<String>()
         val ops = mutableListOf<String>()
         var failUpload: ((String) -> Boolean)? = null
+        var customUploadHandler: ((localFile: File, remoteDir: String, options: SnapshotRemoteStore.UploadOptions) -> Boolean)? = null
 
         private fun norm(p: String) = p.trimEnd('/')
         private fun parent(p: String): String {
@@ -84,10 +85,20 @@ class SnapshotCheckpointResumeTest {
         }
 
         override fun uploadNewFileStrict(localFile: File, remoteDir: String, onUploading: (Long, Long) -> Unit) {
+            uploadNewFileStrict(localFile, remoteDir, SnapshotRemoteStore.UploadOptions(), onUploading)
+        }
+
+        override fun uploadNewFileStrict(
+            localFile: File,
+            remoteDir: String,
+            options: SnapshotRemoteStore.UploadOptions,
+            onUploading: (Long, Long) -> Unit,
+        ) {
             val p = "${norm(remoteDir)}/${localFile.name}"
             if (p in files) throw IOException("already exists: $p")
             mkdirsStrict(remoteDir)
             ops += "upload:$p"
+            if (customUploadHandler?.invoke(localFile, remoteDir, options) == true) return
             if (failUpload?.invoke(p) == true) throw IOException("injected upload failure: $p")
             files[p] = localFile.readBytes()
             onUploading(localFile.length(), localFile.length())
@@ -525,5 +536,410 @@ class SnapshotCheckpointResumeTest {
         assertNull(store.loadBySlotKey(key))
         assertEquals(1, store.purgeExpired())
         assertFalse(store.slotDir(key).exists())
+    }
+
+    @Test
+    fun computeAdaptiveSubPartSizeMatchesRealWorldStallCeilings() {
+        val oneGiB = 1024L * 1024L * 1024L
+        val halfGiB = 512L * 1024L * 1024L
+        val realStall = 522_715_136L // 498.5 MiB observed in log_20261222_101716.txt
+
+        // 1 GiB stalled at 498.5 MiB -> 3 equal sub-parts (~341.3 MiB each, comfortably < 498.5 MiB!)
+        val subFor1GiB = SnapshotCommitCoordinator.computeAdaptiveSubPartSize(oneGiB, realStall)!!
+        assertTrue("Sub-part ($subFor1GiB) must be well below 498.5 MiB stall wall", subFor1GiB < 400L * 1024L * 1024L)
+        assertTrue("Sub-part ($subFor1GiB) should split into 3 parts (~341 MiB), not 4×256 MiB", subFor1GiB > 300L * 1024L * 1024L)
+        assertEquals(3, ((oneGiB + subFor1GiB - 1L) / subFor1GiB).toInt())
+
+        // 1 GiB stalled at 700 MiB -> 2 equal sub-parts (512 MiB)
+        val subFor700MiB = SnapshotCommitCoordinator.computeAdaptiveSubPartSize(oneGiB, 700L * 1024L * 1024L)!!
+        assertEquals(halfGiB, subFor700MiB)
+
+        // 512 MiB stalled at 498.5 MiB -> 2 equal sub-parts (256 MiB)
+        val subFor512MiB = SnapshotCommitCoordinator.computeAdaptiveSubPartSize(halfGiB, realStall)!!
+        assertEquals(256L * 1024L * 1024L, subFor512MiB)
+
+        // Part already <= minSubPartBytes (128 MiB) -> returns null (no further split)
+        assertNull(SnapshotCommitCoordinator.computeAdaptiveSubPartSize(128L * 1024L * 1024L, 64L * 1024L * 1024L))
+    }
+
+    @Test
+    fun adaptiveSinglePartResplitV1PreservesUploadedPartsRewritesManifestAndPassesRestoreVerify() {
+        val cpRoot = Files.createTempDirectory("adaptive-v1").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val remote = FakeRemoteStore()
+        val coordinator = SnapshotCommitCoordinator(remote, "/remote")
+
+        val slotKey = cpStore.slotKey("cloudA", "/remote", "com.tencent.mm", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val partBytes = listOf(
+            "user.tar.zst.part.aaa" to ByteArray(4096) { (it % 251).toByte() },
+            "user.tar.zst.part.aab" to ByteArray(4096) { ((it + 17) % 251).toByte() },
+            "user.tar.zst.part.aac" to ByteArray(4096) { ((it + 37) % 251).toByte() },
+            "user.tar.zst.part.aad" to ByteArray(4096) { ((it + 73) % 251).toByte() },
+        )
+        partBytes.forEach { (name, bytes) -> File(staging, name).writeBytes(bytes) }
+        val originalCombined = ByteArrayOutputStream().apply {
+            partBytes.forEach { write(it.second) }
+        }.toByteArray()
+
+        val obj = Chain.SnapshotObject(
+            objectId = "snap1_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(originalCombined),
+            totalSize = originalCombined.size.toLong(),
+            parts = partBytes.map { Chain.ObjectPart(it.first, it.second.size.toLong()) },
+        )
+        val manifest = Chain.SnapshotManifest(
+            snapshotId = "snap1",
+            dataType = "user",
+            createdAt = 1000L,
+            archivePrefix = "com.tencent.mm",
+            compressionType = "ZSTD",
+            entries = listOf(Chain.SnapshotEntry("msg.db", Chain.EntryType.FILE, 100, 1, 384, 1000, 1000, contentSha256 = sha256("msg"))),
+            base = obj,
+            ancestorIds = emptyList(),
+        )
+        val manifestSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestSpool) { out ->
+            ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+        }
+        val record = SnapshotCheckpointStore.Record(
+            cloudName = "cloudA",
+            remotePath = "/remote",
+            packageName = "com.tencent.mm",
+            userId = 0,
+            dataType = "user",
+            mode = SnapshotCheckpointStore.MODE_V1,
+            createdAt = 1000L,
+            updatedAt = 1000L,
+            expiresAt = cpStore.defaultExpiresAt(1000L),
+            snapshotId = "snap1",
+            expectedHeadId = null,
+            compressionType = "ZSTD",
+            sourceDataBytes = 100L,
+            displayBytes = obj.totalSize,
+            `object` = obj,
+            md5Text = "${obj.md5}  user.tar.zst\n",
+            manifestSha256 = mSha,
+            manifestSize = mSize,
+        )
+        cpStore.save(slotKey, record)
+
+        // Pre-seed parts aaa & aab as already uploaded (like parts 1..8 on real device)
+        remote.mkdirsStrict("/remote/objects/snap1_base")
+        remote.files["/remote/objects/snap1_base/user.tar.zst.part.aaa"] = partBytes[0].second
+        remote.files["/remote/objects/snap1_base/user.tar.zst.part.aab"] = partBytes[1].second
+        cpStore.markPartUploaded(slotKey, "user.tar.zst.part.aaa")
+        cpStore.markPartUploaded(slotKey, "user.tar.zst.part.aab")
+
+        // Simulate part.aac hitting a hard 2000-byte (~48.8%) ceiling, while sub-parts and part.aad succeed!
+        remote.customUploadHandler = { localFile, remoteDir, options ->
+            if (localFile.name == "user.tar.zst.part.aac") {
+                assertTrue("Adaptive resplit abort option must be enabled", options.abortOnRepeatedSameOffsetStall)
+                throw UploadRepeatedStallException(
+                    remotePath = "$remoteDir/${localFile.name}",
+                    stalledAtBytes = 2000L,
+                    expectedBytes = localFile.length(),
+                    repeatCount = 2,
+                    message = "simulated deterministic mid-stream stall at 2000B",
+                )
+            }
+            false
+        }
+
+        val reloaded = cpStore.loadBySlotKey(slotKey)!!
+        val resplitConfig = SnapshotCommitCoordinator.AdaptiveResplitConfig(
+            minSubPartBytes = 512L,
+            maxSubPartBytes = 2048L,
+            alignBytes = 128L,
+            minMidStreamStallBytes = 512L,
+        )
+        val grant = SnapshotCommitCoordinator.ResumeGrant(
+            objectId = obj.objectId,
+            uploadedParts = reloaded.record.uploadedParts,
+            md5Uploaded = reloaded.record.md5Uploaded,
+            onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+            onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+            adaptiveResplit = resplitConfig,
+            onAdaptiveResplit = { oldPart, targetSize ->
+                val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
+                SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+            },
+        )
+
+        val head = coordinator.commitFromCheckpoint(
+            record = reloaded.record,
+            upload = SnapshotCommitCoordinator.UploadObject(reloaded.record.`object`, cpStore.partFilesMap(reloaded), reloaded.record.md5Text, true),
+            compressedManifestFile = reloaded.manifestFile,
+            resumeGrant = grant,
+        )
+
+        assertEquals("snap1", head.snapshots["user"])
+        // Uploaded parts aaa & aab MUST stay untouched; part.aac replaced by 3 sub-parts; part.aad stayed unsplit!
+        assertTrue(remote.ops.none { it == "upload:/remote/objects/snap1_base/user.tar.zst.part.aaa" })
+        assertTrue(remote.ops.none { it == "upload:/remote/objects/snap1_base/user.tar.zst.part.aab" })
+        assertFalse("Original stalled part.aac must not exist remotely", "/remote/objects/snap1_base/user.tar.zst.part.aac" in remote.files)
+        assertFalse("Superseded local part.aac must be removed to reclaim disk space", File(staging, "user.tar.zst.part.aac").exists())
+        assertTrue("/remote/objects/snap1_base/user.tar.zst.part.aad" in remote.files)
+
+        val committedManifest = coordinator.readManifest("snap1")!!
+        val committedPartNames = committedManifest.base.parts.map { it.name }
+        assertEquals(
+            listOf(
+                "user.tar.zst.part.aaa",
+                "user.tar.zst.part.aab",
+                "user.tar.zst.part.aac.s00",
+                "user.tar.zst.part.aac.s01",
+                "user.tar.zst.part.aac.s02",
+                "user.tar.zst.part.aad",
+            ),
+            committedPartNames,
+        )
+        // Restore verification: streaming all remote parts in manifest order MUST reproduce exact original bytes & MD5!
+        val restored = ByteArrayOutputStream()
+        coordinator.verifyObjectRemote(committedManifest.base, "ZSTD", sink = restored)
+        assertTrue("Restored stream must match original archive byte-for-byte", originalCombined.contentEquals(restored.toByteArray()))
+    }
+
+    @Test
+    fun adaptiveSessionCeilingLearnedAfterTwoStalledPartsProactivelySplitsSubsequentParts() {
+        val cpRoot = Files.createTempDirectory("adaptive-learn").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val remote = FakeRemoteStore()
+        val coordinator = SnapshotCommitCoordinator(remote, "/remote")
+
+        val slotKey = cpStore.slotKey("cloudA", "/remote", "com.tencent.mm", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val partBytes = listOf(
+            "user.tar.zst.part.aaa" to ByteArray(4096) { 1 },
+            "user.tar.zst.part.aab" to ByteArray(4096) { 2 },
+            "user.tar.zst.part.aac" to ByteArray(4096) { 3 },
+        )
+        partBytes.forEach { (name, bytes) -> File(staging, name).writeBytes(bytes) }
+        val originalCombined = ByteArrayOutputStream().apply { partBytes.forEach { write(it.second) } }.toByteArray()
+        val obj = Chain.SnapshotObject(
+            objectId = "learn_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(originalCombined),
+            totalSize = originalCombined.size.toLong(),
+            parts = partBytes.map { Chain.ObjectPart(it.first, it.second.size.toLong()) },
+        )
+        val manifest = Chain.SnapshotManifest(
+            snapshotId = "s_learn",
+            dataType = "user",
+            createdAt = 1000L,
+            archivePrefix = "com.tencent.mm",
+            compressionType = "ZSTD",
+            entries = listOf(Chain.SnapshotEntry("a", Chain.EntryType.FILE, 10, 1, 384, 1000, 1000, contentSha256 = sha256("a"))),
+            base = obj,
+            ancestorIds = emptyList(),
+        )
+        val manifestSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestSpool) { out ->
+            ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+        }
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "cloudA",
+                remotePath = "/remote",
+                packageName = "com.tencent.mm",
+                userId = 0,
+                dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V1,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+                expiresAt = cpStore.defaultExpiresAt(1000L),
+                snapshotId = "s_learn",
+                compressionType = "ZSTD",
+                sourceDataBytes = 10L,
+                displayBytes = obj.totalSize,
+                `object` = obj,
+                md5Text = "${obj.md5}  user.tar.zst\n",
+                manifestSha256 = mSha,
+                manifestSize = mSize,
+            ),
+        )
+
+        // Server rejects ANY file > 2000 bytes with repeated stall at 2000B
+        val attemptedParts = mutableListOf<String>()
+        remote.customUploadHandler = { localFile, remoteDir, _ ->
+            attemptedParts += localFile.name
+            if (localFile.length() > 2000L) {
+                throw UploadRepeatedStallException(
+                    remotePath = "$remoteDir/${localFile.name}",
+                    stalledAtBytes = 2000L,
+                    expectedBytes = localFile.length(),
+                    repeatCount = 2,
+                    message = "server ceiling 2000B",
+                )
+            }
+            false
+        }
+
+        val resplitConfig = SnapshotCommitCoordinator.AdaptiveResplitConfig(
+            minSubPartBytes = 512L,
+            maxSubPartBytes = 2048L,
+            alignBytes = 128L,
+            minMidStreamStallBytes = 512L,
+            sessionLearnThreshold = 2,
+        )
+        val grant = SnapshotCommitCoordinator.ResumeGrant(
+            objectId = obj.objectId,
+            onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+            onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+            adaptiveResplit = resplitConfig,
+            onAdaptiveResplit = { oldPart, targetSize ->
+                val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
+                SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+            },
+        )
+
+        val loaded = cpStore.loadBySlotKey(slotKey)!!
+        coordinator.commit(
+            manifest = manifest,
+            uploads = mapOf(obj.objectId to SnapshotCommitCoordinator.UploadObject(obj, cpStore.partFilesMap(loaded), loaded.record.md5Text, true)),
+            expectedHeadId = null,
+            resumeGrant = grant,
+            preCompressedManifestFile = manifestSpool,
+        )
+
+        // aaa and aab hit the ceiling once each; after 2 stalls, aac MUST be proactively split BEFORE any upload attempt!
+        assertTrue("part.aaa attempted before split", "user.tar.zst.part.aaa" in attemptedParts)
+        assertTrue("part.aab attempted before split", "user.tar.zst.part.aab" in attemptedParts)
+        assertFalse("part.aac must be proactively split without wasting a stall attempt", "user.tar.zst.part.aac" in attemptedParts)
+        val committed = coordinator.readManifest("s_learn")!!
+        assertEquals(9, committed.base.parts.size)
+        val restored = ByteArrayOutputStream()
+        coordinator.verifyObjectRemote(committed.base, "ZSTD", sink = restored)
+        assertTrue(originalCombined.contentEquals(restored.toByteArray()))
+    }
+
+    @Test
+    fun adaptiveResplitV2LogicalAdvanceUpdatesRepresentationAndChecksumAndSurvivesMidSubPartCrash() {
+        val cpRoot = Files.createTempDirectory("adaptive-v2").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+        val remote = FakeRemoteStore()
+        val legacy = SnapshotCommitCoordinator(remote, "/remote")
+        val logicalStore = PackageLogicalSnapshotStore(remote, "/remote")
+
+        // Seed v2 r0 head
+        val seedDir = Files.createTempDirectory("adaptive-v2-seed").toFile().apply { deleteOnExit() }
+        val f0 = File(seedDir, "old.tar").apply { writeText("old") }
+        val obj0 = Chain.SnapshotObject("old", "old.tar", md5(f0.readBytes()), f0.length(), listOf(Chain.ObjectPart("old.tar", f0.length())))
+        val entry0 = Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 3, 1, 384, 1000, 1000, contentSha256 = sha256("old"), dev = 1, inode = 1)
+        val baseV1 = Chain.SnapshotManifest(
+            snapshotId = "s0", dataType = "user", createdAt = 1000L, archivePrefix = "com.app",
+            compressionType = "TAR", entries = listOf(entry0), base = obj0, ancestorIds = emptyList(),
+        )
+        legacy.commit(baseV1, mapOf("old" to SnapshotCommitCoordinator.UploadObject(obj0, mapOf("old.tar" to f0), "${obj0.md5}\n")))
+        val r0Build = Logical.flatten(baseV1, "r0") { null }
+        r0Build.manifest.catalogs.forEach { ref ->
+            remote.writeNewTextStrict(logicalStore.catalogPath(ref), Logical.serializeCatalog(r0Build.memberCatalogs.getValue(ref.objectId)))
+        }
+        val r0Text = Logical.serializeManifest(r0Build.manifest)
+        remote.writeNewTextStrict(logicalStore.representationPath("r0"), r0Text)
+        remote.writeNewTextStrict(logicalStore.checksumPath("r0"), PackageLogicalSnapshotStore.checksumText(PackageLogicalSnapshotStore.sha256(r0Text), "r0"))
+        remote.replaceTextStrict(legacy.headPath(), Chain.serializeHead(Chain.SnapshotHead(2, mapOf("user" to "s0"), mapOf("user" to "r0"))))
+
+        // Prepare v2 checkpoint with 1 large part that will stall and re-split
+        val slotKey = cpStore.slotKey("cloudA", "/remote", "com.app", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val p1Bytes = ByteArray(4096) { (it % 239).toByte() }
+        val p1 = File(staging, "new.tar").apply { writeBytes(p1Bytes) }
+        val obj1 = Chain.SnapshotObject("s1_delta", "new.tar", md5(p1Bytes), p1Bytes.size.toLong(), listOf(Chain.ObjectPart("new.tar", p1Bytes.size.toLong())))
+        val entry1 = Chain.SnapshotEntry("a.txt", Chain.EntryType.FILE, 3, 2, 384, 1000, 1000, contentSha256 = sha256("new"), dev = 1, inode = 2)
+        val catalog1 = Logical.MemberCatalog(objectId = obj1.objectId, members = listOf(SnapshotTar.Member("a.txt", 3, entry1.contentSha256!!, null)))
+        val build1 = Logical.advance(r0Build.manifest, listOf(entry1), "s1", "r1", 2000L, obj1, catalog1)
+        val manifestSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+        val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestSpool) { out ->
+            out.bufferedWriter(Charsets.UTF_8).use { Logical.writeManifest(build1.manifest, it) }
+        }
+        val catRef = build1.manifest.catalogs.single { it.objectId == obj1.objectId }
+        val catSpool = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.CATALOG_SPOOL_NAME)
+        cpStore.writeSpoolAndHash(catSpool) { out -> out.write(Logical.serializeCatalog(catalog1).toByteArray(Charsets.UTF_8)) }
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "cloudA", remotePath = "/remote", packageName = "com.app", userId = 0, dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V2, createdAt = 2000L, updatedAt = 2000L, expiresAt = cpStore.defaultExpiresAt(2000L),
+                snapshotId = "s1", representationId = "r1", expectedHeadId = "s0", expectedRepresentationId = "r0",
+                compressionType = "TAR", sourceDataBytes = 3L, displayBytes = build1.manifest.objects.sumOf { it.totalSize },
+                `object` = obj1, md5Text = "${obj1.md5}  new.tar\n",
+                manifestSha256 = mSha, manifestSize = mSize,
+                manifestChecksumText = PackageLogicalSnapshotStore.checksumText(mSha, "r1"),
+                catalogSpoolName = SnapshotCheckpointStore.CATALOG_SPOOL_NAME, catalogRef = catRef,
+            ),
+        )
+
+        val resplitConfig = SnapshotCommitCoordinator.AdaptiveResplitConfig(
+            minSubPartBytes = 512L, maxSubPartBytes = 2048L, alignBytes = 128L, minMidStreamStallBytes = 512L,
+        )
+
+        // Run 1: new.tar stalls at 2000B -> re-splits to new.tar.part.s00/s01/s02 -> s00 uploads -> crash on s01!
+        remote.customUploadHandler = { localFile, remoteDir, _ ->
+            when (localFile.name) {
+                "new.tar" -> throw UploadRepeatedStallException("$remoteDir/new.tar", 2000L, localFile.length(), 2, "stall")
+                "new.tar.part.s01" -> throw IOException("simulated mid-subpart crash")
+                else -> false
+            }
+        }
+        val loaded1 = cpStore.loadBySlotKey(slotKey)!!
+        assertThrows(IOException::class.java) {
+            logicalStore.commitAdvanceFromCheckpoint(
+                record = loaded1.record,
+                upload = SnapshotCommitCoordinator.UploadObject(loaded1.record.`object`, cpStore.partFilesMap(loaded1), loaded1.record.md5Text, true),
+                representationFile = loaded1.manifestFile,
+                catalogFile = loaded1.catalogFile,
+                resumeGrant = SnapshotCommitCoordinator.ResumeGrant(
+                    objectId = obj1.objectId,
+                    onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+                    onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                    adaptiveResplit = resplitConfig,
+                    onAdaptiveResplit = { oldPart, targetSize ->
+                        val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
+                        SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                    },
+                ),
+            )
+        }
+
+        // Verify checkpoint after crash already persisted sub-parts + s00 uploaded + valid rewritten manifest spool!
+        val afterCrash = cpStore.loadBySlotKey(slotKey)!!
+        assertTrue("Checkpoint must stay valid after mid-subpart crash", cpStore.validateLocalArtifacts(afterCrash).valid)
+        assertEquals(setOf("new.tar.part.s00"), afterCrash.record.uploadedParts)
+        assertEquals(listOf("new.tar.part.s00", "new.tar.part.s01", "new.tar.part.s02"), afterCrash.record.`object`.parts.map { it.name })
+
+        // Run 2: resume cleanly skips s00, uploads s01 & s02, uploads rewritten v2 representation & matching SHA-256!
+        remote.customUploadHandler = null
+        remote.ops.clear()
+        val head1 = logicalStore.commitAdvanceFromCheckpoint(
+            record = afterCrash.record,
+            upload = SnapshotCommitCoordinator.UploadObject(afterCrash.record.`object`, cpStore.partFilesMap(afterCrash), afterCrash.record.md5Text, true),
+            representationFile = afterCrash.manifestFile,
+            catalogFile = afterCrash.catalogFile,
+            resumeGrant = SnapshotCommitCoordinator.ResumeGrant(
+                objectId = obj1.objectId,
+                uploadedParts = afterCrash.record.uploadedParts,
+                md5Uploaded = afterCrash.record.md5Uploaded,
+                onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+                onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                adaptiveResplit = resplitConfig,
+                onAdaptiveResplit = { oldPart, targetSize ->
+                    val res = cpStore.replacePartWithSubParts(slotKey, oldPart, targetSize, minFreeMarginBytes = 0L)
+                    SnapshotCommitCoordinator.AdaptiveResplitOutcome(res.updatedObject, res.allPartFiles, res.subParts)
+                },
+            ),
+        )
+        assertEquals("s1", head1.snapshots["user"])
+        assertEquals("r1", head1.representations["user"])
+        assertTrue("s00 must be skipped on resume", remote.ops.none { it == "upload:/remote/objects/s1_delta/new.tar.part.s00" })
+        assertTrue(remote.ops.contains("upload:/remote/objects/s1_delta/new.tar.part.s01"))
+        assertTrue(remote.ops.contains("upload:/remote/objects/s1_delta/new.tar.part.s02"))
+
+        val readBack = logicalStore.readRepresentation("r1")!!
+        val restored = ByteArrayOutputStream()
+        legacy.verifyObjectRemote(readBack.objects.single { it.objectId == "s1_delta" }, "TAR", sink = restored)
+        assertTrue("Restored v2 bytes must match original archive", p1Bytes.contentEquals(restored.toByteArray()))
     }
 }

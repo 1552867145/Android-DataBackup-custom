@@ -110,6 +110,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         }
         if (atStart != expectedHead) throw SnapshotStoreException("Snapshot head changed before logical advance")
         verifyBackupMetadata(previous)
+        val updatedObjects = mutableMapOf<String, Chain.SnapshotObject>()
         for (obj in manifest.objects) {
             val known = oldObjects[obj.objectId]
             if (known != null) {
@@ -121,7 +122,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
                 val upload = uploads.getValue(obj.objectId)
                 if (upload.`object` != obj) throw SnapshotStoreException("Upload definition mismatch: ${obj.objectId}")
                 val existing = store.listEntriesStrict(legacy.objectDir(obj.objectId))
-                if (existing == null) {
+                val effectiveObj = if (existing == null) {
                     val grant = resumeGrant?.takeIf { it.objectId == obj.objectId }
                     legacy.uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = grant, onProgress = onProgress)
                 } else if (resumeGrant != null && resumeGrant.objectId == obj.objectId) {
@@ -132,11 +133,18 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
                     val sidecar = store.readTextStrict("${legacy.objectDir(obj.objectId)}/${obj.archiveName}.md5")
                     if (Chain.md5Token(sidecar) != obj.md5.lowercase()) throw SnapshotStoreException("Uncommitted object sidecar mismatch: ${obj.objectId}")
                     onProgress("Reused completed upload ${obj.objectId}")
+                    obj
                 }
-                legacy.verifyLayout(obj)
+                if (effectiveObj != obj) updatedObjects[obj.objectId] = effectiveObj
+                legacy.verifyLayout(effectiveObj)
             }
         }
-        for (ref in manifest.catalogs.filter { it.objectId in newIds }) {
+        val effectiveManifest = if (updatedObjects.isEmpty()) {
+            manifest
+        } else {
+            manifest.copy(objects = manifest.objects.map { updatedObjects[it.objectId] ?: it })
+        }
+        for (ref in effectiveManifest.catalogs.filter { it.objectId in newIds }) {
             val catalog = build.memberCatalogs.getValue(ref.objectId)
             if (Logical.catalogRef(catalog) != ref) throw SnapshotStoreException("New member catalog reference mismatch: ${ref.path}")
             val path = catalogPath(ref)
@@ -146,8 +154,8 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         }
         // The model ensures exact source coverage. New member hashes are checked before publication.
         // Avoid materializing an 810k-entry HashMap; manifest.entries is sorted by path.
-        val sortedEntries = manifest.entries
-        manifest.sources.filter { it.objectId in newIds }.forEach { source ->
+        val sortedEntries = effectiveManifest.entries
+        effectiveManifest.sources.filter { it.objectId in newIds }.forEach { source ->
             val catalog = build.memberCatalogs.getValue(source.objectId)
             if (source.memberIndex !in catalog.members.indices) throw SnapshotStoreException("New source index mismatch: ${source.path}")
             val member = catalog.members[source.memberIndex]
@@ -156,13 +164,13 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             val entry = sortedEntries[idx]
             if (member.size != entry.size || member.sha256 != entry.contentSha256) throw SnapshotStoreException("New source content mismatch: ${source.path}")
         }
-        val path = representationPath(manifest.representationId)
+        val path = representationPath(effectiveManifest.representationId)
         val digest = MessageDigest.getInstance("SHA-256")
         var manifestBytes = 0L
         if (store.existsStrict(path)) {
             val existing = store.openInputStreamStrict(path)?.use { strictReader(it).use(Logical::readManifest) }
-            if (existing != manifest) throw SnapshotStoreException("Immutable representation already exists: $path")
-            Logical.writeManifest(manifest, object : java.io.Writer() {
+            if (existing != effectiveManifest) throw SnapshotStoreException("Immutable representation already exists: $path")
+            Logical.writeManifest(effectiveManifest, object : java.io.Writer() {
                 override fun write(cbuf: CharArray, off: Int, len: Int) {
                     val bytes = String(cbuf, off, len).toByteArray(Charsets.UTF_8)
                     digest.update(bytes)
@@ -173,7 +181,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             })
         } else {
             store.writeNewTextStreamStrict(path) { target ->
-                Logical.writeManifest(manifest, object : java.io.Writer() {
+                Logical.writeManifest(effectiveManifest, object : java.io.Writer() {
                     override fun write(cbuf: CharArray, off: Int, len: Int) {
                         target.write(cbuf, off, len)
                         val bytes = String(cbuf, off, len).toByteArray(Charsets.UTF_8)
@@ -186,18 +194,18 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
             }
         }
         val manifestSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-        val checksum = checksumText(manifestSha256, manifest.representationId)
-        val checksumPath = checksumPath(manifest.representationId)
+        val checksum = checksumText(manifestSha256, effectiveManifest.representationId)
+        val checksumPath = checksumPath(effectiveManifest.representationId)
         if (store.existsStrict(checksumPath)) {
             if (store.readTextStrict(checksumPath) != checksum) throw SnapshotStoreException("Immutable checksum already differs: $checksumPath")
         } else store.writeNewTextStrict(checksumPath, checksum)
-        if (readRepresentation(manifest.representationId) != manifest) throw SnapshotStoreException("Representation read-back mismatch: $path")
-        verifyBackupMetadata(manifest)
-        onProgress("Verified representation ${manifest.representationId} bytes=$manifestBytes")
+        if (readRepresentation(effectiveManifest.representationId) != effectiveManifest) throw SnapshotStoreException("Representation read-back mismatch: $path")
+        verifyBackupMetadata(effectiveManifest)
+        onProgress("Verified representation ${effectiveManifest.representationId} bytes=$manifestBytes")
         return synchronized(SnapshotCommitCoordinator.lockFor(baseDir)) {
             if (legacy.readHead() != expectedHead) throw SnapshotStoreException("Snapshot head changed before publication")
             if (!publishHead) {
-                onProgress("Staged logical snapshot ${manifest.snapshotId} representation=${manifest.representationId} for batch head publication")
+                onProgress("Staged logical snapshot ${effectiveManifest.snapshotId} representation=${effectiveManifest.representationId} for batch head publication")
                 return@synchronized newHead
             }
             try {
@@ -208,7 +216,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
                 )
                 if (legacy.readHead() != newHead) throw SnapshotStoreException("Logical head read-back mismatch")
                 // Only metadata/layout checks: daily backup never re-downloads old object bytes.
-                verifyBackupMetadata(manifest)
+                verifyBackupMetadata(effectiveManifest)
             } catch (failure: Exception) {
                 try {
                     legacy.rollbackHeadIfSafe(newHead, expectedHead, onProgress)
@@ -219,7 +227,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
                 }
                 throw failure
             }
-            onProgress("Committed logical snapshot ${manifest.snapshotId} representation=${manifest.representationId}")
+            onProgress("Committed logical snapshot ${effectiveManifest.snapshotId} representation=${effectiveManifest.representationId}")
             newHead
         }
     }
@@ -268,8 +276,8 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
 
         val obj = record.`object`
         val existing = store.listEntriesStrict(legacy.objectDir(obj.objectId))
-        legacy.uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
-        legacy.verifyLayout(obj)
+        val effectiveObj = legacy.uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
+        legacy.verifyLayout(effectiveObj)
 
         val catalogRef = record.catalogRef
         if (catalogRef != null) {
@@ -292,13 +300,18 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
                 representationFile.inputStream().use { it.copyTo(out) }
             }
         }
+        val effectiveChecksumText = if (effectiveObj != obj) {
+            checksumText(SnapshotCheckpointStore.sha256File(representationFile), repId)
+        } else {
+            checksumText
+        }
         val cksumPath = checksumPath(repId)
         if (store.existsStrict(cksumPath)) {
-            if (store.readTextStrict(cksumPath) != checksumText) {
+            if (store.readTextStrict(cksumPath) != effectiveChecksumText) {
                 throw SnapshotStoreException("Immutable representation checksum already differs: $cksumPath")
             }
         } else {
-            store.writeNewTextStrict(cksumPath, checksumText)
+            store.writeNewTextStrict(cksumPath, effectiveChecksumText)
         }
         val verifiedManifest = readRepresentation(repId)
             ?: throw SnapshotStoreException("Resumed v2 representation read-back failed: $repPath")

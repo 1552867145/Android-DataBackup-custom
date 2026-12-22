@@ -34,6 +34,35 @@ class SnapshotCommitCoordinator(
     )
 
     /**
+     * 停滞后自适应单卷重切策略参数（后端无关，默认保持 1GiB/512MiB，仅在实测同位反复停滞时触发）。
+     */
+    data class AdaptiveResplitConfig(
+        val minSubPartBytes: Long = DEFAULT_MIN_SUB_PART_BYTES,
+        val maxSubPartBytes: Long = DEFAULT_MAX_SUB_PART_BYTES,
+        val alignBytes: Long = DEFAULT_ALIGN_BYTES,
+        val maxSubPartsPerSplit: Int = DEFAULT_MAX_SUB_PARTS_PER_SPLIT,
+        val maxResplitDepth: Int = DEFAULT_MAX_RESPLIT_DEPTH,
+        val minMidStreamStallBytes: Long = SnapshotRemoteStore.UploadOptions.DEFAULT_MIN_MID_STREAM_STALL_BYTES,
+        val repeatedStallAbortThreshold: Int = SnapshotRemoteStore.UploadOptions.DEFAULT_REPEATED_STALL_ABORT_THRESHOLD,
+        val sessionLearnThreshold: Int = DEFAULT_SESSION_LEARN_THRESHOLD,
+    ) {
+        companion object {
+            const val DEFAULT_MIN_SUB_PART_BYTES: Long = 128L * 1024L * 1024L // 128 MiB
+            const val DEFAULT_MAX_SUB_PART_BYTES: Long = 512L * 1024L * 1024L // 512 MiB
+            const val DEFAULT_ALIGN_BYTES: Long = 16L * 1024L * 1024L         // 16 MiB
+            const val DEFAULT_MAX_SUB_PARTS_PER_SPLIT: Int = 8
+            const val DEFAULT_MAX_RESPLIT_DEPTH: Int = 2
+            const val DEFAULT_SESSION_LEARN_THRESHOLD: Int = 2
+        }
+    }
+
+    data class AdaptiveResplitOutcome(
+        val updatedObject: FileSnapshotChainUtil.SnapshotObject,
+        val updatedPartFiles: Map<String, File>,
+        val subParts: List<FileSnapshotChainUtil.ObjectPart>,
+    )
+
+    /**
      * 仅由本机持久化 R2 checkpoint 授予的受控续传凭证。
      *
      * 安全边界：只有当远端未引用目录的 objectId 严格等于 [objectId] 时才允许跳过已传卷或清理己方残卷；
@@ -45,6 +74,8 @@ class SnapshotCommitCoordinator(
         val md5Uploaded: Boolean = false,
         val onPartUploaded: (partName: String) -> Unit = {},
         val onMd5Uploaded: () -> Unit = {},
+        val adaptiveResplit: AdaptiveResplitConfig? = null,
+        val onAdaptiveResplit: ((oldPartName: String, targetSubPartBytes: Long) -> AdaptiveResplitOutcome)? = null,
     )
 
     private fun join(vararg parts: String): String {
@@ -395,6 +426,7 @@ class SnapshotCommitCoordinator(
         // 未被引用的残留目录只有在严格匹配本机持久化 R2 checkpoint 时才允许受控续传，
         // 任何未知未引用目录继续拒绝覆盖、零删除。
         val referencedObjectIds by lazy { FileSnapshotChainUtil.referencedObjectIds(readAllManifests()) }
+        val updatedObjects = mutableMapOf<String, FileSnapshotChainUtil.SnapshotObject>()
         objects.forEach { obj ->
             val known = verified[obj.objectId]
             if (known != null) {
@@ -409,7 +441,8 @@ class SnapshotCommitCoordinator(
                     val upload = uploads[obj.objectId]
                         ?: throw SnapshotStoreException("Missing local upload for object ${obj.objectId}")
                     val grant = resumeGrant?.takeIf { it.objectId == obj.objectId }
-                    uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = grant, onProgress = onProgress)
+                    val finalObj = uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = grant, onProgress = onProgress)
+                    if (finalObj != obj) updatedObjects[obj.objectId] = finalObj
                 }
                 obj.objectId in referencedObjectIds -> {
                     onProgress("Reuse referenced object ${obj.objectId}")
@@ -417,7 +450,8 @@ class SnapshotCommitCoordinator(
                 resumeGrant != null && resumeGrant.objectId == obj.objectId -> {
                     val upload = uploads[obj.objectId]
                         ?: throw SnapshotStoreException("Missing local upload for resumed object ${obj.objectId}")
-                    uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
+                    val finalObj = uploadObjectWithResume(obj, upload, existingEntries = existing, resumeGrant = resumeGrant, onProgress = onProgress)
+                    if (finalObj != obj) updatedObjects[obj.objectId] = finalObj
                 }
                 else -> {
                     throw SnapshotStoreException(
@@ -427,35 +461,54 @@ class SnapshotCommitCoordinator(
             }
         }
 
-        objects.filterNot { it.objectId in verified }.forEach(::verifyLayout)
+        val effectiveManifest = if (updatedObjects.isEmpty()) {
+            manifest
+        } else {
+            manifest.copy(
+                base = updatedObjects[manifest.base.objectId] ?: manifest.base,
+                deltaSteps = manifest.deltaSteps.map { step ->
+                    val stepObj = step.`object`
+                    if (stepObj != null && stepObj.objectId in updatedObjects) {
+                        step.copy(`object` = updatedObjects.getValue(stepObj.objectId))
+                    } else {
+                        step
+                    }
+                },
+            )
+        }
+        val effectiveObjects = buildList {
+            add(effectiveManifest.base)
+            effectiveManifest.deltaSteps.forEach { step -> step.`object`?.let { add(it) } }
+        }
+        effectiveObjects.filterNot { it.objectId in verified }.forEach(::verifyLayout)
 
-        val manifestRemotePath = manifestPath(manifest.snapshotId)
+        val manifestRemotePath = manifestPath(effectiveManifest.snapshotId)
         if (store.existsStrict(manifestRemotePath)) {
-            val existingManifest = readManifest(manifest.snapshotId)
+            val existingManifest = readManifest(effectiveManifest.snapshotId)
                 ?: throw SnapshotStoreException("Existing snapshot manifest unreadable: $manifestRemotePath")
-            val sameManifest = existingManifest == manifest || (
-                existingManifest.copy(entries = emptyList()) == manifest.copy(entries = emptyList()) &&
-                    existingManifest.entries.sortedBy { it.path } == manifest.entries.sortedBy { it.path }
+            val sameManifest = existingManifest == effectiveManifest || (
+                existingManifest.copy(entries = emptyList()) == effectiveManifest.copy(entries = emptyList()) &&
+                    existingManifest.entries.sortedBy { it.path } == effectiveManifest.entries.sortedBy { it.path }
                 )
             if (!sameManifest) {
                 throw SnapshotStoreException("Immutable snapshot manifest already exists with different content: $manifestRemotePath")
             }
-            onProgress("Reused identical committed manifest ${manifest.snapshotId}")
+            onProgress("Reused identical committed manifest ${effectiveManifest.snapshotId}")
         } else {
-            onProgress("Compressing and uploading manifest ${manifest.snapshotId} entries=${manifest.entries.size}")
+            onProgress("Compressing and uploading manifest ${effectiveManifest.snapshotId} entries=${effectiveManifest.entries.size}")
             if (preCompressedManifestFile != null && preCompressedManifestFile.isFile) {
                 store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
                     preCompressedManifestFile.inputStream().use { it.copyTo(out) }
                 }
             } else {
                 store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
-                    ManifestCompression.writeCompressedUtf8(out) { FileSnapshotChainUtil.writeManifest(manifest, it) }
+                    ManifestCompression.writeCompressedUtf8(out) { FileSnapshotChainUtil.writeManifest(effectiveManifest, it) }
                 }
             }
             // WebDAV writeNewTextStreamStrict verifies Content-Length with PROPFIND/HEAD. Check publication
             // without downloading a second, potentially very large, copy of the new manifest.
             if (!store.existsStrict(manifestRemotePath)) throw SnapshotStoreException("Missing new manifest")
-            onProgress("Committed manifest ${manifest.snapshotId}")
+            onProgress("Committed manifest ${effectiveManifest.snapshotId}")
         }
 
         return publishSingleHeadV1(
@@ -515,14 +568,14 @@ class SnapshotCommitCoordinator(
         val obj = record.`object`
         val dir = objectDir(obj.objectId)
         val existing = store.listEntriesStrict(dir)
-        uploadObjectWithResume(
+        val effectiveObj = uploadObjectWithResume(
             obj = obj,
             upload = upload,
             existingEntries = existing,
             resumeGrant = resumeGrant,
             onProgress = onProgress,
         )
-        verifyLayout(obj)
+        verifyLayout(effectiveObj)
 
         val manifestRemotePath = manifestPath(record.snapshotId)
         if (store.existsStrict(manifestRemotePath)) {
@@ -533,7 +586,7 @@ class SnapshotCommitCoordinator(
             }
             onProgress("Resume: reused already-uploaded manifest ${record.snapshotId}")
         } else {
-            onProgress("Resume: uploading pre-compressed manifest ${record.snapshotId} (${record.manifestSize} bytes)")
+            onProgress("Resume: uploading pre-compressed manifest ${record.snapshotId} (${compressedManifestFile.length()} bytes)")
             store.writeNewBytesStreamStrict(manifestRemotePath, ManifestCompression.CONTENT_TYPE_ZSTD) { out ->
                 compressedManifestFile.inputStream().use { it.copyTo(out) }
             }
@@ -690,8 +743,8 @@ class SnapshotCommitCoordinator(
         obj: FileSnapshotChainUtil.SnapshotObject,
         upload: UploadObject,
         onProgress: (String) -> Unit,
-    ) {
-        uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = null, onProgress = onProgress)
+    ): FileSnapshotChainUtil.SnapshotObject {
+        return uploadObjectWithResume(obj, upload, existingEntries = null, resumeGrant = null, onProgress = onProgress)
     }
 
     internal fun uploadObjectWithResume(
@@ -700,7 +753,7 @@ class SnapshotCommitCoordinator(
         existingEntries: List<SnapshotRemoteStore.RemoteEntry>?,
         resumeGrant: ResumeGrant?,
         onProgress: (String) -> Unit,
-    ) {
+    ): FileSnapshotChainUtil.SnapshotObject {
         if (upload.`object` != obj) {
             throw SnapshotStoreException("Upload objectId mismatch: ${upload.`object`.objectId} vs ${obj.objectId}")
         }
@@ -752,21 +805,33 @@ class SnapshotCommitCoordinator(
             remoteByName = emptyMap()
         }
 
-        val uploadOptions = SnapshotRemoteStore.UploadOptions(
-            skipInitialExistsCheck = true,
-            ownedUnreferencedTarget = true,
-            onStatus = onProgress,
-        )
+        val resplitConfig = resumeGrant?.adaptiveResplit
+        val resplitHandler = resumeGrant?.onAdaptiveResplit
+        var currentObj = obj
+        var currentPartFiles = upload.partFiles
+        val activeParts = obj.parts.toMutableList()
+        val partDepths = mutableMapOf<String, Int>()
+        val partOrigins = mutableMapOf<String, String>()
+        activeParts.forEach { part ->
+            partDepths[part.name] = 0
+            partOrigins[part.name] = part.name
+        }
+        val distinctStalledOrigins = linkedSetOf<String>()
+        var sessionLearnedMaxPartBytes: Long? = null
+
         var uploadedThisRun = 0
-        obj.parts.forEachIndexed { index, part ->
+        var index = 0
+        while (index < activeParts.size) {
+            val part = activeParts[index]
             val remoteEntry = remoteByName[part.name]
             if (remoteEntry != null) {
                 val confirmed = resumeGrant != null &&
                     part.name in resumeGrant.uploadedParts &&
                     remoteEntry.size == part.size
                 if (confirmed) {
-                    onProgress("Resume: skipping uploaded ${obj.objectId} ${index + 1}/${obj.parts.size}: ${part.name} (${part.size} bytes)")
-                    return@forEachIndexed
+                    onProgress("Resume: skipping uploaded ${currentObj.objectId} ${index + 1}/${activeParts.size}: ${part.name} (${part.size} bytes)")
+                    index++
+                    continue
                 }
                 // 匹配本地 checkpoint 归属证明的残卷或未确认边界卷：定向删除并确认不存在后重传
                 onProgress(
@@ -776,28 +841,136 @@ class SnapshotCommitCoordinator(
                 val partRemotePath = "$dir/${part.name}"
                 deleteOwnedAndConfirmAbsent(partRemotePath, "partial remote part")
             }
+
+            val depth = partDepths[part.name] ?: 0
+            val learnedCap = sessionLearnedMaxPartBytes
+            if (learnedCap != null &&
+                resplitConfig != null &&
+                resplitHandler != null &&
+                depth < resplitConfig.maxResplitDepth &&
+                part.size > learnedCap &&
+                part.size > resplitConfig.minSubPartBytes
+            ) {
+                val proactiveTarget = learnedCap.coerceAtLeast(resplitConfig.minSubPartBytes)
+                onProgress(
+                    "Adaptive proactive re-split for ${part.name} (size=${part.size} > learnedCeiling=$proactiveTarget): " +
+                        "splitting before upload to avoid repeated stalls"
+                )
+                val outcome = runCatching { resplitHandler(part.name, proactiveTarget) }
+                if (outcome.isSuccess) {
+                    val applied = outcome.getOrThrow()
+                    val origin = partOrigins[part.name] ?: part.name
+                    currentObj = applied.updatedObject
+                    currentPartFiles = applied.updatedPartFiles
+                    activeParts.removeAt(index)
+                    activeParts.addAll(index, applied.subParts)
+                    applied.subParts.forEach { sub ->
+                        partDepths[sub.name] = depth + 1
+                        partOrigins[sub.name] = origin
+                    }
+                    onProgress(
+                        "Adaptive proactive re-split ready for ${part.name}: " +
+                            "${applied.subParts.size} sub-parts (${applied.subParts.joinToString(",") { "${it.name}:${it.size}" }})"
+                    )
+                    continue
+                } else {
+                    onProgress(
+                        "Adaptive proactive re-split skipped for ${part.name}: ${outcome.exceptionOrNull()?.message}; trying original part"
+                    )
+                }
+            }
+
+            val canAdaptiveResplit = resplitConfig != null &&
+                resplitHandler != null &&
+                depth < resplitConfig.maxResplitDepth &&
+                part.size > resplitConfig.minSubPartBytes
+            val uploadOptions = SnapshotRemoteStore.UploadOptions(
+                skipInitialExistsCheck = true,
+                ownedUnreferencedTarget = true,
+                onStatus = onProgress,
+                abortOnRepeatedSameOffsetStall = canAdaptiveResplit,
+                minMidStreamStallBytes = resplitConfig?.minMidStreamStallBytes
+                    ?: SnapshotRemoteStore.UploadOptions.DEFAULT_MIN_MID_STREAM_STALL_BYTES,
+                repeatedStallAbortThreshold = resplitConfig?.repeatedStallAbortThreshold
+                    ?: SnapshotRemoteStore.UploadOptions.DEFAULT_REPEATED_STALL_ABORT_THRESHOLD,
+            )
+
             store.awaitInterPartPacing(uploadedThisRun, onProgress)
-            onProgress("Uploading ${obj.objectId} ${index + 1}/${obj.parts.size}: ${part.name}")
-            store.uploadNewFileStrict(upload.partFiles.getValue(part.name), dir, uploadOptions)
-            uploadedThisRun++
-            resumeGrant?.onPartUploaded?.invoke(part.name)
+            onProgress("Uploading ${currentObj.objectId} ${index + 1}/${activeParts.size}: ${part.name}")
+            try {
+                store.uploadNewFileStrict(currentPartFiles.getValue(part.name), dir, uploadOptions)
+                uploadedThisRun++
+                resumeGrant?.onPartUploaded?.invoke(part.name)
+                index++
+            } catch (stall: UploadRepeatedStallException) {
+                if (!canAdaptiveResplit || resplitConfig == null || resplitHandler == null) {
+                    throw stall
+                }
+                val targetSubPartBytes = computeAdaptiveSubPartSize(
+                    partSize = part.size,
+                    stalledAtBytes = stall.stalledAtBytes,
+                    config = resplitConfig,
+                ) ?: throw stall
+
+                val partRemotePath = "$dir/${part.name}"
+                if (store.existsStrict(partRemotePath)) {
+                    deleteOwnedAndConfirmAbsent(partRemotePath, "stalled remote part before adaptive re-split")
+                }
+
+                onProgress(
+                    "Adaptive re-split triggered for ${part.name} (size=${part.size}, stalledAt=${stall.stalledAtBytes}, " +
+                        "repeats=${stall.repeatCount}): splitting into <=$targetSubPartBytes-byte sub-parts"
+                )
+                val applied = try {
+                    resplitHandler(part.name, targetSubPartBytes)
+                } catch (resplitError: Throwable) {
+                    onProgress("Adaptive re-split failed for ${part.name}: ${resplitError.message}; preserving checkpoint")
+                    stall.addSuppressed(resplitError)
+                    throw stall
+                }
+                val origin = partOrigins[part.name] ?: part.name
+                distinctStalledOrigins.add(origin)
+                if (distinctStalledOrigins.size >= resplitConfig.sessionLearnThreshold) {
+                    sessionLearnedMaxPartBytes = minOf(
+                        sessionLearnedMaxPartBytes ?: Long.MAX_VALUE,
+                        targetSubPartBytes,
+                    )
+                    onProgress(
+                        "Adaptive session ceiling learned after ${distinctStalledOrigins.size} stalled parts: " +
+                            "maxPartBytes=$sessionLearnedMaxPartBytes"
+                    )
+                }
+                currentObj = applied.updatedObject
+                currentPartFiles = applied.updatedPartFiles
+                activeParts.removeAt(index)
+                activeParts.addAll(index, applied.subParts)
+                applied.subParts.forEach { sub ->
+                    partDepths[sub.name] = depth + 1
+                    partOrigins[sub.name] = origin
+                }
+                onProgress(
+                    "Adaptive re-split complete for ${part.name}: " +
+                        "${applied.subParts.size} sub-parts (${applied.subParts.joinToString(",") { "${it.name}:${it.size}" }})"
+                )
+            }
         }
 
         val sidecarPath = "$dir/$sidecarName"
         val expectedSidecarSize = upload.md5Text.toByteArray(Charsets.UTF_8).size.toLong()
         val remoteSidecar = remoteByName[sidecarName]
         if (remoteSidecar != null && remoteSidecar.size == expectedSidecarSize && resumeGrant?.md5Uploaded == true) {
-            onProgress("Resume: skipping uploaded md5 sidecar for ${obj.objectId}")
+            onProgress("Resume: skipping uploaded md5 sidecar for ${currentObj.objectId}")
         } else {
             if (remoteSidecar != null) {
                 deleteOwnedAndConfirmAbsent(sidecarPath, "partial md5 sidecar")
             }
-            onProgress("Uploading ${obj.objectId} md5 sidecar")
+            onProgress("Uploading ${currentObj.objectId} md5 sidecar")
             store.writeNewTextStrict(sidecarPath, upload.md5Text)
             resumeGrant?.onMd5Uploaded?.invoke()
         }
 
         // commit 在写清单之前统一核对分卷集合和大小。
+        return currentObj
     }
 
     private fun deleteOwnedAndConfirmAbsent(remotePath: String, label: String) {
@@ -815,6 +988,35 @@ class SnapshotCommitCoordinator(
     companion object {
         internal val SNAPSHOT_STORE_LOCK = Any()
         private val rootLocks = ConcurrentHashMap<String, Any>()
+
+        /**
+         * 根据原分卷大小 [partSize] 与实测同位停滞点 [stalledAtBytes] 计算自适应子卷目标大小：
+         * - 留出 25% 安全余量（`stalledAtBytes * 3 / 4`），向下对齐到 [AdaptiveResplitConfig.alignBytes]；
+         * - 限制在 `[minSubPartBytes, min(maxSubPartBytes, partSize / 2)]` 内；
+         * - 均匀切分避免尾部碎片，确保所有子卷明显低于实测停滞天花板（例如 1GiB 在 498.5MiB 停滞 → 3×~341MiB）。
+         */
+        fun computeAdaptiveSubPartSize(
+            partSize: Long,
+            stalledAtBytes: Long,
+            config: AdaptiveResplitConfig = AdaptiveResplitConfig(),
+        ): Long? {
+            if (partSize <= config.minSubPartBytes || partSize <= 1L) return null
+            val upperCap = minOf(config.maxSubPartBytes, partSize / 2L)
+            if (upperCap <= 0L) return null
+            val effectiveMin = minOf(config.minSubPartBytes, upperCap)
+            val rawSafe = if (stalledAtBytes > 0L) (stalledAtBytes * 3L) / 4L else upperCap
+            val aligned = if (config.alignBytes > 1L && rawSafe >= config.alignBytes) {
+                (rawSafe / config.alignBytes) * config.alignBytes
+            } else {
+                rawSafe
+            }
+            val ceiling = aligned.coerceIn(effectiveMin, upperCap)
+            val subCount = ((partSize + ceiling - 1L) / ceiling)
+                .toInt()
+                .coerceIn(2, config.maxSubPartsPerSplit.coerceAtLeast(2))
+            val evenSize = (partSize + subCount - 1L) / subCount
+            return evenSize.takeIf { it < partSize }
+        }
 
         /** 按包根目录细化 head 发布临界区锁，避免长耗时对象上传阻塞其他包或维护操作。 */
         internal fun lockFor(baseDir: String): Any = rootLocks.computeIfAbsent(baseDir.trimEnd('/')) { Any() }

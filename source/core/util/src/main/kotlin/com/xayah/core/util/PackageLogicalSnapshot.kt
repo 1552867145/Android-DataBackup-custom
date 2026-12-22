@@ -6,6 +6,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
+import com.google.gson.JsonParser
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import java.io.Reader
@@ -218,6 +219,51 @@ object PackageLogicalSnapshot {
         val json = gson.newJsonWriter(writer)
         gson.toJson(manifest.canonical(), Manifest::class.java, json)
         json.flush()
+    }
+
+    /**
+     * O(1) 内存流式重写 v2 logical representation 清单中的指定 [Chain.SnapshotObject]，
+     * 仅替换 `objects` 数组中 `objectId` 匹配项，其余字段（含海量 `entries`/`sources`）逐 token 透传。
+     */
+    fun rewriteManifestObjectStreaming(
+        reader: Reader,
+        writer: Writer,
+        updated: Chain.SnapshotObject,
+    ): Boolean {
+        val input = JsonReader(reader).apply { isLenient = false }
+        val output = gson.newJsonWriter(writer)
+        var replaced = false
+        input.beginObject()
+        output.beginObject()
+        while (input.hasNext()) {
+            val fieldName = input.nextName()
+            output.name(fieldName)
+            if (fieldName == "objects") {
+                input.beginArray()
+                output.beginArray()
+                while (input.hasNext()) {
+                    val elem = JsonParser.parseReader(input).asJsonObject
+                    val existing = obj(elem)
+                    if (existing.objectId == updated.objectId) {
+                        gson.toJson(updated, Chain.SnapshotObject::class.java, output)
+                        replaced = true
+                    } else {
+                        gson.toJson(existing, Chain.SnapshotObject::class.java, output)
+                    }
+                }
+                input.endArray()
+                output.endArray()
+            } else {
+                Chain.copyJsonValue(input, output)
+            }
+        }
+        input.endObject()
+        output.endObject()
+        if (input.peek() != JsonToken.END_DOCUMENT) {
+            throw IllegalArgumentException("Trailing JSON token in logical manifest")
+        }
+        output.flush()
+        return replaced
     }
     /** Count UTF-8 bytes without allocating another full JSON string/byte array for a layout check. */
     fun serializedManifestSize(manifest: Manifest): Long {

@@ -1,11 +1,25 @@
 package com.xayah.core.util
 
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.StringWriter
 import java.io.Writer
 import java.nio.file.Files
+
+/**
+ * 单卷写入阶段连续在近似相同的字节偏移处停滞超时时抛出，
+ * 提示上层跳过无意义的同尺寸死循环，执行自适应单卷重切或保留断点。
+ */
+class UploadRepeatedStallException(
+    val remotePath: String,
+    val stalledAtBytes: Long,
+    val expectedBytes: Long,
+    val repeatCount: Int,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
 
 /**
  * 文件级增量快照的严格远端存储抽象。
@@ -81,19 +95,31 @@ interface SnapshotRemoteStore {
     }
 
     /**
-     * 严格不可变对象上传选项（M2 批量预检 + P2 归属证明定向删残卷）。
+     * 严格不可变对象上传选项（M2 批量预检 + P2 归属证明定向删残卷 + 同位重复停滞快速中止）。
      *
      * @param skipInitialExistsCheck 调用方已通过目录批量列表确认目标不存在，首次尝试（attempt == 0）
      *   跳过逐卷 PROPFIND existsStrict，依赖 `If-None-Match: *` 防覆盖；重试（attempt > 0）时再探测远端。
      * @param ownedUnreferencedTarget 调用方已证明目标属于本次独占且未提交的对象目录且此前不存在，
      *   允许在本次上传中途失败留下 0 字节/截断残卷时定向删除该残卷并重试；对非本次创建的对象恒为 false。
      * @param onStatus 上传过程中退避重试、残卷清理、流控等待的状态回调。
+     * @param abortOnRepeatedSameOffsetStall 当单卷在写入阶段连续于近似相同中段字节位停滞达到
+     *   [repeatedStallAbortThreshold] 次时，提前抛出 [UploadRepeatedStallException] 交由上层自适应重切。
+     * @param minMidStreamStallBytes 触发同位重复停滞判定的最小已写字节门槛（避免 0 字节纯断网误触发）。
+     * @param repeatedStallAbortThreshold 连续同位停滞达到该次数即中止单卷死循环（默认 2 次）。
      */
     data class UploadOptions(
         val skipInitialExistsCheck: Boolean = false,
         val ownedUnreferencedTarget: Boolean = false,
         val onStatus: (String) -> Unit = {},
-    )
+        val abortOnRepeatedSameOffsetStall: Boolean = false,
+        val minMidStreamStallBytes: Long = DEFAULT_MIN_MID_STREAM_STALL_BYTES,
+        val repeatedStallAbortThreshold: Int = DEFAULT_REPEATED_STALL_ABORT_THRESHOLD,
+    ) {
+        companion object {
+            const val DEFAULT_MIN_MID_STREAM_STALL_BYTES: Long = 32L * 1024L * 1024L
+            const val DEFAULT_REPEATED_STALL_ABORT_THRESHOLD: Int = 2
+        }
+    }
 
     /** 将本地文件上传到 remoteDir（远端文件名取 localFile.name）；目标已存在时必须失败。 */
     fun uploadNewFileStrict(localFile: File, remoteDir: String, onUploading: (Long, Long) -> Unit = { _, _ -> })
