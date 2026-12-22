@@ -116,28 +116,34 @@ class CountingFileRequestBody(
                     }
                     currentStage = STAGE_READ
                     val readStart = clockNs()
-                    val n = input.read(buffer)
-                    val afterRead = clockNs()
-                    readNsCounter.addAndGet((afterRead - readStart).coerceAtLeast(0L))
+                    val n = try {
+                        input.read(buffer)
+                    } finally {
+                        readNsCounter.addAndGet((clockNs() - readStart).coerceAtLeast(0L))
+                    }
                     if (n < 0) break
                     if (n == 0) continue
                     val limiter = rateLimiter
-                    val writeStart = if (limiter != null) {
+                    if (limiter != null) {
                         currentStage = STAGE_THROTTLE
-                        limiter.invoke(n)
-                        val afterThrottle = clockNs()
-                        throttleNsCounter.addAndGet((afterThrottle - afterRead).coerceAtLeast(0L))
-                        afterThrottle
-                    } else {
-                        afterRead
+                        val throttleStart = clockNs()
+                        try {
+                            limiter.invoke(n)
+                        } finally {
+                            throttleNsCounter.addAndGet((clockNs() - throttleStart).coerceAtLeast(0L))
+                        }
                     }
                     if (Thread.currentThread().isInterrupted || isCancelled()) {
                         throw InterruptedIOException("Upload cancelled while writing request body")
                     }
                     currentStage = STAGE_SINK_WRITE
-                    sink.write(buffer, 0, n)
+                    val writeStart = clockNs()
+                    try {
+                        sink.write(buffer, 0, n)
+                    } finally {
+                        socketWriteNsCounter.addAndGet((clockNs() - writeStart).coerceAtLeast(0L))
+                    }
                     val afterWrite = clockNs()
-                    socketWriteNsCounter.addAndGet((afterWrite - writeStart).coerceAtLeast(0L))
                     written += n
                     writtenCounter.set(written)
                     lastProgressNsCounter.set(afterWrite)
@@ -147,9 +153,11 @@ class CountingFileRequestBody(
             // 将 Okio RealBufferedSink 尾部残留缓冲（最多 8191B）在看门狗仍活跃时刷出到底层 socket
             currentStage = STAGE_FLUSH
             val flushStart = clockNs()
-            sink.flush()
-            val afterFlush = clockNs()
-            socketWriteNsCounter.addAndGet((afterFlush - flushStart).coerceAtLeast(0L))
+            try {
+                sink.flush()
+            } finally {
+                socketWriteNsCounter.addAndGet((clockNs() - flushStart).coerceAtLeast(0L))
+            }
             currentStage = STAGE_DONE
             writeCompleted = true
         } finally {

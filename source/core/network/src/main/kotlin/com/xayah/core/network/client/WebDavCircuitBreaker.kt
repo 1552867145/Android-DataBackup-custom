@@ -47,6 +47,7 @@ class WebDavCircuitBreaker(
     private var consecutiveSignals: Int = 0
     private var cooldownCyclesCompleted: Int = 0
     private var openUntilMs: Long = 0L
+    private var openGeneration: Long = 0L
     private var probeInFlight: Boolean = false
 
     fun snapshot(): Snapshot = synchronized(lock) {
@@ -82,6 +83,7 @@ class WebDavCircuitBreaker(
 
     private fun openLocked() {
         state = State.OPEN
+        openGeneration++
         val idx = cooldownCyclesCompleted.coerceAtMost((cooldownScheduleMs.size - 1).coerceAtLeast(0))
         val cooldownMs = cooldownScheduleMs.getOrElse(idx) { DEFAULT_COOLDOWN_SCHEDULE_MS.last() }
         openUntilMs = clockMs() + cooldownMs
@@ -97,7 +99,7 @@ class WebDavCircuitBreaker(
         onStatus: (String) -> Unit = {},
     ) {
         while (true) {
-            val waitAndCycle: Pair<Long, Int>? = synchronized(lock) {
+            val waitState: Triple<Long, Int, Long>? = synchronized(lock) {
                 while (probeInFlight) {
                     try {
                         lock.wait()
@@ -113,10 +115,10 @@ class WebDavCircuitBreaker(
                     )
                 }
                 val remaining = (openUntilMs - clockMs()).coerceAtLeast(0L)
-                remaining to (cooldownCyclesCompleted + 1)
+                Triple(remaining, cooldownCyclesCompleted + 1, openGeneration)
             }
-            if (waitAndCycle == null) return
-            val (waitMs, cycleNumber) = waitAndCycle
+            if (waitState == null) return
+            val (waitMs, cycleNumber, observedGeneration) = waitState
             if (waitMs > 0L) {
                 onStatus(
                     "Circuit breaker OPEN: cooling down ${waitMs / 1000L}s before probe " +
@@ -139,7 +141,7 @@ class WebDavCircuitBreaker(
                         "Upload paused by circuit breaker after $cooldownCyclesCompleted cooldown cycle(s); checkpoint preserved for resume"
                     )
                 }
-                if (cooldownCyclesCompleted + 1 != cycleNumber) {
+                if (openGeneration != observedGeneration || cooldownCyclesCompleted + 1 != cycleNumber) {
                     false
                 } else {
                     state = State.HALF_OPEN

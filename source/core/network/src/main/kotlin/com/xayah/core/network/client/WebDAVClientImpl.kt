@@ -1354,6 +1354,7 @@ class WebDAVClientImpl internal constructor(
         val ownershipConfirmed = options.ownedUnreferencedTarget
         var attempt = 0
         var repairedMissingParent = false
+        var priorAttemptEligibleForLostResponse = false
         var lastWriteStallBytes = -1L
         var sameOffsetStallCount = 0
 
@@ -1514,8 +1515,53 @@ class WebDAVClientImpl internal constructor(
                         log { msg }
                         options.onStatus(msg)
                         mkdirsStrict(dir)
+                        priorAttemptEligibleForLostResponse = false
                         continue
                     }
+                }
+
+                // 异步落盘网关自愈：attempt > 0 且拥有独占归属时命中 HTTP 412，说明前次重试在退避期间延迟落盘或留下己方残卷
+                if (e is WebDavHttpException && e.statusCode == 412 && attempt > 0 && ownershipConfirmed) {
+                    val delayedSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                    if (delayedSize == expectedSize && priorAttemptEligibleForLostResponse) {
+                        val reconfirmed = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                        if (reconfirmed == expectedSize) {
+                            val msg = "PUT accepted after delayed HTTP 412 lost response path=$remotePath " +
+                                "remoteSize=$reconfirmed attempt=$attempt$diag"
+                            log { msg }
+                            options.onStatus(msg)
+                            retryPolicy.recordSuccess()
+                            circuitBreaker.onSuccess()
+                            evictConnectionPools()
+                            uploadPacer.onPartSuccess(expectedSize, attemptElapsedMs.coerceAtLeast(1L))
+                            return
+                        }
+                        if (reconfirmed != null && reconfirmed != expectedSize) {
+                            deleteOwnedPartialAndConfirmAbsent(remotePath, reconfirmed, expectedSize, options.onStatus)
+                        }
+                    } else if (delayedSize != null) {
+                        deleteOwnedPartialAndConfirmAbsent(remotePath, delayedSize, expectedSize, options.onStatus)
+                    }
+                    val decision412 = retryPolicy.evaluateRetry(
+                        java.io.EOFException("HTTP 412 from delayed prior attempt materialization"),
+                        attempt,
+                    )
+                    if (!decision412.shouldRetry) {
+                        log {
+                            "PUT delayed-412 retries exhausted path=$remotePath attempt=$attempt " +
+                                "delayedSize=$delayedSize written=$written/$expectedSize$diag"
+                        }
+                        throw e
+                    }
+                    priorAttemptEligibleForLostResponse = false
+                    evictConnectionPools()
+                    val msg = "PUT delayed-412 self-heal retry path=$remotePath attempt=${attempt + 1}/${decision412.maxRetries} " +
+                        "delayedSize=$delayedSize backoffMs=${decision412.delayMs}$diag"
+                    log { msg }
+                    options.onStatus(msg)
+                    retryPolicy.sleep(decision412.delayMs)
+                    attempt++
+                    continue
                 }
 
                 // 2xx 假成功截断（远端大小不符或文件消失）
@@ -1534,6 +1580,7 @@ class WebDAVClientImpl internal constructor(
                         deleteOwnedPartialAndConfirmAbsent(remotePath, e.actualSize, expectedSize, options.onStatus)
                     }
                     if (!decision.shouldRetry) throw e
+                    priorAttemptEligibleForLostResponse = false
                     uploadPacer.onTransientFailureSignal()
                     evictConnectionPools()
                     val msg = "PUT 2xx-truncated retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
@@ -1639,16 +1686,26 @@ class WebDAVClientImpl internal constructor(
                 }
 
                 if (shouldAbortRepeatedStall) {
-                    // 清理己方残卷（若存在）后立即抛出同位停滞异常，交给上层自适应重切单卷
-                    val remoteSize = runCatching {
+                    // 清理己方残卷（若存在）后立即抛出同位停滞异常，交给上层自适应重切单卷；
+                    // 显式透传线程中断，并在探测失败时记录真实 probe_error 而非伪装为 absent。
+                    var probeError: Throwable? = null
+                    val remoteSize: Long? = try {
                         remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
-                    }.getOrNull()
+                    } catch (err: java.io.InterruptedIOException) {
+                        if (Thread.currentThread().isInterrupted) throw err
+                        probeError = err
+                        null
+                    } catch (err: IOException) {
+                        probeError = err
+                        null
+                    }
                     val probeLabel = when {
+                        probeError != null -> "probe_error(${formatErrorSummary(probeError)})"
                         remoteSize == null -> "absent"
                         remoteSize == expectedSize -> "full($remoteSize)"
                         else -> "partial($remoteSize)"
                     }
-                    if (remoteSize != null && remoteSize != expectedSize && ownershipConfirmed) {
+                    if (probeError == null && remoteSize != null && remoteSize != expectedSize && ownershipConfirmed) {
                         deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
                     }
                     val abortMsg = "PUT repeated same-offset stall abort path=$remotePath attempt=${attempt + 1} " +
@@ -1709,6 +1766,7 @@ class WebDAVClientImpl internal constructor(
                     }
 
                     val remoteSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                    priorAttemptEligibleForLostResponse = false
                     when {
                         remoteSize == null -> {
                             attempt++
@@ -1780,6 +1838,8 @@ class WebDAVClientImpl internal constructor(
                                 " nextRateLimitBps=${uploadPacer.currentRateLimitBytesPerSec()}$diag"
                             log { msg }
                             options.onStatus(msg)
+                            priorAttemptEligibleForLostResponse =
+                                writeCompletedNormally.get() && written >= expectedSize && e !is WebDavHttpException
                             if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
                             attempt++
                             continue
@@ -1823,25 +1883,29 @@ class WebDAVClientImpl internal constructor(
                                     "backoffMs=${if (circuitTripped) 0L else decision.delayMs} probeResult=$reconfirmLabel$diag"
                                 log { msg }
                                 options.onStatus(msg)
+                                priorAttemptEligibleForLostResponse = false
                                 if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
                                 attempt++
                                 continue
                             }
-                            // 若收到显式 5xx 但远端落了同尺寸文件且我们拥有独占归属，保守删掉重传避免半坏内容
-                            if (e is WebDavHttpException && ownershipConfirmed) {
+                            // 若收到显式 5xx 或 flush/写完成未确认（如 sink.flush 失败/晚到看门狗竞态）而远端落了同尺寸文件且拥有独占归属，
+                            // 保守删掉重传避免遗留未校验文件并保留重试预算。
+                            if (ownershipConfirmed) {
+                                val reasonTag = if (e is WebDavHttpException) "server-error" else "unconfirmed-write"
                                 deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
                                 if (!decision.shouldRetry) {
                                     log {
-                                        "PUT server-error retries exhausted after full-size cleanup path=$remotePath attempt=$attempt " +
+                                        "PUT $reasonTag retries exhausted after full-size cleanup path=$remotePath attempt=$attempt " +
                                             "code=${decision.statusCode} written=$written/$expectedSize probeResult=cleaned_full$diag"
                                     }
                                     throw e
                                 }
-                                val msg = "PUT server-error full-size cleanup retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
+                                val msg = "PUT $reasonTag full-size cleanup retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
                                     "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
                                     "backoffMs=${if (circuitTripped) 0L else decision.delayMs} probeResult=cleaned_full$diag"
                                 log { msg }
                                 options.onStatus(msg)
+                                priorAttemptEligibleForLostResponse = false
                                 if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
                                 attempt++
                                 continue
@@ -1866,6 +1930,7 @@ class WebDAVClientImpl internal constructor(
                                 }
                                 throw e
                             }
+                            priorAttemptEligibleForLostResponse = false
                             val msg = "PUT partial-cleaned retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
                                 "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
                                 "backoffMs=${if (circuitTripped) 0L else decision.delayMs} probeResult=deleted_$probeLabel$diag"

@@ -61,11 +61,12 @@ class UploadStallWatchdog(
     val tripReason: String?
         get() = reasonRef.get()
 
-    /** 计算当前生效的低速阈值：若主动限速已启用，阈值不高于限速值的 1/4（最低 4 KiB/s），避免误杀。 */
+    /** 计算当前生效的低速阈值：若主动限速已启用，阈值不高于限速值的 1/4（最低 4 KiB/s，且不超过限速值一半），避免误杀。 */
     fun effectiveMinBytesPerSec(): Long {
         val activeLimit = activeRateLimitProvider()
         return if (activeLimit > 0L) {
-            minOf(minBytesPerSec, (activeLimit / 4L).coerceAtLeast(ABSOLUTE_FLOOR_BYTES_PER_SEC))
+            val safeFloor = minOf(ABSOLUTE_FLOOR_BYTES_PER_SEC, (activeLimit / 2L).coerceAtLeast(1L))
+            minOf(minBytesPerSec, (activeLimit / 4L).coerceAtLeast(safeFloor))
         } else {
             minBytesPerSec
         }

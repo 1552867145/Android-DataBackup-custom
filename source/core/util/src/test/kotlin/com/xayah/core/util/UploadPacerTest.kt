@@ -178,4 +178,21 @@ class UploadPacerTest {
         pacer.acquireRateTokens(1000)
         assertEquals("Sub-0.5ms deficit should wake once with ceil(ms)", listOf(1L), sleeps)
     }
+
+    @Test
+    fun interruptibleSleepUsesMonotonicDeadlineAgainstSliceOvershoot() {
+        var nowNs = 10_000_000_000L
+        val requestedSlices = mutableListOf<Long>()
+        // Simulate Android Doze timer slack where each 250ms sleep actually takes 350ms
+        UploadPacer.interruptibleSleepInternal(
+            durationMs = 1_000L,
+            nanoClock = { nowNs },
+            rawSleep = { sliceMs ->
+                requestedSlices += sliceMs
+                nowNs += (sliceMs + 100L) * 1_000_000L
+            },
+        )
+        // Expected slices: 250 (elapsed 350), 250 (elapsed 700), 250 (elapsed 1050 >= 1000 -> done in 3 slices, not 4!)
+        assertEquals(listOf(250L, 250L, 250L), requestedSlices)
+    }
 }

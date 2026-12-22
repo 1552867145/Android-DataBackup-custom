@@ -242,20 +242,36 @@ class UploadPacer(
         private const val SLEEP_SLICE_MS: Long = 250L
 
         fun interruptibleSleep(durationMs: Long) {
+            interruptibleSleepInternal(durationMs, System::nanoTime, Thread::sleep)
+        }
+
+        internal fun interruptibleSleepInternal(
+            durationMs: Long,
+            nanoClock: () -> Long,
+            rawSleep: (Long) -> Unit,
+        ) {
             if (durationMs <= 0L) return
-            var remaining = durationMs
-            while (remaining > 0L) {
+            val durationNs = if (durationMs > Long.MAX_VALUE / 1_000_000L) {
+                Long.MAX_VALUE
+            } else {
+                durationMs * 1_000_000L
+            }
+            val startNs = nanoClock()
+            while (true) {
                 if (Thread.currentThread().isInterrupted) {
                     throw InterruptedIOException("Sleep interrupted")
                 }
-                val slice = minOf(remaining, SLEEP_SLICE_MS)
+                val elapsedNs = (nanoClock() - startNs).coerceAtLeast(0L)
+                val remainingNs = durationNs - elapsedNs
+                if (remainingNs <= 0L) return
+                val remainingMs = ((remainingNs + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+                val slice = minOf(remainingMs, SLEEP_SLICE_MS)
                 try {
-                    Thread.sleep(slice)
+                    rawSleep(slice)
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw InterruptedIOException("Sleep interrupted").apply { initCause(e) }
                 }
-                remaining -= slice
             }
         }
     }

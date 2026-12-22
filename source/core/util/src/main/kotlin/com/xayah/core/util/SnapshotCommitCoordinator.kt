@@ -934,9 +934,21 @@ class SnapshotCommitCoordinator(
                     "Adaptive proactive re-split for ${part.name} (size=${part.size} > learnedCeiling=$proactiveTarget): " +
                         "splitting before upload to avoid repeated stalls"
                 )
-                val outcome = runCatching { resplitHandler(part.name, proactiveTarget) }
-                if (outcome.isSuccess) {
-                    val applied = outcome.getOrThrow()
+                val applied = try {
+                    resplitHandler(part.name, proactiveTarget)
+                } catch (e: java.util.concurrent.CancellationException) {
+                    throw e
+                } catch (e: InterruptedIOException) {
+                    throw e
+                } catch (e: Error) {
+                    throw e
+                } catch (resplitError: Throwable) {
+                    onProgress(
+                        "Adaptive proactive re-split skipped for ${part.name}: ${resplitError.message}; trying original part"
+                    )
+                    null
+                }
+                if (applied != null) {
                     val origin = partOrigins[part.name] ?: part.name
                     val baseOffset = partOriginOffsets[part.name] ?: 0L
                     proactivelyResplitOrigins.add(origin)
@@ -957,10 +969,6 @@ class SnapshotCommitCoordinator(
                             "${applied.subParts.size} sub-parts (${applied.subParts.joinToString(",") { "${it.name}:${it.size}" }})"
                     )
                     continue
-                } else {
-                    onProgress(
-                        "Adaptive proactive re-split skipped for ${part.name}: ${outcome.exceptionOrNull()?.message}; trying original part"
-                    )
                 }
             }
 
@@ -1077,6 +1085,12 @@ class SnapshotCommitCoordinator(
                 )
                 val applied = try {
                     activeResplitHandler(part.name, targetSubPartBytes)
+                } catch (e: java.util.concurrent.CancellationException) {
+                    throw e
+                } catch (e: InterruptedIOException) {
+                    throw e
+                } catch (e: Error) {
+                    throw e
                 } catch (resplitError: Throwable) {
                     onProgress("Adaptive re-split failed for ${part.name}: ${resplitError.message}; preserving checkpoint")
                     stall.addSuppressed(resplitError)

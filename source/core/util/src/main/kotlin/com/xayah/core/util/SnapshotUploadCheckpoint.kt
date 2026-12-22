@@ -270,7 +270,7 @@ class SnapshotCheckpointStore(
         if ((record.remotePath as Any?) == null) return false
         if ((record.packageName as Any?) == null || record.packageName.isBlank()) return false
         if ((record.dataType as Any?) == null || record.dataType.isBlank()) return false
-        if ((record.mode as Any?) == null || record.mode.isBlank()) return false
+        if (record.mode != MODE_V1 && record.mode != MODE_V2) return false
         if ((record.snapshotId as Any?) == null || record.snapshotId.isBlank()) return false
         if ((record.compressionType as Any?) == null || record.compressionType.isBlank()) return false
         if ((record.md5Text as Any?) == null) return false

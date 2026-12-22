@@ -510,4 +510,22 @@ class UploadStallWatchdogTest {
         assertEquals(1, tripCount.get())
         assertTrue(watchdog.isTripped)
     }
+
+    @Test
+    fun effectiveMinBytesPerSecNeverExceedsLowActiveRateLimit() {
+        var activeLimit = 1_536L * 1024L // default 1.5 MiB/s
+        val watchdog = UploadStallWatchdog(
+            minBytesPerSec = 32L * 1024L,
+            activeRateLimitProvider = { activeLimit },
+        )
+        assertEquals(32L * 1024L, watchdog.effectiveMinBytesPerSec())
+
+        activeLimit = 16L * 1024L // 16 KiB/s -> quarter is 4 KiB/s
+        assertEquals(4L * 1024L, watchdog.effectiveMinBytesPerSec())
+
+        activeLimit = 2L * 1024L // 2 KiB/s (< 4 KiB/s absolute floor) -> must stay <= activeLimit (1 KiB/s)
+        val lowFloor = watchdog.effectiveMinBytesPerSec()
+        assertEquals(1_024L, lowFloor)
+        assertTrue("Watchdog floor ($lowFloor) must never exceed active rate limit ($activeLimit)", lowFloor < activeLimit)
+    }
 }
