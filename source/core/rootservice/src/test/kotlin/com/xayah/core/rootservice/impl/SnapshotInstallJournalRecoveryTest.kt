@@ -534,4 +534,135 @@ class SnapshotInstallJournalRecoveryTest {
         assertEquals(listOf(unfinishedStage.path), deletedOnRetry)
         assertFalse(unfinishedStage.exists())
     }
+
+    @Test
+    fun recoverAndFinishFromJournalSucceedAfterAllReplacementMovesRolledBackBeforeRolledBackState() {
+        // 1. recoverPendingJournalsForTarget after crash between move rollback completion and ROLLED_BACK
+        val parent1 = temp.newFolder("parent-post-moves-recover")
+        val target1 = File(parent1, "com.example.postmoves").apply { mkdirs() }
+        val (exclude1, _, _) = createStage(parent1, ".databackup-exclude")
+        val (stage1, tree1, old1) = createStage(parent1, ".databackup-unfinished")
+
+        File(target1, "a.txt").writeText("old-a")
+        File(target1, "b.txt").writeText("old-b")
+        File(target1, "only-old.txt").writeText("keep-old")
+        File(tree1, "a.txt").writeText("new-a")
+        File(tree1, "b.txt").writeText("new-b")
+        File(tree1, "only-new.txt").writeText("drop-new")
+        val savedDirs1 = listOf(
+            SnapshotInstaller.DirectoryMetadata(target1.path, 4096L, 1700000300L, 0x1c0, 1000, 1000),
+        )
+        val journal1 = File(stage1, SnapshotInstaller.JOURNAL_FILE_NAME)
+        SnapshotInstaller.publish(
+            tree = tree1,
+            target = target1,
+            old = old1,
+            clean = true,
+            protectedNames = emptySet(),
+            isDirectory = { it.isDirectory },
+            journalFile = journal1,
+            previousDirectories = savedDirs1,
+        )
+
+        // First recovery attempt rolls back ALL moves (including replacements), then crashes in restoreDirectories
+        // before ROLLED_BACK is appended to the journal.
+        val deletedOnCrash = mutableListOf<String>()
+        val crash = runCatching {
+            SnapshotInstallJournalRecovery.recoverPendingJournalsForTarget(
+                target = target1,
+                excludeStage = exclude1,
+                isValidStage = { it.isDirectory && it.name.startsWith(".databackup-") },
+                exists = SnapshotInstaller::defaultExists,
+                rename = { from, to -> check(from.renameTo(to)) { "Rename failed: $from -> $to" } },
+                restoreDirectories = { _, _ -> error("simulated crash before ROLLED_BACK") },
+                deleteStage = { path ->
+                    deletedOnCrash.add(path)
+                    File(path).deleteRecursively()
+                },
+            )
+        }.exceptionOrNull()
+        assertTrue(crash is IllegalStateException)
+        assertTrue(deletedOnCrash.isEmpty())
+        assertTrue(stage1.exists())
+        assertEquals(SnapshotInstaller.JournalState.PUBLISHED, SnapshotInstaller.readJournalSummary(journal1).state)
+        assertEquals("old-a", File(target1, "a.txt").readText())
+        assertEquals("old-b", File(target1, "b.txt").readText())
+        assertEquals("new-a", File(tree1, "a.txt").readText())
+        assertEquals("new-b", File(tree1, "b.txt").readText())
+
+        // Retry recovers cleanly, restores directory metadata, marks ROLLED_BACK, and deletes the stage directory.
+        val restoredDirs1 = mutableListOf<Pair<String, SnapshotInstaller.DirectoryMetadata>>()
+        val deletedOnRetry = mutableListOf<String>()
+        SnapshotInstallJournalRecovery.recoverPendingJournalsForTarget(
+            target = target1,
+            excludeStage = exclude1,
+            isValidStage = { it.isDirectory && it.name.startsWith(".databackup-") },
+            exists = SnapshotInstaller::defaultExists,
+            rename = { from, to -> check(from.renameTo(to)) { "Rename failed: $from -> $to" } },
+            restoreDirectories = { stage, dirs -> dirs.forEach { restoredDirs1.add(stage to it) } },
+            deleteStage = { path ->
+                deletedOnRetry.add(path)
+                File(path).deleteRecursively()
+            },
+        )
+        assertEquals("old-a", File(target1, "a.txt").readText())
+        assertEquals("old-b", File(target1, "b.txt").readText())
+        assertEquals("keep-old", File(target1, "only-old.txt").readText())
+        assertFalse(File(target1, "only-new.txt").exists())
+        assertEquals(listOf(stage1.path to savedDirs1.first()), restoredDirs1)
+        assertEquals(listOf(stage1.path), deletedOnRetry)
+        assertFalse(stage1.exists())
+
+        // 2. finishFromJournal(commit = false) after crash between move rollback completion and ROLLED_BACK
+        val parent2 = temp.newFolder("parent-post-moves-finish")
+        val target2 = File(parent2, "com.example.postmovesfinish").apply { mkdirs() }
+        val (stage2, tree2, old2) = createStage(parent2, ".databackup-finish")
+        File(target2, "x.txt").writeText("old-x")
+        File(target2, "y.txt").writeText("old-y")
+        File(tree2, "x.txt").writeText("new-x")
+        File(tree2, "y.txt").writeText("new-y")
+        val savedDirs2 = listOf(
+            SnapshotInstaller.DirectoryMetadata(target2.path, 4096L, 1700000301L, 0x1c0, 1000, 1000),
+        )
+        val journal2 = File(stage2, SnapshotInstaller.JOURNAL_FILE_NAME)
+        SnapshotInstaller.publish(
+            tree = tree2,
+            target = target2,
+            old = old2,
+            clean = true,
+            protectedNames = emptySet(),
+            isDirectory = { it.isDirectory },
+            journalFile = journal2,
+            previousDirectories = savedDirs2,
+        )
+
+        val finishCrash = runCatching {
+            SnapshotInstallJournalRecovery.finishFromJournal(
+                stage = stage2.path,
+                commit = false,
+                exists = SnapshotInstaller::defaultExists,
+                rename = { from, to -> check(from.renameTo(to)) { "Rename failed: $from -> $to" } },
+                restoreDirectories = { error("simulated crash before ROLLED_BACK") },
+            )
+        }.exceptionOrNull()
+        assertTrue(finishCrash is IOException)
+        assertEquals(SnapshotInstaller.JournalState.PUBLISHED, SnapshotInstaller.readJournalSummary(journal2).state)
+
+        val restoredDirs2 = mutableListOf<SnapshotInstaller.DirectoryMetadata>()
+        assertTrue(
+            SnapshotInstallJournalRecovery.finishFromJournal(
+                stage = stage2.path,
+                commit = false,
+                exists = SnapshotInstaller::defaultExists,
+                rename = { from, to -> check(from.renameTo(to)) { "Rename failed: $from -> $to" } },
+                restoreDirectories = { restoredDirs2.addAll(it) },
+            )
+        )
+        assertEquals("old-x", File(target2, "x.txt").readText())
+        assertEquals("old-y", File(target2, "y.txt").readText())
+        assertEquals("new-x", File(tree2, "x.txt").readText())
+        assertEquals("new-y", File(tree2, "y.txt").readText())
+        assertEquals(savedDirs2, restoredDirs2)
+        assertEquals(SnapshotInstaller.JournalState.ROLLED_BACK, SnapshotInstaller.readJournalSummary(journal2).state)
+    }
 }

@@ -13,6 +13,7 @@ import java.io.OutputStreamWriter
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Path
 
 /** Publish a checked tree on the same filesystem, retaining Android's package directory inode. */
 object SnapshotInstaller {
@@ -222,10 +223,12 @@ object SnapshotInstaller {
                 }
                 rollbackMovesFromJournal(journalFile, old, exists, rename)
             } else if (undo.isNotEmpty()) {
+                val processor = ReverseMoveRollbackProcessor(old, exists, rename)
                 for (i in undo.lastIndex downTo 0) {
                     val (to, from) = undo[i]
-                    rollbackSingleMove(from.path, to.path, old, exists, rename)
+                    processor.onMoveReversed(MoveRecord(from.path, to.path))
                 }
+                processor.finish()
             }
             rolledBack = true
         }
@@ -522,6 +525,96 @@ object SnapshotInstaller {
 
     fun readJournal(journalFile: File): JournalSummary = readJournalSummary(journalFile)
 
+    private fun isChildOfDir(candidate: Path, normalizedDir: Path): Boolean =
+        candidate.startsWith(normalizedDir) && candidate != normalizedDir
+
+    private fun isReplacementPair(
+        evict: MoveRecord,
+        install: MoveRecord,
+        normalizedOld: Path,
+    ): Boolean {
+        val evictFrom = File(evict.from).toPath().normalize()
+        val installTo = File(install.to).toPath().normalize()
+        if (evictFrom != installTo) return false
+        val evictTo = File(evict.to).toPath().normalize()
+        if (!isChildOfDir(evictTo, normalizedOld)) return false
+        val installFrom = File(install.from).toPath().normalize()
+        return evictTo != installFrom && evictFrom != installFrom && evictTo != evictFrom
+    }
+
+    private fun rollbackReplacementPair(
+        evict: MoveRecord,
+        install: MoveRecord,
+        old: File,
+        exists: (File) -> Boolean,
+        rename: (File, File) -> Unit,
+    ) {
+        val staged = File(install.from)
+        val targetEntry = File(evict.from)
+        val evicted = File(evict.to)
+        val stagedExists = exists(staged)
+        val targetExists = exists(targetEntry)
+        val evictedExists = exists(evicted)
+        when {
+            stagedExists && targetExists && !evictedExists -> {
+                // Already completely rolled back (or crash happened before evict rename).
+            }
+            stagedExists && !targetExists && evictedExists -> {
+                // Install was already undone (or never ran); restore evicted original.
+                try {
+                    rename(evicted, targetEntry)
+                } catch (rollback: Throwable) {
+                    throw IllegalStateException("Rollback incomplete. Originals retained at $old", rollback)
+                }
+            }
+            !stagedExists && targetExists && evictedExists -> {
+                // Both evict and install ran; move replacement back to stage, then restore original.
+                try {
+                    rename(targetEntry, staged)
+                    rename(evicted, targetEntry)
+                } catch (rollback: Throwable) {
+                    throw IllegalStateException("Rollback incomplete. Originals retained at $old", rollback)
+                }
+            }
+            else -> {
+                throw IllegalStateException(
+                    "Rollback inconsistent for replacement pair: " +
+                        "staged=$staged(exists=$stagedExists), " +
+                        "target=$targetEntry(exists=$targetExists), " +
+                        "evicted=$evicted(exists=$evictedExists). Originals retained at $old"
+                )
+            }
+        }
+    }
+
+    private class ReverseMoveRollbackProcessor(
+        private val old: File,
+        private val exists: (File) -> Boolean,
+        private val rename: (File, File) -> Unit,
+    ) {
+        private val normalizedOld = old.toPath().normalize()
+        private var pendingMove: MoveRecord? = null
+
+        fun onMoveReversed(move: MoveRecord) {
+            val pending = pendingMove
+            if (pending == null) {
+                pendingMove = move
+            } else if (isReplacementPair(evict = move, install = pending, normalizedOld = normalizedOld)) {
+                rollbackReplacementPair(evict = move, install = pending, old = old, exists = exists, rename = rename)
+                pendingMove = null
+            } else {
+                rollbackSingleMove(pending.from, pending.to, old, exists, rename)
+                pendingMove = move
+            }
+        }
+
+        fun finish() {
+            val pending = pendingMove ?: return
+            pendingMove = null
+            rollbackSingleMove(pending.from, pending.to, old, exists, rename)
+        }
+    }
+
     private fun rollbackSingleMove(
         fromPath: String,
         toPath: String,
@@ -563,9 +656,11 @@ object SnapshotInstaller {
         exists: (File) -> Boolean = ::defaultExists,
         rename: (File, File) -> Unit = { from, to -> check(from.renameTo(to)) { "Rename failed: $from" } },
     ) {
-        for (move in moves.asReversed()) {
-            rollbackSingleMove(move.from, move.to, old, exists, rename)
+        val processor = ReverseMoveRollbackProcessor(old, exists, rename)
+        for (i in moves.lastIndex downTo 0) {
+            processor.onMoveReversed(moves[i])
         }
+        processor.finish()
     }
 
     internal fun rollbackMovesFromJournal(
@@ -575,6 +670,7 @@ object SnapshotInstaller {
         rename: (File, File) -> Unit = { from, to -> check(from.renameTo(to)) { "Rename failed: $from" } },
         reverseChunkSize: Int = DEFAULT_REVERSE_READ_CHUNK_SIZE,
     ) {
+        val processor = ReverseMoveRollbackProcessor(old, exists, rename)
         forEachLineReversed(journalFile, chunkSize = reverseChunkSize) { raw, isLastLineInFile ->
             val line = raw.trim()
             if (line.isEmpty()) return@forEachLineReversed
@@ -591,9 +687,10 @@ object SnapshotInstaller {
                     if (isLastLineInFile) return@forEachLineReversed
                     throw IllegalStateException("Corrupt MOVE record in $journalFile", e)
                 }
-                rollbackSingleMove(move.from, move.to, old, exists, rename)
+                processor.onMoveReversed(move)
             }
         }
+        processor.finish()
     }
 
     internal fun streamJournalDirectoryMetadata(

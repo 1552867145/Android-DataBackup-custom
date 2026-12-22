@@ -13,8 +13,8 @@ import java.nio.file.LinkOption
 class SnapshotInstallerTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private fun setupStageAndTarget(): Triple<File, File, File> {
-        val parent = temp.newFolder("parent")
+    private fun setupStageAndTarget(parentName: String? = null): Triple<File, File, File> {
+        val parent = if (parentName != null) temp.newFolder(parentName) else temp.newFolder()
         val target = File(parent, "com.example.app").apply { mkdirs() }
         val stage = File(parent, ".databackup-test").apply { mkdirs() }
         val tree = File(stage, "new").apply { mkdirs() }
@@ -756,5 +756,315 @@ class SnapshotInstallerTest {
         val missingEx = runCatching { pending3.rollback() }.exceptionOrNull()
         assertTrue(missingEx is IllegalStateException)
         assertTrue(missingEx!!.message!!.contains("Rollback journal missing"))
+    }
+
+    @Test
+    fun crashAfterAllMovesRolledBackBeforeRolledBackStateRetriesIdempotently() {
+        val (target, tree, old) = setupStageAndTarget()
+        File(target, "a.txt").writeText("old-a")
+        File(target, "b.txt").writeText("old-b")
+        File(target, "only-old.txt").writeText("keep-old")
+        File(tree, "a.txt").writeText("new-a")
+        File(tree, "b.txt").writeText("new-b")
+        File(tree, "only-new.txt").writeText("drop-new")
+        val journalFile = File(old.parentFile!!, SnapshotInstaller.JOURNAL_FILE_NAME)
+        val savedDirs = listOf(
+            SnapshotInstaller.DirectoryMetadata(target.path, 4096L, 1700000100L, 0x1c0, 1000, 1000),
+        )
+
+        SnapshotInstaller.publish(
+            tree = tree,
+            target = target,
+            old = old,
+            clean = true,
+            protectedNames = emptySet(),
+            isDirectory = { it.isDirectory },
+            journalFile = journalFile,
+            previousDirectories = savedDirs,
+        )
+
+        // First rollback completes ALL moves (2 replacement pairs + 1 pure delete + 1 pure add)
+        // and then simulates a crash in restoreDirectories BEFORE ROLLED_BACK is appended.
+        val crash = runCatching {
+            SnapshotInstaller.rollbackFromJournal(
+                journalFile = journalFile,
+                restoreDirectories = { error("simulated crash after all moves before ROLLED_BACK") },
+            )
+        }.exceptionOrNull()
+        assertTrue(crash is IllegalStateException)
+        assertEquals(SnapshotInstaller.JournalState.PUBLISHED, SnapshotInstaller.readJournalSummary(journalFile).state)
+        assertEquals("old-a", File(target, "a.txt").readText())
+        assertEquals("old-b", File(target, "b.txt").readText())
+        assertEquals("keep-old", File(target, "only-old.txt").readText())
+        assertFalse(File(target, "only-new.txt").exists())
+        assertEquals("new-a", File(tree, "a.txt").readText())
+        assertEquals("new-b", File(tree, "b.txt").readText())
+        assertEquals("drop-new", File(tree, "only-new.txt").readText())
+        assertTrue(old.listFiles().orEmpty().isEmpty())
+
+        // Retry succeeds idempotently with zero additional renames, restores dirs, and appends ROLLED_BACK.
+        var retryRenames = 0
+        val restoredDirs = mutableListOf<SnapshotInstaller.DirectoryMetadata>()
+        val retried = SnapshotInstaller.rollbackFromJournal(
+            journalFile = journalFile,
+            rename = { from, to ->
+                retryRenames++
+                check(from.renameTo(to)) { "Rename failed: $from -> $to" }
+            },
+            restoreDirectories = { restoredDirs.addAll(it) },
+        )
+        assertTrue(retried)
+        assertEquals(0, retryRenames)
+        assertEquals(savedDirs, restoredDirs)
+        assertEquals("old-a", File(target, "a.txt").readText())
+        assertEquals("old-b", File(target, "b.txt").readText())
+        assertEquals("keep-old", File(target, "only-old.txt").readText())
+        assertFalse(File(target, "only-new.txt").exists())
+        assertEquals("new-a", File(tree, "a.txt").readText())
+        assertEquals("new-b", File(tree, "b.txt").readText())
+        assertEquals("drop-new", File(tree, "only-new.txt").readText())
+        assertEquals(SnapshotInstaller.JournalState.ROLLED_BACK, SnapshotInstaller.readJournalSummary(journalFile).state)
+
+        // Third call is a no-op because the journal is already ROLLED_BACK.
+        assertFalse(SnapshotInstaller.rollbackFromJournal(journalFile))
+    }
+
+    @Test
+    fun crashMidRollbackRightAfterReplacementPairCompletesRetriesIdempotently() {
+        val (target, tree, old) = setupStageAndTarget()
+        File(target, "a.txt").writeText("old-a")
+        File(target, "b.txt").writeText("old-b")
+        File(tree, "a.txt").writeText("new-a")
+        File(tree, "b.txt").writeText("new-b")
+        val journalFile = File(old.parentFile!!, SnapshotInstaller.JOURNAL_FILE_NAME)
+
+        SnapshotInstaller.publish(
+            tree = tree,
+            target = target,
+            old = old,
+            clean = true,
+            protectedNames = emptySet(),
+            isDirectory = { it.isDirectory },
+            journalFile = journalFile,
+        )
+
+        // 2 replacement pairs = 4 renames during rollback:
+        // rename 1 & 2 complete the first pair in reverse order (both target and tree exist, old/<k> gone);
+        // rename 3 fails before the second pair begins.
+        var rollbackRenames = 0
+        val crash = runCatching {
+            SnapshotInstaller.rollbackFromJournal(
+                journalFile = journalFile,
+                rename = { from, to ->
+                    rollbackRenames++
+                    if (rollbackRenames == 3) error("simulated crash after first replacement pair")
+                    check(from.renameTo(to)) { "Rename failed: $from -> $to" }
+                },
+            )
+        }.exceptionOrNull()
+        assertTrue(crash is IllegalStateException)
+        assertEquals(SnapshotInstaller.JournalState.PUBLISHED, SnapshotInstaller.readJournalSummary(journalFile).state)
+
+        // Exactly one replacement pair is completely rolled back (both target and tree exist)
+        // while the other pair still has its evicted original in old/.
+        val aRolledBack = File(tree, "a.txt").exists() && File(target, "a.txt").readText() == "old-a"
+        val bRolledBack = File(tree, "b.txt").exists() && File(target, "b.txt").readText() == "old-b"
+        assertTrue("Expected exactly one pair rolled back before crash", aRolledBack xor bRolledBack)
+        assertEquals(1, old.listFiles().orEmpty().size)
+
+        // Retry must skip the completed pair idempotently and finish the remaining pair.
+        assertTrue(SnapshotInstaller.rollbackFromJournal(journalFile))
+        assertEquals("old-a", File(target, "a.txt").readText())
+        assertEquals("old-b", File(target, "b.txt").readText())
+        assertEquals("new-a", File(tree, "a.txt").readText())
+        assertEquals("new-b", File(tree, "b.txt").readText())
+        assertTrue(old.listFiles().orEmpty().isEmpty())
+        assertEquals(SnapshotInstaller.JournalState.ROLLED_BACK, SnapshotInstaller.readJournalSummary(journalFile).state)
+    }
+
+    @Test
+    fun crashAfterNestedDirtyMergeRollbackBeforeRolledBackStateRetriesIdempotently() {
+        val (target, tree, old) = setupStageAndTarget()
+        val targetSub = File(target, "sub").apply { mkdirs() }
+        val treeSub = File(tree, "sub").apply { mkdirs() }
+        File(targetSub, "replace.txt").writeText("old-nested")
+        File(targetSub, "keep.txt").writeText("keep-nested")
+        File(treeSub, "replace.txt").writeText("new-nested")
+        File(treeSub, "add.txt").writeText("add-nested")
+        val journalFile = File(old.parentFile!!, SnapshotInstaller.JOURNAL_FILE_NAME)
+        val savedDirs = listOf(
+            SnapshotInstaller.DirectoryMetadata(target.path, 4096L, 1700000200L, 0x1c0, 1000, 1000),
+            SnapshotInstaller.DirectoryMetadata(targetSub.path, 4096L, 1700000201L, 0x1c0, 1000, 1000),
+        )
+
+        SnapshotInstaller.publish(
+            tree = tree,
+            target = target,
+            old = old,
+            clean = false,
+            protectedNames = emptySet(),
+            isDirectory = { it.isDirectory },
+            journalFile = journalFile,
+            previousDirectories = savedDirs,
+        )
+        assertEquals("new-nested", File(targetSub, "replace.txt").readText())
+        assertEquals("keep-nested", File(targetSub, "keep.txt").readText())
+        assertEquals("add-nested", File(targetSub, "add.txt").readText())
+
+        // Roll back all moves without writing ROLLED_BACK (simulating crash before appendJournalState).
+        SnapshotInstaller.rollbackMovesFromJournal(journalFile, old)
+        assertEquals(SnapshotInstaller.JournalState.PUBLISHED, SnapshotInstaller.readJournalSummary(journalFile).state)
+        assertEquals("old-nested", File(targetSub, "replace.txt").readText())
+        assertEquals("new-nested", File(treeSub, "replace.txt").readText())
+        assertEquals("keep-nested", File(targetSub, "keep.txt").readText())
+        assertFalse(File(targetSub, "add.txt").exists())
+        assertEquals("add-nested", File(treeSub, "add.txt").readText())
+
+        val restoredDirs = mutableListOf<SnapshotInstaller.DirectoryMetadata>()
+        assertTrue(
+            SnapshotInstaller.rollbackFromJournal(
+                journalFile = journalFile,
+                restoreDirectories = { restoredDirs.addAll(it) },
+            )
+        )
+        assertEquals(savedDirs, restoredDirs)
+        assertEquals("old-nested", File(targetSub, "replace.txt").readText())
+        assertEquals("new-nested", File(treeSub, "replace.txt").readText())
+        assertEquals("keep-nested", File(targetSub, "keep.txt").readText())
+        assertFalse(File(targetSub, "add.txt").exists())
+        assertEquals(SnapshotInstaller.JournalState.ROLLED_BACK, SnapshotInstaller.readJournalSummary(journalFile).state)
+        assertFalse(SnapshotInstaller.rollbackFromJournal(journalFile))
+    }
+
+    @Test
+    fun pendingRollbackWithoutJournalRetriesIdempotentlyAfterReplacementPairCompletes() {
+        val (target, tree, old) = setupStageAndTarget()
+        File(target, "a.txt").writeText("old-a")
+        File(target, "b.txt").writeText("old-b")
+        File(tree, "a.txt").writeText("new-a")
+        File(tree, "b.txt").writeText("new-b")
+
+        var failAtCall: Int? = null
+        var renameCalls = 0
+        val pending = SnapshotInstaller.publish(
+            tree = tree,
+            target = target,
+            old = old,
+            clean = true,
+            protectedNames = emptySet(),
+            isDirectory = { it.isDirectory },
+            journalFile = null,
+            rename = { from, to ->
+                renameCalls++
+                if (failAtCall == renameCalls) error("injected failure after first replacement pair")
+                check(from.renameTo(to)) { "Rename failed: $from -> $to" }
+            },
+        )
+
+        // Fail on 3rd rollback rename (after the first replacement pair finishes both renames).
+        renameCalls = 0
+        failAtCall = 3
+        val failure = runCatching { pending.rollback() }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+
+        val aRolledBack = File(tree, "a.txt").exists() && File(target, "a.txt").readText() == "old-a"
+        val bRolledBack = File(tree, "b.txt").exists() && File(target, "b.txt").readText() == "old-b"
+        assertTrue("Expected exactly one pair rolled back before crash", aRolledBack xor bRolledBack)
+
+        // Retry completes remaining pair and is idempotent on subsequent calls.
+        failAtCall = null
+        pending.rollback()
+        assertEquals("old-a", File(target, "a.txt").readText())
+        assertEquals("old-b", File(target, "b.txt").readText())
+        assertEquals("new-a", File(tree, "a.txt").readText())
+        assertEquals("new-b", File(tree, "b.txt").readText())
+        assertTrue(old.listFiles().orEmpty().isEmpty())
+
+        pending.rollback()
+    }
+
+    @Test
+    fun genuineRollbackInconsistenciesStillThrowIllegalStateException() {
+        // 1. Replacement pair where all 3 (staged, target, evicted) exist
+        run {
+            val (target, tree, old) = setupStageAndTarget()
+            val staged = File(tree, "dup.txt").apply { writeText("new") }
+            val targetFile = File(target, "dup.txt").apply { writeText("target") }
+            val evicted = File(old, "0").apply { writeText("old") }
+            val journalFile = File(old.parentFile!!, SnapshotInstaller.JOURNAL_FILE_NAME)
+            SnapshotInstaller.JournalWriter(journalFile).use { w ->
+                w.writeHeader(old.parentFile!!, target, old, tree, clean = true)
+                w.writeMove(targetFile, evicted)
+                w.writeMove(staged, targetFile)
+                w.writeState(SnapshotInstaller.JournalState.PUBLISHED)
+            }
+            val ex = runCatching { SnapshotInstaller.rollbackFromJournal(journalFile) }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException when all 3 exist, got $ex", ex is IllegalStateException)
+            assertTrue(ex!!.message!!.contains("Rollback inconsistent"))
+        }
+
+        // 2. Replacement pair where staged and evicted are both missing (!t && x && !o)
+        run {
+            val (target, tree, old) = setupStageAndTarget()
+            val staged = File(tree, "missing.txt")
+            val targetFile = File(target, "missing.txt").apply { writeText("only-target") }
+            val evicted = File(old, "0")
+            val journalFile = File(old.parentFile!!, SnapshotInstaller.JOURNAL_FILE_NAME)
+            SnapshotInstaller.JournalWriter(journalFile).use { w ->
+                w.writeHeader(old.parentFile!!, target, old, tree, clean = true)
+                w.writeMove(targetFile, evicted)
+                w.writeMove(staged, targetFile)
+                w.writeState(SnapshotInstaller.JournalState.PUBLISHED)
+            }
+            val ex = runCatching { SnapshotInstaller.rollbackFromJournal(journalFile) }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException when !t && x && !o, got $ex", ex is IllegalStateException)
+            assertTrue(ex!!.message!!.contains("Rollback inconsistent"))
+        }
+
+        // 3. Remaining inconsistent replacement pair states via rollbackMoves:
+        //    (t && !x && !o), (!t && !x && o), (!t && !x && !o)
+        run {
+            val (target, tree, old) = setupStageAndTarget()
+            val staged = File(tree, "x.txt")
+            val targetFile = File(target, "x.txt")
+            val evicted = File(old, "0")
+            val moves = listOf(
+                SnapshotInstaller.MoveRecord(targetFile.path, evicted.path),
+                SnapshotInstaller.MoveRecord(staged.path, targetFile.path),
+            )
+            val invalidStates = listOf(
+                setOf(staged.path),
+                setOf(evicted.path),
+                emptySet(),
+            )
+            for (present in invalidStates) {
+                val ex = runCatching {
+                    SnapshotInstaller.rollbackMoves(
+                        moves = moves,
+                        old = old,
+                        exists = { it.path in present },
+                        rename = { _, _ -> error("rename must not run on inconsistent state") },
+                    )
+                }.exceptionOrNull()
+                assertTrue("Expected IllegalStateException for state=$present, got $ex", ex is IllegalStateException)
+                assertTrue(ex!!.message!!.contains("Rollback inconsistent"))
+            }
+        }
+
+        // 4. Pure addition move where BOTH from and to exist
+        run {
+            val (target, tree, old) = setupStageAndTarget()
+            val staged = File(tree, "added.txt").apply { writeText("staged") }
+            val targetFile = File(target, "added.txt").apply { writeText("target") }
+            val journalFile = File(old.parentFile!!, SnapshotInstaller.JOURNAL_FILE_NAME)
+            SnapshotInstaller.JournalWriter(journalFile).use { w ->
+                w.writeHeader(old.parentFile!!, target, old, tree, clean = true)
+                w.writeMove(staged, targetFile)
+                w.writeState(SnapshotInstaller.JournalState.PUBLISHED)
+            }
+            val ex = runCatching { SnapshotInstaller.rollbackFromJournal(journalFile) }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException for pure add with both existing, got $ex", ex is IllegalStateException)
+            assertTrue(ex!!.message!!.contains("Rollback inconsistent: both"))
+        }
     }
 }
