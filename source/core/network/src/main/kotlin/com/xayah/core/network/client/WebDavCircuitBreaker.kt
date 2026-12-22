@@ -150,44 +150,55 @@ class WebDavCircuitBreaker(
                 }
             }
             if (!claimedProbe) continue
-            onStatus("Circuit breaker HALF_OPEN: sending lightweight PROPFIND probe (cycle $cycleNumber/$maxCooldownCycles)")
             try {
+                onStatus("Circuit breaker HALF_OPEN: sending lightweight PROPFIND probe (cycle $cycleNumber/$maxCooldownCycles)")
                 probe()
                 onSuccess()
                 onStatus("Circuit breaker CLOSED: lightweight probe succeeded, resuming upload")
                 return
             } catch (probeFailure: IOException) {
-                if (probeFailure is InterruptedIOException && Thread.currentThread().isInterrupted) {
+                if (probeFailure is java.nio.channels.ClosedByInterruptException) {
+                    Thread.currentThread().interrupt()
+                }
+                if (Thread.currentThread().isInterrupted) {
                     synchronized(lock) {
-                        if (state == State.HALF_OPEN) {
+                        if (state == State.HALF_OPEN && openGeneration == observedGeneration) {
                             state = State.OPEN
+                            probeInFlight = false
                         }
-                        probeInFlight = false
                         lock.notifyAll()
                     }
                     throw probeFailure
                 }
+                var shouldContinue = false
                 synchronized(lock) {
-                    probeInFlight = false
-                    cooldownCyclesCompleted++
-                    if (cooldownCyclesCompleted >= maxCooldownCycles) {
-                        state = State.OPEN
+                    if (state == State.HALF_OPEN && openGeneration == observedGeneration) {
+                        probeInFlight = false
+                        cooldownCyclesCompleted++
+                        if (cooldownCyclesCompleted >= maxCooldownCycles) {
+                            state = State.OPEN
+                            lock.notifyAll()
+                            throw WebDavCircuitOpenException(
+                                "Upload paused by circuit breaker: probe failed after $cooldownCyclesCompleted/$maxCooldownCycles cooldown cycle(s) (${probeFailure.message}); checkpoint preserved",
+                                probeFailure,
+                            )
+                        }
+                        openLocked()
                         lock.notifyAll()
-                        throw WebDavCircuitOpenException(
-                            "Upload paused by circuit breaker: probe failed after $cooldownCyclesCompleted/$maxCooldownCycles cooldown cycle(s) (${probeFailure.message}); checkpoint preserved",
-                            probeFailure,
-                        )
+                        shouldContinue = true
+                    } else {
+                        if (state == State.OPEN) shouldContinue = true
+                        lock.notifyAll()
                     }
-                    openLocked()
-                    lock.notifyAll()
                 }
+                if (!shouldContinue) return
             } catch (nonIo: Throwable) {
                 // 避免取消/运行时异常导致熔断器永久卡死在 HALF_OPEN 状态
                 synchronized(lock) {
-                    if (state == State.HALF_OPEN) {
+                    if (state == State.HALF_OPEN && openGeneration == observedGeneration) {
                         state = State.OPEN
+                        probeInFlight = false
                     }
-                    probeInFlight = false
                     lock.notifyAll()
                 }
                 throw nonIo

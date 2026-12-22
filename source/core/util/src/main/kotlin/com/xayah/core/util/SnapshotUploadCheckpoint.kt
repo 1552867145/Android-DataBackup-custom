@@ -62,6 +62,7 @@ class SnapshotCheckpointStore(
         val md5Uploaded: Boolean = false,
         val lastError: String? = null,
         val originStallAbsOffsets: Map<String, Long>? = null,
+        val proactivelyResplitOrigins: Set<String>? = null,
     )
 
     data class Loaded(
@@ -300,6 +301,19 @@ class SnapshotCheckpointStore(
         ) {
             return false
         }
+        val proactiveOrigins = record.proactivelyResplitOrigins
+        if (proactiveOrigins != null && (proactiveOrigins as Collection<*>).any { it !is String || it.isBlank() }) {
+            return false
+        }
+        if (record.mode == MODE_V2) {
+            if (record.representationId.isNullOrBlank() ||
+                record.manifestChecksumText.isNullOrBlank() ||
+                record.expectedHeadId.isNullOrBlank() ||
+                record.expectedRepresentationId.isNullOrBlank()
+            ) {
+                return false
+            }
+        }
         val obj = record.`object`
         if ((obj as Any?) == null) return false
         if ((obj.objectId as Any?) == null || obj.objectId.isBlank()) return false
@@ -401,7 +415,11 @@ class SnapshotCheckpointStore(
                     return ValidationResult(false, "v2 catalog spool SHA-256 mismatch")
                 }
             }
-            if (rec.representationId.isNullOrBlank() || rec.manifestChecksumText.isNullOrBlank()) {
+            if (rec.representationId.isNullOrBlank() ||
+                rec.manifestChecksumText.isNullOrBlank() ||
+                rec.expectedHeadId.isNullOrBlank() ||
+                rec.expectedRepresentationId.isNullOrBlank()
+            ) {
                 return ValidationResult(false, "Missing v2 representation metadata")
             }
         }
@@ -440,6 +458,18 @@ class SnapshotCheckpointStore(
         save(slotKey, updated)
     }
 
+    fun markPartUnconfirmed(slotKey: String, partName: String) {
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
+        if (partName !in loaded.record.uploadedParts) return
+        val now = clockMs()
+        val updated = loaded.record.copy(
+            uploadedParts = loaded.record.uploadedParts - partName,
+            updatedAt = now,
+            expiresAt = refreshedExpiresAt(loaded.record.expiresAt, now),
+        )
+        save(slotKey, updated)
+    }
+
     fun markMd5Uploaded(slotKey: String) {
         val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
         val now = clockMs()
@@ -465,6 +495,19 @@ class SnapshotCheckpointStore(
         val now = clockMs()
         val updated = loaded.record.copy(
             originStallAbsOffsets = loaded.record.originStallAbsOffsets.orEmpty() + (originPartName to absOriginOffset),
+            updatedAt = now,
+            expiresAt = refreshedExpiresAt(loaded.record.expiresAt, now),
+        )
+        save(slotKey, updated)
+    }
+
+    fun recordProactivelyResplitOrigin(slotKey: String, originPartName: String) {
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
+        val existing = loaded.record.proactivelyResplitOrigins.orEmpty()
+        if (originPartName in existing) return
+        val now = clockMs()
+        val updated = loaded.record.copy(
+            proactivelyResplitOrigins = existing + originPartName,
             updatedAt = now,
             expiresAt = refreshedExpiresAt(loaded.record.expiresAt, now),
         )

@@ -334,6 +334,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             uploadedParts = rec.uploadedParts,
                             md5Uploaded = rec.md5Uploaded,
                             onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
+                            onPartUnconfirmed = { partName -> cpStore.markPartUnconfirmed(slotKey, partName) },
                             onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
                             adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
                             onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
@@ -348,6 +349,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             initialOriginStallAbsOffsets = rec.originStallAbsOffsets.orEmpty(),
                             onOriginStallRecorded = { originName, absOffset ->
                                 cpStore.recordOriginStallOffset(slotKey, originName, absOffset)
+                            },
+                            initialProactivelyResplitOrigins = rec.proactivelyResplitOrigins.orEmpty(),
+                            onProactivelyResplitOriginRecorded = { originName ->
+                                cpStore.recordProactivelyResplitOrigin(slotKey, originName)
                             },
                         )
                         val uploadedBefore = rec.uploadedParts.size
@@ -637,6 +642,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         grant = SnapshotCommitCoordinator.ResumeGrant(
                             objectId = upload.`object`.objectId,
                             onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
+                            onPartUnconfirmed = { partName -> cpStore.markPartUnconfirmed(slotKey, partName) },
                             onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
                             adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
                             onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
@@ -650,6 +656,9 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             },
                             onOriginStallRecorded = { originName, absOffset ->
                                 cpStore.recordOriginStallOffset(slotKey, originName, absOffset)
+                            },
+                            onProactivelyResplitOriginRecorded = { originName ->
+                                cpStore.recordProactivelyResplitOrigin(slotKey, originName)
                             },
                         )
                     }
@@ -731,6 +740,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         grant = SnapshotCommitCoordinator.ResumeGrant(
                             objectId = upload.`object`.objectId,
                             onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
+                            onPartUnconfirmed = { partName -> cpStore.markPartUnconfirmed(slotKey, partName) },
                             onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
                             adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
                             onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
@@ -744,6 +754,9 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             },
                             onOriginStallRecorded = { originName, absOffset ->
                                 cpStore.recordOriginStallOffset(slotKey, originName, absOffset)
+                            },
+                            onProactivelyResplitOriginRecorded = { originName ->
+                                cpStore.recordProactivelyResplitOrigin(slotKey, originName)
                             },
                         )
                     }
@@ -800,7 +813,11 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     val fixedOffsetHint = if (e is com.xayah.core.util.UploadFixedOffsetStallException) {
                         "\nFixed-offset stall hint: if using plaintext http://, switch WebDAV URL to https:// (enable Insecure option for self-signed certs) and rerun to resume this exact checkpoint; if already on https://, discard checkpoint and repack with a different ZSTD compression level."
                     } else ""
-                    "\nR2 checkpoint preserved under filesDir (${saved?.uploadedParts?.size ?: 0}/${saved?.`object`?.parts?.size ?: 0} parts uploaded); rerun to resume or discard in Setup/Settings.$fixedOffsetHint"
+                    if (saved != null) {
+                        "\nR2 checkpoint preserved under filesDir (${saved.uploadedParts.size}/${saved.`object`.parts.size} parts uploaded); rerun to resume or discard in Setup/Settings.$fixedOffsetHint"
+                    } else {
+                        "\nR2 checkpoint expired or unavailable under filesDir; next run will start a fresh backup.$fixedOffsetHint"
+                    }
                 } else ""
                 val failure = snapshotBackupFailureLog(p.packageName, p.userId, type.type, id, stage, source, e) + "\n$stats$preservedNote"
                 LogUtil.log { "PackagesSnapshotBackupUtil" to failure }

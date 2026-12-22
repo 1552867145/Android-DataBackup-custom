@@ -1355,6 +1355,7 @@ class WebDAVClientImpl internal constructor(
         var attempt = 0
         var repairedMissingParent = false
         var priorAttemptEligibleForLostResponse = false
+        var priorAttemptElapsedMs = 0L
         var lastWriteStallBytes = -1L
         var sameOffsetStallCount = 0
 
@@ -1516,6 +1517,7 @@ class WebDAVClientImpl internal constructor(
                         options.onStatus(msg)
                         mkdirsStrict(dir)
                         priorAttemptEligibleForLostResponse = false
+                        priorAttemptElapsedMs = 0L
                         continue
                     }
                 }
@@ -1533,7 +1535,11 @@ class WebDAVClientImpl internal constructor(
                             retryPolicy.recordSuccess()
                             circuitBreaker.onSuccess()
                             evictConnectionPools()
-                            uploadPacer.onPartSuccess(expectedSize, attemptElapsedMs.coerceAtLeast(1L))
+                            if (priorAttemptElapsedMs > 0L) {
+                                uploadPacer.onPartSuccess(expectedSize, priorAttemptElapsedMs)
+                            } else {
+                                uploadPacer.onPartSuccess(0L, 0L)
+                            }
                             return
                         }
                         if (reconfirmed != null && reconfirmed != expectedSize) {
@@ -1554,6 +1560,7 @@ class WebDAVClientImpl internal constructor(
                         throw e
                     }
                     priorAttemptEligibleForLostResponse = false
+                    priorAttemptElapsedMs = 0L
                     evictConnectionPools()
                     val msg = "PUT delayed-412 self-heal retry path=$remotePath attempt=${attempt + 1}/${decision412.maxRetries} " +
                         "delayedSize=$delayedSize backoffMs=${decision412.delayMs}$diag"
@@ -1581,6 +1588,7 @@ class WebDAVClientImpl internal constructor(
                     }
                     if (!decision.shouldRetry) throw e
                     priorAttemptEligibleForLostResponse = false
+                    priorAttemptElapsedMs = 0L
                     uploadPacer.onTransientFailureSignal()
                     evictConnectionPools()
                     val msg = "PUT 2xx-truncated retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
@@ -1691,11 +1699,11 @@ class WebDAVClientImpl internal constructor(
                     var probeError: Throwable? = null
                     val remoteSize: Long? = try {
                         remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
-                    } catch (err: java.io.InterruptedIOException) {
-                        if (Thread.currentThread().isInterrupted) throw err
-                        probeError = err
-                        null
+                    } catch (err: java.nio.channels.ClosedByInterruptException) {
+                        Thread.currentThread().interrupt()
+                        throw err
                     } catch (err: IOException) {
+                        if (Thread.currentThread().isInterrupted) throw err
                         probeError = err
                         null
                     }
@@ -1726,12 +1734,25 @@ class WebDAVClientImpl internal constructor(
                 if (decision.category == WebDavRetryPolicy.RetryCategory.RATE_LIMITED) {
                     if (!decision.shouldRetry) {
                         if (ownershipConfirmed) {
-                            runCatching {
+                            try {
                                 val remoteSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
                                 if (remoteSize != null) {
                                     deleteOwnedPartialAndConfirmAbsent(remotePath, remoteSize, expectedSize, options.onStatus)
                                 }
-                            }.onFailure { cleanupError ->
+                            } catch (cleanupError: java.util.concurrent.CancellationException) {
+                                throw cleanupError
+                            } catch (cleanupError: Error) {
+                                throw cleanupError
+                            } catch (cleanupError: java.nio.channels.ClosedByInterruptException) {
+                                Thread.currentThread().interrupt()
+                                throw cleanupError
+                            } catch (cleanupError: IOException) {
+                                if (Thread.currentThread().isInterrupted) throw cleanupError
+                                log {
+                                    "PUT rate-limit exhausted cleanup failed path=$remotePath " +
+                                        "attempt=$attempt: ${cleanupError.message}"
+                                }
+                            } catch (cleanupError: Throwable) {
                                 log {
                                     "PUT rate-limit exhausted cleanup failed path=$remotePath " +
                                         "attempt=$attempt: ${cleanupError.message}"
@@ -1767,6 +1788,7 @@ class WebDAVClientImpl internal constructor(
 
                     val remoteSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
                     priorAttemptEligibleForLostResponse = false
+                    priorAttemptElapsedMs = 0L
                     when {
                         remoteSize == null -> {
                             attempt++
@@ -1840,6 +1862,11 @@ class WebDAVClientImpl internal constructor(
                             options.onStatus(msg)
                             priorAttemptEligibleForLostResponse =
                                 writeCompletedNormally.get() && written >= expectedSize && e !is WebDavHttpException
+                            priorAttemptElapsedMs = if (priorAttemptEligibleForLostResponse) {
+                                attemptElapsedMs.coerceAtLeast(1L)
+                            } else {
+                                0L
+                            }
                             if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
                             attempt++
                             continue
@@ -1884,6 +1911,7 @@ class WebDAVClientImpl internal constructor(
                                 log { msg }
                                 options.onStatus(msg)
                                 priorAttemptEligibleForLostResponse = false
+                                priorAttemptElapsedMs = 0L
                                 if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
                                 attempt++
                                 continue
@@ -1906,6 +1934,7 @@ class WebDAVClientImpl internal constructor(
                                 log { msg }
                                 options.onStatus(msg)
                                 priorAttemptEligibleForLostResponse = false
+                                priorAttemptElapsedMs = 0L
                                 if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
                                 attempt++
                                 continue
@@ -1931,6 +1960,7 @@ class WebDAVClientImpl internal constructor(
                                 throw e
                             }
                             priorAttemptEligibleForLostResponse = false
+                            priorAttemptElapsedMs = 0L
                             val msg = "PUT partial-cleaned retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
                                 "code=${decision.statusCode} written=$written/$expectedSize escalated=${decision.escalated} " +
                                 "backoffMs=${if (circuitTripped) 0L else decision.delayMs} probeResult=deleted_$probeLabel$diag"

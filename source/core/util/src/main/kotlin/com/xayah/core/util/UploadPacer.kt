@@ -85,7 +85,7 @@ class UploadPacer(
     /** 写入期停滞/长超时强信号：首次即刻减半速率并拉大卷间间隔，避免下一次重试继续满速撞墙。 */
     fun onStallSignal(): Snapshot = synchronized(lock) {
         consecutiveSuccesses = 0
-        consecutiveTransientErrors++
+        consecutiveTransientErrors = 0
         currentDelayMs = nextTransientDelay(currentDelayMs)
         val referenceRate = when {
             currentRateBytesPerSec > 0L -> currentRateBytesPerSec

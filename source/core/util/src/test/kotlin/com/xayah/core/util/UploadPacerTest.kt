@@ -195,4 +195,25 @@ class UploadPacerTest {
         // Expected slices: 250 (elapsed 350), 250 (elapsed 700), 250 (elapsed 1050 >= 1000 -> done in 3 slices, not 4!)
         assertEquals(listOf(250L, 250L, 250L), requestedSlices)
     }
+
+    @Test
+    fun stallSignalResetsTransientCounterToAvoidDoublePenalty() {
+        val pacer = UploadPacer(
+            baseInterPartDelayMs = 0L,
+            consecutiveTransientThreshold = 2,
+            jitterUnitRandom = { 0.0 },
+            sleeper = {},
+        )
+        pacer.onPartSuccess(bytes = 8L * 1024L * 1024L, elapsedMs = 1_000L) // 8 MiB/s
+        val afterStall = pacer.onStallSignal()
+        assertEquals(4L * 1024L * 1024L, afterStall.currentRateLimitBytesPerSec)
+        assertEquals(5_000L, afterStall.currentInterPartDelayMs)
+        assertEquals(0, afterStall.consecutiveTransientErrors)
+
+        // A single subsequent transient metadata error must NOT trigger a second immediate halving.
+        val afterSingleTransient = pacer.onTransientFailureSignal()
+        assertEquals(4L * 1024L * 1024L, afterSingleTransient.currentRateLimitBytesPerSec)
+        assertEquals(5_000L, afterSingleTransient.currentInterPartDelayMs)
+        assertEquals(1, afterSingleTransient.consecutiveTransientErrors)
+    }
 }

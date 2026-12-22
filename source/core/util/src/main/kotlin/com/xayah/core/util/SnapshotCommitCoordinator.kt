@@ -80,11 +80,14 @@ class SnapshotCommitCoordinator(
         val uploadedParts: Set<String> = emptySet(),
         val md5Uploaded: Boolean = false,
         val onPartUploaded: (partName: String) -> Unit = {},
+        val onPartUnconfirmed: (partName: String) -> Unit = {},
         val onMd5Uploaded: () -> Unit = {},
         val adaptiveResplit: AdaptiveResplitConfig? = null,
         val onAdaptiveResplit: ((oldPartName: String, targetSubPartBytes: Long) -> AdaptiveResplitOutcome)? = null,
         val initialOriginStallAbsOffsets: Map<String, Long> = emptyMap(),
         val onOriginStallRecorded: (originPartName: String, absOriginOffset: Long) -> Unit = { _, _ -> },
+        val initialProactivelyResplitOrigins: Set<String> = emptySet(),
+        val onProactivelyResplitOriginRecorded: (originPartName: String) -> Unit = {},
     )
 
     private fun join(vararg parts: String): String {
@@ -893,7 +896,8 @@ class SnapshotCommitCoordinator(
         val originPartSizes = inferredLineage.originPartSizes.toMutableMap()
         val originStallAbsOffsets = resumeGrant?.initialOriginStallAbsOffsets.orEmpty().toMutableMap()
         val distinctStalledOrigins = linkedSetOf<String>()
-        val proactivelyResplitOrigins = hashSetOf<String>()
+        val proactivelyResplitOrigins = resumeGrant?.initialProactivelyResplitOrigins.orEmpty().toMutableSet()
+        val confirmedUploadedParts = resumeGrant?.uploadedParts.orEmpty().toMutableSet()
         var sessionLearnedMaxPartBytes: Long? = null
 
         var uploadedThisRun = 0
@@ -904,7 +908,7 @@ class SnapshotCommitCoordinator(
             val remoteEntry = remoteByName[part.name]
             if (remoteEntry != null) {
                 val confirmed = resumeGrant != null &&
-                    part.name in resumeGrant.uploadedParts &&
+                    part.name in confirmedUploadedParts &&
                     remoteEntry.size == part.size
                 if (confirmed) {
                     onProgress("Resume: skipping uploaded ${currentObj.objectId} ${index + 1}/${activeParts.size}: ${part.name} (${part.size} bytes)")
@@ -918,6 +922,10 @@ class SnapshotCommitCoordinator(
                 )
                 val partRemotePath = "$dir/${part.name}"
                 deleteOwnedAndConfirmAbsent(partRemotePath, "partial remote part")
+            }
+            if (part.name in confirmedUploadedParts) {
+                confirmedUploadedParts.remove(part.name)
+                resumeGrant?.onPartUnconfirmed?.invoke(part.name)
             }
 
             val depth = partDepths[part.name] ?: 0
@@ -952,6 +960,7 @@ class SnapshotCommitCoordinator(
                     val origin = partOrigins[part.name] ?: part.name
                     val baseOffset = partOriginOffsets[part.name] ?: 0L
                     proactivelyResplitOrigins.add(origin)
+                    runCatching { resumeGrant?.onProactivelyResplitOriginRecorded?.invoke(origin) }
                     onManifestFileUpdated?.invoke(applied.updatedManifestFile)
                     currentObj = applied.updatedObject
                     currentPartFiles = applied.updatedPartFiles
