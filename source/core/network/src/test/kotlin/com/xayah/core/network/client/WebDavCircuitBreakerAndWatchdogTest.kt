@@ -24,9 +24,11 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class WebDavCircuitBreakerAndWatchdogTest {
 
@@ -378,6 +380,199 @@ class WebDavCircuitBreakerAndWatchdogTest {
             server.close()
             worker.join(2000)
         }
+    }
+
+    @Test
+    fun webDavUploadDoesNotCancelDuringServerReadPhaseEvenIfWatchdogTripsLate() {
+        val files = ConcurrentHashMap<String, ByteArray>()
+        val putHits = AtomicInteger(0)
+        val capturedOnTrip = AtomicReference<(() -> Unit)?>(null)
+        val createdWatchdog = AtomicReference<UploadStallWatchdog?>(null)
+        val watchdogStoppedBeforeLateTrip = AtomicBoolean(false)
+        val lateEvaluateTripped = AtomicBoolean(false)
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val worker = Thread {
+            while (!server.isClosed) {
+                try {
+                    val socket = server.accept()
+                    Thread {
+                        socket.use { s ->
+                            s.soTimeout = 5000
+                            val input = s.getInputStream().buffered()
+                            val reqLine = readLine(input)
+                            val headers = mutableMapOf<String, String>()
+                            while (true) {
+                                val line = readLine(input)
+                                if (line.isEmpty()) break
+                                headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
+                            }
+                            val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+                            when {
+                                reqLine.startsWith("PUT ") -> {
+                                    putHits.incrementAndGet()
+                                    val body = if (contentLen > 0) input.readNBytes(contentLen) else ByteArray(0)
+                                    // Wait until client writeTo has finished and stopped the watchdog.
+                                    val deadline = System.currentTimeMillis() + 2_000L
+                                    while (createdWatchdog.get()?.isRunning == true && System.currentTimeMillis() < deadline) {
+                                        Thread.sleep(5L)
+                                    }
+                                    watchdogStoppedBeforeLateTrip.set(createdWatchdog.get()?.isRunning == false)
+                                    Thread.sleep(20L)
+                                    // Simulate both a late watchdog evaluation and a late onTrip callback
+                                    // arriving while the server is committing storage before sending HTTP 201.
+                                    if (createdWatchdog.get()?.evaluate(System.currentTimeMillis() + 120_000L, 0L) == true) {
+                                        lateEvaluateTripped.set(true)
+                                    }
+                                    capturedOnTrip.get()?.invoke()
+                                    Thread.sleep(40L)
+                                    files["obj/fast.bin"] = body
+                                    val resp = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    s.getOutputStream().write(resp.toByteArray())
+                                    s.getOutputStream().flush()
+                                }
+                                reqLine.startsWith("PROPFIND ") -> {
+                                    if (contentLen > 0) input.readNBytes(contentLen)
+                                    val stored = files["obj/fast.bin"]
+                                    if (stored == null) {
+                                        val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        s.getOutputStream().write(resp.toByteArray())
+                                    } else {
+                                        val xml = """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/obj/fast.bin</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>${stored.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                                        val bytes = xml.toByteArray()
+                                        val resp = "HTTP/1.1 207 Multi-Status\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                        s.getOutputStream().write(resp.toByteArray())
+                                        s.getOutputStream().write(bytes)
+                                    }
+                                    s.getOutputStream().flush()
+                                }
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Throwable) {
+                    if (server.isClosed) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val file = File(Files.createTempDirectory("o2-late-trip").toFile().apply { deleteOnExit() }, "fast.bin").apply {
+                writeText("payload-finished-before-read-wait")
+                deleteOnExit()
+            }
+            val entity = CloudEntity("o2", CloudType.WEBDAV, "http://127.0.0.1:${server.localPort}/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+                stallWatchdogFactory = { onTrip ->
+                    capturedOnTrip.set(onTrip)
+                    UploadStallWatchdog(
+                        windowMs = 60_000L,
+                        checkIntervalMs = 5_000L,
+                        onTrip = onTrip,
+                    ).also { createdWatchdog.set(it) }
+                },
+            )
+            client.connectForTest(OkHttpClient())
+            val knownDir = "obj"
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(knownDir)
+
+            client.uploadNewFileStrict(
+                file,
+                knownDir,
+                SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+            )
+            assertTrue("Watchdog should have stopped before server read phase", watchdogStoppedBeforeLateTrip.get())
+            assertFalse("Stopped watchdog must not trip on late evaluate()", lateEvaluateTripped.get())
+            assertEquals("Late onTrip after writeTo end must not cancel or trigger retry", 1, putHits.get())
+        } finally {
+            server.close()
+            worker.join(2000)
+        }
+    }
+
+    @Test
+    fun webDavUploadPreservesHttpErrorWhenLateOnTripFiresDuringReadPhase() {
+        val putHits = AtomicInteger(0)
+        val capturedOnTrip = AtomicReference<(() -> Unit)?>(null)
+        val createdWatchdog = AtomicReference<UploadStallWatchdog?>(null)
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            if (req.method == "PUT") {
+                putHits.incrementAndGet()
+                // Run CountingFileRequestBody.writeTo completely (triggering onWriteStart and onWriteEnd).
+                req.body?.writeTo(Buffer())
+                // Simulate late watchdog evaluation and late onTrip arriving before server responds with HTTP 403.
+                assertFalse(
+                    "Watchdog stopped by onWriteEnd must not trip on late evaluate()",
+                    createdWatchdog.get()!!.evaluate(System.currentTimeMillis() + 120_000L, 0L),
+                )
+                capturedOnTrip.get()?.invoke()
+                assertFalse("Late onTrip after writeTo must not cancel call", chain.call().isCanceled())
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(403)
+                    .message("Forbidden")
+                    .body("forbidden".toResponseBody())
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(405)
+                    .message("Method Not Allowed")
+                    .body(ByteArray(0).toResponseBody())
+                    .build()
+            }
+        }
+
+        val file = File(Files.createTempDirectory("o2-late-403").toFile().apply { deleteOnExit() }, "denied.bin").apply {
+            writeText("payload-for-403")
+            deleteOnExit()
+        }
+        val entity = CloudEntity("o2", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            stallWatchdogFactory = { onTrip ->
+                capturedOnTrip.set(onTrip)
+                UploadStallWatchdog(
+                    windowMs = 60_000L,
+                    checkIntervalMs = 5_000L,
+                    onTrip = onTrip,
+                ).also { createdWatchdog.set(it) }
+            },
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val knownDir = "obj"
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(knownDir)
+
+        val ex = assertThrows(WebDavHttpException::class.java) {
+            client.uploadNewFileStrict(
+                file,
+                knownDir,
+                SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+            )
+        }
+        assertEquals(403, ex.statusCode)
+        assertEquals("Non-retryable 403 must not be retried or misclassified as stall", 1, putHits.get())
     }
 
     private fun readLine(input: java.io.InputStream): String {

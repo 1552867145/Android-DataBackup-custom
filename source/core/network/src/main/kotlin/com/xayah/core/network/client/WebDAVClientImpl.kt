@@ -33,6 +33,7 @@ import okhttp3.ConnectionPool
 import okhttp3.EventListener
 import okhttp3.Credentials
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.HttpUrl
@@ -1232,15 +1233,39 @@ class WebDAVClientImpl internal constructor(
 
             val startedAtMs = System.currentTimeMillis()
             val callRef = AtomicReference<Call?>(null)
-            val watchdog = stallWatchdogFactory { callRef.get()?.cancel() }
+            val writeFinished = AtomicBoolean(false)
+            val stallAbortedWrite = AtomicBoolean(false)
+            val watchdog = stallWatchdogFactory {
+                if (!writeFinished.get()) {
+                    val activeCall = callRef.get()
+                    if (activeCall != null) {
+                        stallAbortedWrite.set(true)
+                        activeCall.cancel()
+                    }
+                }
+            }
             lateinit var requestBody: CountingFileRequestBody
             requestBody = CountingFileRequestBody(
                 file = localFile,
                 contentType = null,
                 rateLimiter = uploadPacer::acquireRateTokens,
-                isCancelled = watchdog::isTripped,
-                onWriteStart = { watchdog.start { requestBody.bytesWritten } },
-                onWriteEnd = { watchdog.stop() },
+                isCancelled = {
+                    if (watchdog.isTripped) {
+                        stallAbortedWrite.set(true)
+                        true
+                    } else {
+                        false
+                    }
+                },
+                onWriteStart = {
+                    writeFinished.set(false)
+                    stallAbortedWrite.set(false)
+                    watchdog.start { requestBody.bytesWritten }
+                },
+                onWriteEnd = {
+                    writeFinished.set(true)
+                    watchdog.stop()
+                },
             ) { written, total -> onUploading(written, total) }
             val request = davRequest(
                 path = remotePath,
@@ -1258,6 +1283,7 @@ class WebDAVClientImpl internal constructor(
                         }
                     }
                 } finally {
+                    writeFinished.set(true)
                     watchdog.stop()
                     callRef.set(null)
                 }
@@ -1270,8 +1296,15 @@ class WebDAVClientImpl internal constructor(
                 uploadPacer.onPartSuccess(expectedSize, (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L))
                 return
             } catch (rawError: IOException) {
+                writeFinished.set(true)
                 watchdog.stop()
-                val e: IOException = if (!Thread.currentThread().isInterrupted && watchdog.isTripped) {
+                val e: IOException = if (
+                    !Thread.currentThread().isInterrupted &&
+                    watchdog.isTripped &&
+                    stallAbortedWrite.get() &&
+                    rawError !is WebDavHttpException &&
+                    rawError !is PartialRemoteFileException
+                ) {
                     UploadStallException(watchdog.tripReason ?: "Upload stalled during writeTo", rawError)
                 } else {
                     rawError

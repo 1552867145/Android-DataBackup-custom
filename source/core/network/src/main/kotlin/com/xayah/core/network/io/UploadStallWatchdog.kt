@@ -2,8 +2,8 @@ package com.xayah.core.network.io
 
 import java.io.InterruptedIOException
 import java.util.ArrayDeque
-import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -28,7 +28,8 @@ class UploadStallException(
  * - 在 [CountingFileRequestBody.writeTo] 期间以滑动窗口（默认 90 秒）统计净增字节速率；
  * - 若连续超过窗口时长且均速低于门槛（默认 32 KiB/s，并自动低于当前主动限速的 1/4 避免误杀），
  *   主动调用 [onTrip]（通常取消 OkHttp Call）提前终止假活连接；
- * - `writeTo` 正常写完最后字节进入 `finally` 后立刻调用 [stop]，绝不干预服务端「收完再转存」的 `readTimeout` 等待阶段。
+ * - `writeTo` 正常写完最后字节进入 `finally` 后立刻调用 [stop]，绝不干预服务端「收完再转存」的 `readTimeout` 等待阶段；
+ * - [stop] 与 [evaluate]/[onTrip] 在同一把可重入锁下串行化，保证 [stop] 返回后不会再有迟到判定触发 [onTrip]。
  */
 class UploadStallWatchdog(
     val windowMs: Long = DEFAULT_WINDOW_MS,
@@ -46,6 +47,9 @@ class UploadStallWatchdog(
     private val tripped = AtomicBoolean(false)
     private val reasonRef = AtomicReference<String?>(null)
     @Volatile
+    private var stopped: Boolean = false
+    @Volatile
+    private var generation: Long = 0L
     private var scheduledFuture: ScheduledFuture<*>? = null
 
     val isTripped: Boolean
@@ -69,45 +73,71 @@ class UploadStallWatchdog(
 
     /** 启动后台轮询（仅在 writeTo 开始时调用）。 */
     fun start(bytesWrittenProvider: () -> Long) {
-        if (!running.compareAndSet(false, true)) return
-        tripped.set(false)
-        reasonRef.set(null)
+        if (running.get()) return
         synchronized(lock) {
+            if (running.get()) return
+            val initialNow = clockMs()
+            val initialBytes = bytesWrittenProvider()
+            val sessionGeneration = ++generation
+            stopped = false
+            tripped.set(false)
+            reasonRef.set(null)
             samples.clear()
-            samples.addLast(Sample(clockMs(), bytesWrittenProvider()))
+            samples.addLast(Sample(initialNow, initialBytes))
+            running.set(true)
+            val period = checkIntervalMs.coerceAtLeast(50L)
+            scheduledFuture = SHARED_SCHEDULER.scheduleWithFixedDelay(
+                {
+                    if (!running.get() || generation != sessionGeneration) return@scheduleWithFixedDelay
+                    runCatching {
+                        val now = clockMs()
+                        val bytes = bytesWrittenProvider()
+                        evaluateInternal(now, bytes, expectedGeneration = sessionGeneration)
+                    }
+                },
+                period,
+                period,
+                TimeUnit.MILLISECONDS,
+            )
         }
-        val period = checkIntervalMs.coerceAtLeast(50L)
-        scheduledFuture = SHARED_SCHEDULER.scheduleWithFixedDelay(
-            {
-                if (!running.get()) return@scheduleWithFixedDelay
-                runCatching { evaluate(clockMs(), bytesWrittenProvider()) }
-            },
-            period,
-            period,
-            TimeUnit.MILLISECONDS,
-        )
     }
 
     /**
      * 立即停止看门狗（必须在 writeTo 的 finally 中调用，确保不干扰 readTimeout 阶段）。
+     * 与 [evaluate]/[onTrip] 共用可重入锁：
+     * - 标记停止后，任何已入队或在途的采样任务均不会再触发 [onTrip]；
+     * - 若已有判定正在执行 [onTrip]，[stop] 会等待其退出后再返回；
+     * - 若 [onTrip] 内重入调用 [stop]，可重入锁不会死锁。
      */
     fun stop() {
-        running.set(false)
-        scheduledFuture?.cancel(false)
-        scheduledFuture = null
+        synchronized(lock) {
+            generation++
+            stopped = true
+            running.set(false)
+            scheduledFuture?.cancel(false)
+            scheduledFuture = null
+        }
     }
 
     /**
      * 推进一次滑动窗口采样与判定（纯逻辑，可直接用于确定性 JVM 单测）。
      * 返回 true 表示本次调用触发了停滞判定。
      */
-    fun evaluate(nowMs: Long, currentBytes: Long): Boolean {
-        if (tripped.get()) return false
+    fun evaluate(nowMs: Long, currentBytes: Long): Boolean =
+        evaluateInternal(nowMs, currentBytes, expectedGeneration = null)
+
+    private fun evaluateInternal(nowMs: Long, currentBytes: Long, expectedGeneration: Long?): Boolean {
+        if (tripped.get() || stopped) return false
+        if (expectedGeneration != null && (!running.get() || generation != expectedGeneration)) return false
         val threshold = effectiveMinBytesPerSec()
-        val reason: String? = synchronized(lock) {
+        synchronized(lock) {
+            if (tripped.get() || stopped) return false
+            if (expectedGeneration != null && (!running.get() || generation != expectedGeneration)) {
+                return false
+            }
             if (samples.isEmpty()) {
                 samples.addLast(Sample(nowMs, currentBytes))
-                return@synchronized null
+                return false
             }
             samples.addLast(Sample(nowMs, currentBytes))
             val cutoff = nowMs - windowMs
@@ -124,23 +154,23 @@ class UploadStallWatchdog(
             }
             val anchor = samples.first
             val elapsedMs = nowMs - anchor.timeMs
-            if (elapsedMs < windowMs) return@synchronized null
+            if (elapsedMs < windowMs) return false
             val deltaBytes = (currentBytes - anchor.bytes).coerceAtLeast(0L)
             val avgBytesPerSec = (deltaBytes * 1000L) / elapsedMs.coerceAtLeast(1L)
-            if (avgBytesPerSec < threshold) {
-                "Upload stalled during writeTo: avg=${avgBytesPerSec}B/s < floor=${threshold}B/s " +
-                    "(delta=${deltaBytes}B over ${elapsedMs / 1000L}s)"
-            } else {
-                null
-            }
-        }
-        if (reason != null && tripped.compareAndSet(false, true)) {
+            if (avgBytesPerSec >= threshold) return false
+
+            val reason = "Upload stalled during writeTo: avg=${avgBytesPerSec}B/s < floor=${threshold}B/s " +
+                "(delta=${deltaBytes}B over ${elapsedMs / 1000L}s)"
             reasonRef.set(reason)
-            stop()
+            generation++
+            tripped.set(true)
+            stopped = true
+            running.set(false)
+            scheduledFuture?.cancel(false)
+            scheduledFuture = null
             onTrip()
             return true
         }
-        return false
     }
 
     companion object {
@@ -149,8 +179,10 @@ class UploadStallWatchdog(
         const val DEFAULT_MIN_BYTES_PER_SEC: Long = 32L * 1024L // 32 KiB/s
         private const val ABSOLUTE_FLOOR_BYTES_PER_SEC: Long = 4L * 1024L
 
-        private val SHARED_SCHEDULER = Executors.newSingleThreadScheduledExecutor { runnable ->
+        private val SHARED_SCHEDULER = ScheduledThreadPoolExecutor(1) { runnable ->
             Thread(runnable, "webdav-stall-watchdog").apply { isDaemon = true }
+        }.apply {
+            removeOnCancelPolicy = true
         }
     }
 }
