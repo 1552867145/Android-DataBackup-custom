@@ -355,7 +355,8 @@ class WebDAVClientImpl internal constructor(
 
     override fun upload(src: String, dst: String, onUploading: (read: Long, total: Long) -> Unit) {
         val name = PathUtil.getFileName(src)
-        val dstPath = "${getPath(dst)}/$name"
+        val remoteRelPath = if (dst.trim('/').isEmpty()) name else "${dst.trimEnd('/')}/$name"
+        val dstPath = getPath(remoteRelPath)
         log { "upload: $src to $dstPath" }
         val srcFile = File(src)
         val srcFileSize = srcFile.length()
@@ -373,7 +374,7 @@ class WebDAVClientImpl internal constructor(
             .build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw WebDavHttpException.fromResponse("PUT", "$dst/$name", response)
+                throw WebDavHttpException.fromResponse("PUT", remoteRelPath, response)
             }
         }
         // 上传后校验远端大小：跨网段/NAT 下数据连接可能在传输中途失效而服务端仍回 2xx，
@@ -384,9 +385,9 @@ class WebDAVClientImpl internal constructor(
         // 必须传「相对路径」：size() 内部还会再走一次 getPath()，而 dstPath 已经是完整 URL，
         // 直接传会被拼成 "http://host/http://host/..." → 404（2026-09-13 实测，dufs 日志里
         // 可见 `PROPFIND /http://192.168.1.3:5000/...` 404），校验会静默失效。
-        val remoteSize = runCatching { size("$dst/$name") }.getOrDefault(-1L)
+        val remoteSize = runCatching { size(remoteRelPath) }.getOrDefault(-1L)
         if (remoteSize > 0 && remoteSize != srcFileSize) {
-            runCatching { deleteFile("$dst/$name") }
+            runCatching { deleteFile(remoteRelPath) }
             throw IOException("Remote file size mismatch after upload: $remoteSize/$srcFileSize bytes. Transfer may have been truncated by the network, please check connectivity and retry.")
         }
     }
@@ -1518,6 +1519,8 @@ class WebDAVClientImpl internal constructor(
                         mkdirsStrict(dir)
                         priorAttemptEligibleForLostResponse = false
                         priorAttemptElapsedMs = 0L
+                        lastWriteStallBytes = -1L
+                        sameOffsetStallCount = 0
                         continue
                     }
                 }
@@ -1561,6 +1564,8 @@ class WebDAVClientImpl internal constructor(
                     }
                     priorAttemptEligibleForLostResponse = false
                     priorAttemptElapsedMs = 0L
+                    lastWriteStallBytes = -1L
+                    sameOffsetStallCount = 0
                     evictConnectionPools()
                     val msg = "PUT delayed-412 self-heal retry path=$remotePath attempt=${attempt + 1}/${decision412.maxRetries} " +
                         "delayedSize=$delayedSize backoffMs=${decision412.delayMs}$diag"
@@ -1589,6 +1594,8 @@ class WebDAVClientImpl internal constructor(
                     if (!decision.shouldRetry) throw e
                     priorAttemptEligibleForLostResponse = false
                     priorAttemptElapsedMs = 0L
+                    lastWriteStallBytes = -1L
+                    sameOffsetStallCount = 0
                     uploadPacer.onTransientFailureSignal()
                     evictConnectionPools()
                     val msg = "PUT 2xx-truncated retry path=$remotePath attempt=${attempt + 1}/${decision.maxRetries} " +
@@ -1612,26 +1619,41 @@ class WebDAVClientImpl internal constructor(
 
                 var preProbedRemoteSize: Long? = null
                 var hasPreProbedRemoteSize = false
-                if (decision.category == WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO &&
-                    writeCompletedNormally.get() &&
+                val currentAttemptLostResponse = writeCompletedNormally.get() &&
                     written >= expectedSize &&
-                    e !is WebDavHttpException &&
-                    ownershipConfirmed
+                    e !is WebDavHttpException
+                val priorAttemptDelayedMaterialization = attempt > 0 &&
+                    priorAttemptEligibleForLostResponse &&
+                    written == 0L
+                if (decision.category == WebDavRetryPolicy.RetryCategory.TRANSIENT_SERVER_OR_IO &&
+                    ownershipConfirmed &&
+                    (currentAttemptLostResponse || priorAttemptDelayedMaterialization)
                 ) {
-                    // 客户端已完整写出并 flush 全部字节，仅在等待 HTTP 响应阶段超时/断连：
+                    // 客户端已完整写出并 flush 全部字节，仅在等待 HTTP 响应阶段超时/断连（或前次完整上传在重试前延迟落盘且本次未写字节）：
                     // 先探测并复核远端是否已完整落盘，避免对已成功的上传误惩罚 Pacer 或触发 5-15 分钟熔断冷却。
                     val probedSize = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
                     if (probedSize == expectedSize) {
                         val reconfirmed = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
                         if (reconfirmed == expectedSize) {
-                            val msg = "PUT accepted after lost response path=$remotePath written=$written " +
+                            val acceptedTag = if (currentAttemptLostResponse) {
+                                "lost response"
+                            } else {
+                                "delayed prior-attempt materialization"
+                            }
+                            val msg = "PUT accepted after $acceptedTag path=$remotePath written=$written " +
                                 "remoteSize=$reconfirmed attempt=$attempt$diag"
                             log { msg }
                             options.onStatus(msg)
                             retryPolicy.recordSuccess()
                             circuitBreaker.onSuccess()
                             evictConnectionPools()
-                            uploadPacer.onPartSuccess(expectedSize, attemptElapsedMs.coerceAtLeast(1L))
+                            if (currentAttemptLostResponse) {
+                                uploadPacer.onPartSuccess(expectedSize, attemptElapsedMs.coerceAtLeast(1L))
+                            } else if (priorAttemptElapsedMs > 0L) {
+                                uploadPacer.onPartSuccess(expectedSize, priorAttemptElapsedMs)
+                            } else {
+                                uploadPacer.onPartSuccess(0L, 0L)
+                            }
                             return
                         }
                         preProbedRemoteSize = reconfirmed
@@ -1874,12 +1896,54 @@ class WebDAVClientImpl internal constructor(
 
                         remoteSize == expectedSize -> {
                             if (written < expectedSize) {
-                                throw IOException(
-                                    "Remote size ($remoteSize) matches expected ($expectedSize) but client only wrote $written bytes for $remotePath",
-                                    e,
-                                )
+                                if (attempt > 0 && ownershipConfirmed && priorAttemptEligibleForLostResponse && written == 0L) {
+                                    val reconfirmed = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
+                                    if (reconfirmed == expectedSize) {
+                                        val msg = "PUT accepted after delayed prior-attempt materialization path=$remotePath " +
+                                            "written=$written remoteSize=$reconfirmed attempt=$attempt$diag"
+                                        log { msg }
+                                        options.onStatus(msg)
+                                        retryPolicy.recordSuccess()
+                                        circuitBreaker.onSuccess()
+                                        evictConnectionPools()
+                                        if (priorAttemptElapsedMs > 0L) {
+                                            uploadPacer.onPartSuccess(expectedSize, priorAttemptElapsedMs)
+                                        } else {
+                                            uploadPacer.onPartSuccess(0L, 0L)
+                                        }
+                                        return
+                                    }
+                                    if (reconfirmed != null && reconfirmed != expectedSize) {
+                                        deleteOwnedPartialAndConfirmAbsent(remotePath, reconfirmed, expectedSize, options.onStatus)
+                                    }
+                                    val reconfirmLabel = if (reconfirmed == null) "reconfirm_absent" else "deleted_reconfirm_partial($reconfirmed)"
+                                    if (!decision.shouldRetry) {
+                                        log {
+                                            "PUT retries exhausted after delayed materialization reconfirm mismatch path=$remotePath attempt=$attempt " +
+                                                "code=${decision.statusCode} written=$written/$expectedSize probeResult=$reconfirmLabel$diag"
+                                        }
+                                        throw e
+                                    }
+                                    val msg = "PUT transient retry after delayed materialization reconfirm mismatch path=$remotePath " +
+                                        "attempt=${attempt + 1}/${decision.maxRetries} code=${decision.statusCode} " +
+                                        "written=$written/$expectedSize escalated=${decision.escalated} " +
+                                        "backoffMs=${if (circuitTripped) 0L else decision.delayMs} probeResult=$reconfirmLabel$diag"
+                                    log { msg }
+                                    options.onStatus(msg)
+                                    priorAttemptEligibleForLostResponse = false
+                                    priorAttemptElapsedMs = 0L
+                                    if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
+                                    attempt++
+                                    continue
+                                }
+                                if (attempt == 0 || !ownershipConfirmed) {
+                                    throw IOException(
+                                        "Remote size ($remoteSize) matches expected ($expectedSize) but client only wrote $written bytes for $remotePath",
+                                        e,
+                                    )
+                                }
                             }
-                            if (e !is WebDavHttpException && ownershipConfirmed && writeCompletedNormally.get()) {
+                            if (written >= expectedSize && e !is WebDavHttpException && ownershipConfirmed && writeCompletedNormally.get()) {
                                 // 客户端已完整写出并 flush 全部字节且仅因断连/超时丢回包，复核一次远端大小一致即可接受
                                 val reconfirmed = remoteSizeStrict(remotePath, resetEscalationOnSuccess = false)
                                 if (reconfirmed == expectedSize) {

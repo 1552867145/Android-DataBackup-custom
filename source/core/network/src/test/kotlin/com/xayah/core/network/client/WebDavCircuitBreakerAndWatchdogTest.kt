@@ -19,6 +19,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -2430,6 +2431,524 @@ class WebDavCircuitBreakerAndWatchdogTest {
         } finally {
             Thread.interrupted()
         }
+    }
+
+    @Test
+    fun staleHalfOpenProbeSuccessPreservesNewerOpenBreakerAndRewaits() {
+        var now = 1_000L
+        val gen1ProbeEntered = java.util.concurrent.CountDownLatch(1)
+        val gen1ProbeRelease = java.util.concurrent.CountDownLatch(1)
+        val gen1ReenteredWait = java.util.concurrent.CountDownLatch(1)
+        val releaseGen1Wait = java.util.concurrent.CountDownLatch(1)
+        val gen1Done = java.util.concurrent.CountDownLatch(1)
+        val gen1Error = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val sleeperCalls = AtomicInteger(0)
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 1,
+            cooldownScheduleMs = longArrayOf(10_000L, 20_000L),
+            maxCooldownCycles = 2,
+            clockMs = { now },
+            sleeper = { _ ->
+                if (sleeperCalls.incrementAndGet() >= 2) {
+                    gen1ReenteredWait.countDown()
+                    releaseGen1Wait.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            },
+        )
+        assertTrue(breaker.onRateLimitHit(429)) // gen 1 OPEN
+        val t1 = Thread {
+            try {
+                breaker.beforeDataUpload(
+                    probe = {
+                        gen1ProbeEntered.countDown()
+                        gen1ProbeRelease.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    },
+                )
+            } catch (t: Throwable) {
+                gen1Error.set(t)
+            } finally {
+                gen1Done.countDown()
+            }
+        }
+        t1.start()
+        assertTrue(gen1ProbeEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        // External success closes gen 1, then a fresh signal opens gen 2
+        breaker.onSuccess()
+        assertTrue(breaker.onRateLimitHit(429)) // gen 2 OPEN (openUntilMs = 11_000)
+        assertEquals(WebDavCircuitBreaker.State.OPEN, breaker.snapshot().state)
+
+        // Release stale gen-1 probe so it returns normally
+        gen1ProbeRelease.countDown()
+        assertTrue(
+            "Stale probe success must NOT close newer OPEN gen 2; thread must re-enter cooldown wait",
+            gen1ReenteredWait.await(5, java.util.concurrent.TimeUnit.SECONDS),
+        )
+        assertEquals(WebDavCircuitBreaker.State.OPEN, breaker.snapshot().state)
+
+        // Now close gen 2 and unblock t1
+        breaker.onSuccess()
+        releaseGen1Wait.countDown()
+        assertTrue(gen1Done.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertNull(gen1Error.get())
+    }
+
+    @Test
+    fun staleHalfOpenProbeFailureDoesNotBypassActiveNewerHalfOpenProbe() {
+        val gen1ProbeEntered = java.util.concurrent.CountDownLatch(1)
+        val gen1ProbeRelease = java.util.concurrent.CountDownLatch(1)
+        val gen2ProbeEntered = java.util.concurrent.CountDownLatch(1)
+        val gen2ProbeRelease = java.util.concurrent.CountDownLatch(1)
+        val t1Returned = java.util.concurrent.CountDownLatch(1)
+        val t2Returned = java.util.concurrent.CountDownLatch(1)
+        val err1 = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val err2 = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 1,
+            cooldownScheduleMs = longArrayOf(0L, 0L),
+            maxCooldownCycles = 2,
+            clockMs = { 0L },
+            sleeper = {},
+        )
+        assertTrue(breaker.onRateLimitHit(429)) // gen 1
+        val t1 = Thread {
+            try {
+                breaker.beforeDataUpload(
+                    probe = {
+                        gen1ProbeEntered.countDown()
+                        gen1ProbeRelease.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        throw java.io.IOException("stale gen 1 probe failed")
+                    },
+                )
+            } catch (t: Throwable) {
+                err1.set(t)
+            } finally {
+                t1Returned.countDown()
+            }
+        }
+        t1.start()
+        assertTrue(gen1ProbeEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        // Reset gen 1, trip gen 2, and let t2 claim gen 2 HALF_OPEN probe
+        breaker.onSuccess()
+        assertTrue(breaker.onRateLimitHit(429)) // gen 2
+        val t2 = Thread {
+            try {
+                breaker.beforeDataUpload(
+                    probe = {
+                        gen2ProbeEntered.countDown()
+                        gen2ProbeRelease.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    },
+                )
+            } catch (t: Throwable) {
+                err2.set(t)
+            } finally {
+                t2Returned.countDown()
+            }
+        }
+        t2.start()
+        assertTrue(gen2ProbeEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(WebDavCircuitBreaker.State.HALF_OPEN, breaker.snapshot().state)
+
+        // Release stale gen-1 probe to fail while gen-2 probe is STILL in flight
+        gen1ProbeRelease.countDown()
+        assertFalse(
+            "Stale gen-1 probe failure must wait for active gen-2 HALF_OPEN probe instead of returning early",
+            t1Returned.await(200, java.util.concurrent.TimeUnit.MILLISECONDS),
+        )
+        assertEquals(WebDavCircuitBreaker.State.HALF_OPEN, breaker.snapshot().state)
+
+        // Complete gen-2 probe -> both threads should now succeed and return
+        gen2ProbeRelease.countDown()
+        assertTrue(t2Returned.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(t1Returned.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertNull(err1.get())
+        assertNull(err2.get())
+        assertEquals(WebDavCircuitBreaker.State.CLOSED, breaker.snapshot().state)
+    }
+
+    @Test
+    fun delayedPriorAttemptMaterializationOnNon412ServerErrorAcceptsAndPreservesPacer() {
+        val dir = "backup/objects/delayed_502"
+        val payload = ByteArray(2 * 1024 * 1024) { (it % 251).toByte() } // 2 MiB
+        val putHits = AtomicInteger(0)
+        val propfindHits = AtomicInteger(0)
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    val hit = putHits.incrementAndGet()
+                    if (hit == 1) {
+                        val sink = Buffer()
+                        req.body!!.writeTo(sink)
+                        Thread.sleep(600L) // ~3.3 MiB/s realistic attempt 0 duration
+                        throw java.net.SocketTimeoutException("Read timed out waiting for commit")
+                    } else {
+                        // Retry immediately fails with HTTP 502 (0 bytes written) after gateway materialized attempt 0
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(502)
+                            .message("Bad Gateway")
+                            .body("".toResponseBody(null))
+                            .build()
+                    }
+                }
+                "PROPFIND" -> {
+                    val pHit = propfindHits.incrementAndGet()
+                    if (pHit == 1) {
+                        // After attempt 0 timeout: not yet materialized
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(404)
+                            .message("Not Found")
+                            .body("".toResponseBody(null))
+                            .build()
+                    } else {
+                        // On attempt 1 (HTTP 502): attempt 0 has materialized at full size
+                        val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${payload.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(207)
+                            .message("Multi-Status")
+                            .body(xml.toResponseBody(null))
+                            .build()
+                    }
+                }
+                else -> error("Unexpected method ${req.method}")
+            }
+        }
+        val pacer = UploadPacer(sleeper = {})
+        val breaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {})
+        val entity = CloudEntity("d502", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L, 0L, 0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = pacer,
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = breaker,
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("d502").toFile().apply { deleteOnExit() }, "part.aai").apply {
+            writeBytes(payload)
+            deleteOnExit()
+        }
+        client.uploadNewFileStrict(
+            tmp,
+            dir,
+            SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+        )
+        assertEquals(2, putHits.get())
+        assertEquals(3, propfindHits.get())
+        assertEquals(WebDavCircuitBreaker.State.CLOSED, breaker.snapshot().state)
+        assertEquals(0, breaker.snapshot().consecutiveSignals)
+        val observed = pacer.snapshot().lastObservedBytesPerSec
+        assertTrue(
+            "observedBytesPerSec must reflect ~600ms attempt 0 (~3.3 MiB/s), got $observed",
+            observed in 1L..(10L * 1024L * 1024L),
+        )
+    }
+
+    @Test
+    fun partialRemoteFileExceptionResetsSameOffsetStallCounter() {
+        val dir = "backup/objects/partial_reset_stall"
+        val payload = ByteArray(1024 * 1024) { (it % 251).toByte() } // 1 MiB
+        val putHits = AtomicInteger(0)
+        val deleteHits = AtomicInteger(0)
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    when (val hit = putHits.incrementAndGet()) {
+                        1, 3 -> {
+                            // Mid-stream stall at 512 KiB
+                            val partialSink = object : ForwardingSink(Buffer()) {
+                                var total = 0L
+                                override fun write(source: Buffer, byteCount: Long) {
+                                    if (total >= 512L * 1024L) {
+                                        throw java.net.SocketException("Connection reset by peer")
+                                    }
+                                    super.write(source, byteCount)
+                                    total += byteCount
+                                }
+                            }.buffer()
+                            req.body!!.writeTo(partialSink)
+                            error("Should have reset mid-stream at hit $hit")
+                        }
+                        2, 4 -> {
+                            req.body!!.writeTo(Buffer())
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(201)
+                                .message("Created")
+                                .body("".toResponseBody(null))
+                                .build()
+                        }
+                        else -> error("Unexpected PUT hit $hit")
+                    }
+                }
+                "PROPFIND" -> {
+                    val sizeResp = when (putHits.get()) {
+                        2 -> if (deleteHits.get() == 0) payload.size - 1024 else -1 // 2xx truncated, then absent after DELETE
+                        4 -> payload.size
+                        else -> -1
+                    }
+                    if (sizeResp < 0) {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(404)
+                            .message("Not Found")
+                            .body("".toResponseBody(null))
+                            .build()
+                    } else {
+                        val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>$sizeResp</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(207)
+                            .message("Multi-Status")
+                            .body(xml.toResponseBody(null))
+                            .build()
+                    }
+                }
+                "DELETE" -> {
+                    deleteHits.incrementAndGet()
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(204)
+                        .message("No Content")
+                        .body("".toResponseBody(null))
+                        .build()
+                }
+                else -> error("Unexpected method ${req.method}")
+            }
+        }
+        val entity = CloudEntity("partial-rst", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L, 0L, 0L, 0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {}),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("partial-rst").toFile().apply { deleteOnExit() }, "part.aai").apply {
+            writeBytes(payload)
+            deleteOnExit()
+        }
+        // Hit 1 stalls -> Hit 2 writes full but 2xx-truncated -> Hit 3 stalls (must NOT abort as repeatCount=2!) -> Hit 4 succeeds
+        client.uploadNewFileStrict(
+            tmp,
+            dir,
+            SnapshotRemoteStore.UploadOptions(
+                skipInitialExistsCheck = true,
+                ownedUnreferencedTarget = true,
+                abortOnRepeatedSameOffsetStall = true,
+                minMidStreamStallBytes = 256L * 1024L,
+                repeatedStallAbortThreshold = 2,
+            ),
+        )
+        assertEquals(4, putHits.get())
+        assertEquals(1, deleteHits.get())
+    }
+
+    @Test
+    fun uploadEncodesSpecialFilenameCharactersForPutAndPostUploadSizeCheck() {
+        val payload = "hello webdav".toByteArray()
+        val tmpDir = Files.createTempDirectory("upload-encode").toFile().apply { deleteOnExit() }
+        val srcFile = File(tmpDir, "app #1?.tar").apply {
+            writeBytes(payload)
+            deleteOnExit()
+        }
+        var putUrl: String? = null
+        var propfindUrl: String? = null
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    putUrl = req.url.toString()
+                    req.body!!.writeTo(Buffer())
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(201)
+                        .message("Created")
+                        .body("".toResponseBody(null))
+                        .build()
+                }
+                "PROPFIND" -> {
+                    propfindUrl = req.url.toString()
+                    val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${payload.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(207)
+                        .message("Multi-Status")
+                        .body(xml.toResponseBody(null))
+                        .build()
+                }
+                else -> error("Unexpected method ${req.method}")
+            }
+        }
+        val entity = CloudEntity("enc", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {}),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        client.upload(srcFile.absolutePath, "backup/dir") { _, _ -> }
+        assertEquals("http://127.0.0.1:5244/dav/backup/dir/app%20%231%3F.tar", putUrl)
+        assertTrue(client.existsStrict("backup/dir/app #1?.tar"))
+        assertEquals(putUrl, propfindUrl)
+    }
+
+    @Test
+    fun retryPartialWriteWithFullRemoteFileCleansOwnedFileAndRetries() {
+        val dir = "backup/objects/retry_partial_full"
+        val payload = ByteArray(1024 * 1024) { (it % 251).toByte() } // 1 MiB
+        val putHits = AtomicInteger(0)
+        val deleteHits = AtomicInteger(0)
+        var remoteMaterialized = false
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    when (val hit = putHits.incrementAndGet()) {
+                        1 -> {
+                            // Attempt 0 fails mid-stream -> priorAttemptEligibleForLostResponse = false
+                            val partialSink = object : ForwardingSink(Buffer()) {
+                                var total = 0L
+                                override fun write(source: Buffer, byteCount: Long) {
+                                    if (total >= 256L * 1024L) {
+                                        throw java.net.SocketException("Connection reset by peer")
+                                    }
+                                    super.write(source, byteCount)
+                                    total += byteCount
+                                }
+                            }.buffer()
+                            req.body!!.writeTo(partialSink)
+                            error("Should have reset")
+                        }
+                        2 -> {
+                            // Attempt 1 writes 256 KiB and fails, while gateway now reports full size from async lag
+                            remoteMaterialized = true
+                            val partialSink = object : ForwardingSink(Buffer()) {
+                                var total = 0L
+                                override fun write(source: Buffer, byteCount: Long) {
+                                    if (total >= 256L * 1024L) {
+                                        throw java.net.SocketException("Connection reset by peer")
+                                    }
+                                    super.write(source, byteCount)
+                                    total += byteCount
+                                }
+                            }.buffer()
+                            req.body!!.writeTo(partialSink)
+                            error("Should have reset")
+                        }
+                        3 -> {
+                            // Attempt 2 succeeds after full-size owned cleanup
+                            req.body!!.writeTo(Buffer())
+                            remoteMaterialized = true
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(201)
+                                .message("Created")
+                                .body("".toResponseBody(null))
+                                .build()
+                        }
+                        else -> error("Unexpected PUT hit $hit")
+                    }
+                }
+                "PROPFIND" -> {
+                    if (!remoteMaterialized) {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(404)
+                            .message("Not Found")
+                            .body("".toResponseBody(null))
+                            .build()
+                    } else {
+                        val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${payload.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(207)
+                            .message("Multi-Status")
+                            .body(xml.toResponseBody(null))
+                            .build()
+                    }
+                }
+                "DELETE" -> {
+                    deleteHits.incrementAndGet()
+                    remoteMaterialized = false
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(204)
+                        .message("No Content")
+                        .body("".toResponseBody(null))
+                        .build()
+                }
+                else -> error("Unexpected method ${req.method}")
+            }
+        }
+        val entity = CloudEntity("rpf", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L, 0L, 0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {}),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("rpf").toFile().apply { deleteOnExit() }, "part.aai").apply {
+            writeBytes(payload)
+            deleteOnExit()
+        }
+        client.uploadNewFileStrict(
+            tmp,
+            dir,
+            SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+        )
+        assertEquals(3, putHits.get())
+        assertEquals(1, deleteHits.get())
     }
 
     private fun readLine(input: java.io.InputStream): String {

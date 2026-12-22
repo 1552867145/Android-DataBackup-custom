@@ -549,7 +549,8 @@ class SnapshotCheckpointStore(
         }
 
         val usable = runCatching { loaded.stagingDir.usableSpace }.getOrDefault(0L)
-        val needed = oldPart.size + minFreeMarginBytes.coerceAtLeast(0L)
+        val manifestBytes = if (loaded.manifestFile.isFile) loaded.manifestFile.length() else 0L
+        val needed = oldPart.size + manifestBytes + minFreeMarginBytes.coerceAtLeast(0L)
         if (usable in 1L until needed) {
             throw IOException(
                 "Insufficient local storage to adaptively re-split $oldPartName: " +

@@ -153,9 +153,33 @@ class WebDavCircuitBreaker(
             try {
                 onStatus("Circuit breaker HALF_OPEN: sending lightweight PROPFIND probe (cycle $cycleNumber/$maxCooldownCycles)")
                 probe()
-                onSuccess()
-                onStatus("Circuit breaker CLOSED: lightweight probe succeeded, resuming upload")
-                return
+                val outcome = synchronized(lock) {
+                    when {
+                        state == State.HALF_OPEN && openGeneration == observedGeneration -> {
+                            state = State.CLOSED
+                            consecutiveSignals = 0
+                            cooldownCyclesCompleted = 0
+                            openUntilMs = 0L
+                            probeInFlight = false
+                            lock.notifyAll()
+                            1
+                        }
+                        state == State.CLOSED -> {
+                            lock.notifyAll()
+                            0
+                        }
+                        else -> {
+                            lock.notifyAll()
+                            -1
+                        }
+                    }
+                }
+                if (outcome == 1) {
+                    onStatus("Circuit breaker CLOSED: lightweight probe succeeded, resuming upload")
+                    return
+                }
+                if (outcome == 0) return
+                continue
             } catch (probeFailure: IOException) {
                 if (probeFailure is java.nio.channels.ClosedByInterruptException) {
                     Thread.currentThread().interrupt()
@@ -187,7 +211,7 @@ class WebDavCircuitBreaker(
                         lock.notifyAll()
                         shouldContinue = true
                     } else {
-                        if (state == State.OPEN) shouldContinue = true
+                        if (state != State.CLOSED) shouldContinue = true
                         lock.notifyAll()
                     }
                 }

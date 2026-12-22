@@ -811,7 +811,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 val preservedNote = if (checkpointPersisted) {
                     val saved = cpStore.loadBySlotKey(slotKey)?.record
                     val fixedOffsetHint = if (e is com.xayah.core.util.UploadFixedOffsetStallException) {
-                        "\nFixed-offset stall hint: if using plaintext http://, switch WebDAV URL to https:// (enable Insecure option for self-signed certs) and rerun to resume this exact checkpoint; if already on https://, discard checkpoint and repack with a different ZSTD compression level."
+                        "\nFixed-offset stall hint: if using plaintext http://, disable phone VPN (or bypass LAN IP) or switch WebDAV URL to https:// (enable Insecure option for self-signed certs) and rerun to resume this exact checkpoint; if https:// still stalls at the same offset, check OpenList host antivirus/real-time scanner (exclude OpenList temp dir) and OpenList server logs."
                     } else ""
                     if (saved != null) {
                         "\nR2 checkpoint preserved under filesDir (${saved.uploadedParts.size}/${saved.`object`.parts.size} parts uploaded); rerun to resume or discard in Setup/Settings.$fixedOffsetHint"

@@ -637,7 +637,14 @@ class SnapshotCommitCoordinator(
         if (store.existsStrict(manifestRemotePath)) {
             val remoteManifest = readManifest(record.snapshotId)
                 ?: throw SnapshotStoreException("Existing resumed snapshot manifest unreadable: $manifestRemotePath")
-            if (remoteManifest.snapshotId != record.snapshotId || remoteManifest.dataType != record.dataType) {
+            val remoteObj = (listOf(remoteManifest.base) + remoteManifest.deltaSteps.mapNotNull { it.`object` })
+                .firstOrNull { it.objectId == effectiveObj.objectId }
+            if (remoteManifest.snapshotId != record.snapshotId ||
+                remoteManifest.dataType != record.dataType ||
+                remoteManifest.parentSnapshotId != record.expectedHeadId ||
+                remoteManifest.compressionType != record.compressionType ||
+                remoteObj != effectiveObj
+            ) {
                 throw SnapshotStoreException("Existing resumed snapshot manifest mismatch: $manifestRemotePath")
             }
             onProgress("Resume: reused already-uploaded manifest ${record.snapshotId}")
@@ -655,6 +662,7 @@ class SnapshotCommitCoordinator(
             snapshotId = record.snapshotId,
             expectedHeadId = record.expectedHeadId,
             publishHead = publishHead,
+            requireNullRepresentation = true,
             onProgress = onProgress,
         )
     }
@@ -664,6 +672,7 @@ class SnapshotCommitCoordinator(
         snapshotId: String,
         expectedHeadId: String?,
         publishHead: Boolean,
+        requireNullRepresentation: Boolean = false,
         onProgress: (String) -> Unit,
     ): FileSnapshotChainUtil.SnapshotHead = synchronized(lockFor(baseDir)) {
         val oldHead = readHead()
@@ -673,7 +682,9 @@ class SnapshotCommitCoordinator(
             onProgress("Snapshot $snapshotId already published in head (idempotent)")
             return@synchronized oldHead
         }
-        if (oldHead?.snapshots?.get(dataType) != expectedHeadId) {
+        if (oldHead?.snapshots?.get(dataType) != expectedHeadId ||
+            (requireNullRepresentation && oldHead?.representations?.get(dataType) != null)
+        ) {
             throw CheckpointHeadMismatchException("Snapshot head changed during backup")
         }
         val newHead = FileSnapshotChainUtil.SnapshotHead(
