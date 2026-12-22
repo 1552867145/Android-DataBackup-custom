@@ -190,6 +190,8 @@ class MediumBackupUtil @Inject constructor(
             log { "ExclusionList: $TrashedFilePatterns." }
             // 光报模式用户看不出跳了哪些文件（一个相册目录实测几百个），顺手把命中项捞出来报一下
             TrashedUtil.logExcluded(scene = " from backup", paths = TrashedUtil.scanDir(src))
+            var compressExitCode = 0
+            var fatalCompressError = false
             Tar.compress(
                 // 跳过媒体库回收站/写入中的文件（.trashed-* / .pending-*）。
                 // 判据见 TrashedFilePatterns —— 这类文件还在目录里，但 MediaStore 标了
@@ -202,32 +204,36 @@ class MediumBackupUtil @Inject constructor(
                 dst = dst,
                 extra = ct.getCompressPara(level, threads)
             ).also { result ->
-                // tar 的非 0 退出码有两类，归档本身都可能已完整写出，故不在此处判失败，
-                // 统一交给紧随其后的 testArchive 裁定（能被 tar -tf 完整列出即算成功）：
+                compressExitCode = result.code
+                // GNU tar 的 1/2 退出码可能对应完整可读归档，交由紧随其后的 testArchive 裁定
+                // （即便关闭压缩测试，对 1/2 也会强制执行完整性测试；其余致命非 0 退出码直接判失败并删残包）：
                 //  1 = 读取期间源有变动（措辞有多种：file changed / file removed before we read it /
                 //      file shrank 等），不逐条枚举警告文案（枚举必漏，实测抖音 btm_scope_config 翻车）；
                 //  2 = 个别条目无法读取（实测 DCIM/.tmfs 这类隐藏目录连 root 都 Permission denied）。
-                // 归档真损坏（如磁盘写满）时 testArchive 会失败、最终仍判失败，所以不存在放行坏归档的风险。
                 if (result.isSuccess.not()) {
-                    log { "tar exited with code ${result.code}; archive kept, verdict by testArchive." }
+                    log { "tar exited with code ${result.code}; verdict by testArchive." }
                 }
                 if (StorageLimit.isTooLargeError(result.code, result.out)) {
+                    fatalCompressError = true
                     out.add(log { context.getString(R.string.fat32_archive_aborted) })
                 }
                 out.addAll(result.out)
             }
-            commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
+            commonBackupUtil.testArchive(
+                src = dst,
+                ct = ct,
+                compressExitCode = compressExitCode,
+                fatalCompressError = fatalCompressError,
+            ).also { result ->
                 isSuccess = isSuccess && result.isSuccess
                 out.addAll(result.out)
-                if (result.isSuccess) {
-                    // testArchive 只判 tar -tf 的退出码：tar 返回 0 却没写出归档时会误判成功
-                    // （真机第 7 轮 B2 抓到 0 字节主版本 + 完成页谎报成功）。必须再校验
-                    // 归档真实存在且非空，判失败才能让 COPY 归档回滚、不留下残缺主版本。
-                    val archiveBytes = if (rootService.exists(dst)) rootService.calculateSize(dst) else 0L
-                    if (archiveBytes <= 0L) {
-                        isSuccess = false
-                        out.add(log { "Archive is empty after compression: $dst" })
-                    } else {
+                isSuccess = PackagesBackupUtil.finalizeCompressedArchive(
+                    priorSuccess = isSuccess,
+                    dst = dst,
+                    exists = { rootService.exists(it) },
+                    calculateSize = { rootService.calculateSize(it) },
+                    onEmpty = { out.add(log { "Archive is empty after compression: $dst" }) },
+                    onValid = { archiveBytes ->
                         m.setDataBytes(sizeBytes)
                         m.setDisplayBytes(archiveBytes)
                         ChecksumUtil.write(rootService = rootService, src = dst)?.let { md5 ->
@@ -235,8 +241,8 @@ class MediumBackupUtil @Inject constructor(
                         }
                         // 增量清单随归档落盘：下次备份据此判定「未变化」跳过 tar。
                         if (allowIncremental && srcHash != null) IncrementalBackupUtil.write(rootService, dst, srcHash, params)
-                    }
-                }
+                    },
+                )
             }
         }
 

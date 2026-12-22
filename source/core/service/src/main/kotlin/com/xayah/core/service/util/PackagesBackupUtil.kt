@@ -267,6 +267,8 @@ class PackagesBackupUtil @Inject constructor(
         var isSuccess: Boolean
         val out = mutableListOf<String>()
 
+        var compressExitCode = 0
+        var fatalCompressError = false
         Tar.compress(
             exclusionList = listOf(),
             h = "",
@@ -276,9 +278,16 @@ class PackagesBackupUtil @Inject constructor(
             extra = tarCt.getCompressPara(context.readCompressionLevel().first(), context.readCompressionThreads().first())
         ).also { result ->
             isSuccess = result.isSuccess
+            compressExitCode = result.code
+            fatalCompressError = !result.isSuccess || StorageLimit.isTooLargeError(result.code, result.out)
             out.addAll(result.out)
         }
-        commonBackupUtil.testArchive(src = dst, ct = tarCt).also { result ->
+        commonBackupUtil.testArchive(
+            src = dst,
+            ct = tarCt,
+            compressExitCode = compressExitCode,
+            fatalCompressError = fatalCompressError,
+        ).also { result ->
             isSuccess = isSuccess && result.isSuccess
             out.addAll(result.out)
         }
@@ -497,12 +506,21 @@ class PackagesBackupUtil @Inject constructor(
                     t.updateInfo(dataType = dataType, state = OperationState.SKIP)
                     out.add(log { if (reused) "Data has not changed. Reused archive from preserved version." else "Data has not changed." })
                 } else {
+                    var compressExitCode = 0
+                    var fatalCompressError = false
                     Tar.compressInCur(cur = srcDir, src = "./*.apk", dst = dst, extra = ct.getCompressPara(level, threads))
                         .also { result ->
                             isSuccess = result.isSuccess
+                            compressExitCode = result.code
+                            fatalCompressError = !result.isSuccess || StorageLimit.isTooLargeError(result.code, result.out)
                             out.addAll(result.out)
                         }
-                    commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
+                    commonBackupUtil.testArchive(
+                        src = dst,
+                        ct = ct,
+                        compressExitCode = compressExitCode,
+                        fatalCompressError = fatalCompressError,
+                    ).also { result ->
                         isSuccess = isSuccess && result.isSuccess
                         out.addAll(result.out)
                         isSuccess = finalizeCompressedArchive(
@@ -642,6 +660,8 @@ class PackagesBackupUtil @Inject constructor(
                 out.add(log { if (reused) "Data has not changed. Reused archive from preserved version." else "Data has not changed." })
             } else {
                 // Compress and test.
+                var compressExitCode = 0
+                var fatalCompressError = false
                 Tar.compress(
                     exclusionList = exclusionList,
                     h = if (followSymlinks) "-h" else "",
@@ -650,6 +670,7 @@ class PackagesBackupUtil @Inject constructor(
                     dst = dst,
                     extra = ct.getCompressPara(level, threads)
                 ).also { result ->
+                    compressExitCode = result.code
                     // 被系统主动杀（温控/OOM/厂商内存守护等，SIGKILL → 退出码 137）时自动抓取证信息，
                     // 区分凶手用（dmesg 的 OOM 记录 / thermal 温度 / Athena 等日志）
                     if (result.code == 137) {
@@ -657,21 +678,26 @@ class PackagesBackupUtil @Inject constructor(
                     }
                     // 预检漏网时（预估不准）也要给出可读原因，别让用户只看到一连串 tar/zstd 报错
                     if (StorageLimit.isTooLargeError(result.code, result.out)) {
+                        fatalCompressError = true
                         out.add(log { context.getString(R.string.fat32_archive_aborted) })
                     }
-                    // GNU tar 非 0 退出码有两类，归档本身都可能已完整写出，故不在此处判失败，
-                    // 统一交给紧随其后的 testArchive 裁定（能被 tar -tf 完整列出即算成功）：
+                    // GNU tar 的 1/2 退出码可能对应完整可读归档，交由紧随其后的 testArchive 裁定
+                    // （即便关闭压缩测试，对 1/2 也会强制执行完整性测试；其余致命非 0 退出码直接判失败并删残包）：
                     //  1 = 读取期间源有变动（告警措辞有多种："file changed as we read it"、
                     //      "File removed before we read it"、"file shrank" 等，全是打包窗口内源被 App
                     //      自身改动的竞态），不逐条枚举文案（枚举必漏）；
                     //  2 = 个别条目无法读取（实测媒体备份 DCIM 时 .tmfs 这类目录连 root 都 Permission denied）。
-                    // 归档真损坏（如磁盘写满）时 testArchive 会失败、最终仍判失败，不存在放行坏归档的风险。
                     if (result.isSuccess.not()) {
-                        log { "tar exited with code ${result.code}; archive kept, verdict by testArchive." }
+                        log { "tar exited with code ${result.code}; verdict by testArchive." }
                     }
                     out.addAll(result.out)
                 }
-                commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
+                commonBackupUtil.testArchive(
+                    src = dst,
+                    ct = ct,
+                    compressExitCode = compressExitCode,
+                    fatalCompressError = fatalCompressError,
+                ).also { result ->
                     isSuccess = isSuccess && result.isSuccess
                     out.addAll(result.out)
                     isSuccess = finalizeCompressedArchive(

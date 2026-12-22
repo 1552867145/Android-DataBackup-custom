@@ -36,10 +36,13 @@ class CommonBackupUtil @Inject constructor(
 ) {
     companion object {
         private const val TAG = "CommonBackupUtil"
+        internal val TOLERABLE_COMPRESS_EXIT_CODES = setOf(1, 2)
 
         internal suspend fun evaluateArchiveTest(
             src: String,
             compressionTestEnabled: Boolean,
+            compressExitCode: Int = 0,
+            fatalCompressError: Boolean = false,
             runTarTest: suspend () -> ShellResult,
             exists: suspend (String) -> Boolean,
             calculateSize: suspend (String) -> Long,
@@ -50,7 +53,23 @@ class CommonBackupUtil @Inject constructor(
             var input: List<String>
             val out = mutableListOf<String>()
 
-            if (compressionTestEnabled) {
+            val isFatalCompressFailure =
+                fatalCompressError || (compressExitCode != 0 && compressExitCode !in TOLERABLE_COMPRESS_EXIT_CODES)
+            if (isFatalCompressFailure) {
+                code = if (compressExitCode != 0) compressExitCode else -1
+                input = listOf()
+                out.add(logMsg("Compression failed fatally (code=$compressExitCode, fatal=$fatalCompressError), rejecting archive: $src"))
+                if (exists(src)) {
+                    deleteRecursively(src)
+                }
+                return ShellResult(code = code, input = input, out = out)
+            }
+
+            val forceTarTest = compressExitCode in TOLERABLE_COMPRESS_EXIT_CODES
+            if (compressionTestEnabled || forceTarTest) {
+                if (!compressionTestEnabled && forceTarTest) {
+                    out.add(logMsg("Compression exited with code $compressExitCode while compression test is disabled; forcing archive integrity test: $src"))
+                }
                 runTarTest().also { result ->
                     code = result.code
                     input = result.input
@@ -130,10 +149,17 @@ class CommonBackupUtil @Inject constructor(
         ShellResult(code = if (isSuccess) 0 else -1, input = listOf(), out = out)
     }
 
-    suspend fun testArchive(src: String, ct: CompressionType): ShellResult =
+    suspend fun testArchive(
+        src: String,
+        ct: CompressionType,
+        compressExitCode: Int = 0,
+        fatalCompressError: Boolean = false,
+    ): ShellResult =
         evaluateArchiveTest(
             src = src,
             compressionTestEnabled = context.readCompressionTest().first(),
+            compressExitCode = compressExitCode,
+            fatalCompressError = fatalCompressError,
             runTarTest = { Tar.test(src = src, extra = ct.decompressPara) },
             exists = { rootService.exists(it) },
             calculateSize = { rootService.calculateSize(it) },
