@@ -231,25 +231,15 @@ class AppsRepo @Inject constructor(
     }
 
     /**
-     * 定时备份按指定应用范围激活：先清空备份侧旧勾选，再仅激活匹配 [selectedPackages] 的应用。
-     * [selectedPackages] 为空时退回 [activateAllForBackup]（全量第三方应用）。
+     * 定时备份按指定应用范围解析目标应用集合（只读查询，绝不修改全局手动勾选状态）。
+     * - [selectedPackages] 为空：返回全部未屏蔽的第三方应用（与「全部第三方应用」语义一致）。
+     * - [selectedPackages] 非空：返回匹配 [com.xayah.core.model.SchedulePackageSelector.matches] 的未屏蔽应用。
      */
-    suspend fun activatePackagesForBackup(selectedPackages: List<String>) {
-        if (selectedPackages.isEmpty()) {
-            activateAllForBackup()
-            return
-        }
-        val allApps = appsDao.queryPackages(OpType.BACKUP, blocked = false)
-        if (allApps.isNotEmpty()) {
-            appsDao.activateByIds(allApps.map { it.id }, false)
-        }
-        val matched = allApps.filter {
-            com.xayah.core.model.SchedulePackageSelector.matches(it.packageName, it.userId, selectedPackages)
-        }
-        if (matched.isNotEmpty()) {
-            appsDao.activateByIds(matched.map { it.id }, true)
-        }
-    }
+    suspend fun resolvePackagesForSchedule(selectedPackages: List<String>): List<PackageEntity> =
+        filterPackagesForSchedule(
+            candidates = appsDao.queryPackages(OpType.BACKUP, blocked = false),
+            selectedPackages = selectedPackages,
+        )
 
     fun queryBackupAppsFlow(): Flow<List<PackageEntity>> =
         appsDao.queryPackagesFlow(OpType.BACKUP, blocked = false)

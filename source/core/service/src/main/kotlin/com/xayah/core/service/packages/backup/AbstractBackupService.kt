@@ -23,7 +23,11 @@ import com.xayah.core.model.database.preserveArchiveRelativeDir
 import com.xayah.core.model.database.ProcessingInfoEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.util.set
+import com.xayah.core.service.BackupSelectionScope
 import com.xayah.core.service.R
+import com.xayah.core.service.preservePackageActivatedFlag
+import com.xayah.core.service.resolvePackagesForBackup
+import com.xayah.core.service.shouldResetBackupList
 import com.xayah.core.service.model.NecessaryInfo
 import com.xayah.core.service.packages.AbstractPackagesService
 import com.xayah.core.service.util.IncrementalBackupUtil
@@ -83,7 +87,10 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
 
     @SuppressLint("StringFormatInvalid")
     override suspend fun onInitializing() {
-        val packages = mPackageRepo.queryActivated(OpType.BACKUP)
+        mPkgEntities.clear()
+        val packages = resolvePackagesForBackup(mSelectionScope) {
+            mPackageRepo.queryActivated(OpType.BACKUP)
+        }
         packages.forEach { pkg ->
             mPkgEntities.add(
                 TaskDetailPackageEntity(
@@ -259,7 +266,11 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
 
     override suspend fun onProcessing() {
         // Preprocessing creates the actual archive directory: local destination or cloud staging.
-        mTaskEntity.update(rawBytes = mTaskRepo.getRawBytes(TaskType.PACKAGE), availableBytes = mTaskRepo.getAvailableBytes(OpType.BACKUP, mRootDir), totalBytes = mTaskRepo.getTotalBytes(OpType.BACKUP, mRootDir), totalCount = mPkgEntities.size)
+        val rawBytes = when (mSelectionScope) {
+            is BackupSelectionScope.ExplicitPackages -> mTaskRepo.getRawBytes(mPkgEntities.map { it.packageEntity })
+            else -> mTaskRepo.getRawBytes(TaskType.PACKAGE)
+        }
+        mTaskEntity.update(rawBytes = rawBytes, availableBytes = mTaskRepo.getAvailableBytes(OpType.BACKUP, mRootDir), totalBytes = mTaskRepo.getTotalBytes(OpType.BACKUP, mRootDir), totalCount = mPkgEntities.size)
         log { "Task count: ${mPkgEntities.size}." }
 
         val killAppOption = mContext.readKillAppOption().first()
@@ -425,8 +436,14 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                                 return@executeAtLeast
                             }
                             mPackageDao.upsert(restoreEntity)
-                            mPackageDao.upsert(cleanP)
-                            pkg.update(packageEntity = cleanP)
+                            val latestActivated = if (mSelectionScope is BackupSelectionScope.ExplicitPackages) {
+                                mPackageDao.queryById(cleanP.id)?.extraInfo?.activated
+                            } else {
+                                null
+                            }
+                            val persistedBackupEntity = preservePackageActivatedFlag(cleanP, mSelectionScope, latestActivated)
+                            mPackageDao.upsert(persistedBackupEntity)
+                            pkg.update(packageEntity = persistedBackupEntity)
                             mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
                         } else {
                             mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
@@ -551,7 +568,8 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                 }
                 // D(备份侧对齐)：开关文案即「备份完成后取消勾选所选项」。原实现额外要求
                 // failureCount == 0，只要有任何一条失败（例如已删除用户残留的幽灵条目）就永远清不掉勾选。
-                if (mContext.readResetBackupList().first()) {
+                // 显式范围任务（定时计划）绝不能清空用户的全局手动勾选。
+                if (shouldResetBackupList(mSelectionScope, mContext.readResetBackupList().first())) {
                     mPackageDao.clearActivated(OpType.BACKUP)
                 }
                 if (runCatchingOnService { clear() }.not()) {

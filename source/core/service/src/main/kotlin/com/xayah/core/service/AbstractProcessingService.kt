@@ -29,10 +29,12 @@ import com.xayah.core.util.LogUtil
 import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.withLog
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 internal abstract class AbstractProcessingService : Service() {
     override fun onBind(intent: Intent): IBinder {
@@ -139,23 +141,48 @@ internal abstract class AbstractProcessingService : Service() {
     private val mPreprocessingEntities: MutableList<ProcessingInfoEntity> = mutableListOf()
     private val mPostProcessingEntities: MutableList<ProcessingInfoEntity> = mutableListOf()
     private var mIsInitialized: Boolean = false
+    protected var mSelectionScope: BackupSelectionScope = BackupSelectionScope.GlobalActivated
+        private set
     protected var mStartTimestamp: Long = 0
     protected var mEndTimestamp: Long = 0
 
     @SuppressLint("StringFormatInvalid")
-    suspend fun initialize(): Long {
+    suspend fun initialize(selectionScope: BackupSelectionScope = BackupSelectionScope.GlobalActivated): Long {
         mMutex.withLock {
-            if (mIsInitialized.not()) {
-                mTaskDao.upsert(mTaskEntity).apply {
-                    // Initialize task id.
-                    mTaskEntity.id = this
+            if (mIsInitialized) {
+                if (canReuseInitializedService(mSelectionScope, selectionScope)) {
+                    return mTaskEntity.id
                 }
+                throw ProcessingServiceBusyException(
+                    "Processing service already initialized with scope=$mSelectionScope, rejecting scope=$selectionScope"
+                )
+            }
 
+            mSelectionScope = selectionScope
+            mPreprocessingEntities.clear()
+            mPostProcessingEntities.clear()
+            mTaskDao.upsert(mTaskEntity).apply {
+                // Initialize task id.
+                mTaskEntity.id = this
+            }
+
+            try {
                 onInitializingPreprocessingEntities(mPreprocessingEntities)
                 onInitializingPostProcessingEntities(mPostProcessingEntities)
                 onInitializing()
-
                 mIsInitialized = true
+            } catch (t: Throwable) {
+                withContext(NonCancellable) {
+                    val createdTaskId = mTaskEntity.id
+                    if (createdTaskId != 0L) {
+                        runCatching { mTaskDao.clearProcessing(createdTaskId) }.withLog()
+                        mTaskEntity.id = 0L
+                    }
+                    mPreprocessingEntities.clear()
+                    mPostProcessingEntities.clear()
+                    runCatching { stopSelf() }.withLog()
+                }
+                throw t
             }
             return mTaskEntity.id
         }

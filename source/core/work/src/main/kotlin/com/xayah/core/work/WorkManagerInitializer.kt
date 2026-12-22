@@ -115,6 +115,8 @@ object WorkManagerInitializer {
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.MINUTES)
             .build()
+        // 不同计划保留独立 unique-work 名称以便按 schedule.id 单独更新/取消；
+        // 跨计划并发执行时的忙检查、范围解析与任务初始化由 ScheduledBackupCoordinator 进程内原子串行化。
         WorkManager.getInstance(context)
             .enqueueUniqueWork(SCHEDULE_WORK_PREFIX + schedule.id, ExistingWorkPolicy.REPLACE, request)
     }

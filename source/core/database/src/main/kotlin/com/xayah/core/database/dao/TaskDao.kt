@@ -51,4 +51,7 @@ interface TaskDao {
      */
     @Query("UPDATE TaskEntity SET isProcessing = 0 WHERE isProcessing = 1")
     suspend fun clearProcessing()
+
+    @Query("UPDATE TaskEntity SET isProcessing = 0 WHERE id = :taskId AND isProcessing = 1")
+    suspend fun clearProcessing(taskId: Long)
 }

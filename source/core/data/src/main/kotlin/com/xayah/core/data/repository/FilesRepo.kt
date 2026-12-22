@@ -121,6 +121,13 @@ class FilesRepo @Inject constructor(
         filesDao.activateByIds(files.map { it.id }, true)
     }
 
+    /**
+     * 定时备份按只读方式解析文件目录集合（绝不修改全局 [MediaEntity.extraInfo.activated]）。
+     * 与文件备份页全选同口径：BACKUP + blocked=false + existed=true。
+     */
+    suspend fun resolveFilesForSchedule(): List<MediaEntity> =
+        filterFilesForSchedule(filesDao.query(opType = OpType.BACKUP, blocked = false))
+
     /** 一键恢复用：当前备份源是否已有恢复记录（没有说明云端/本地清单还没扫进数据库）。 */
     suspend fun hasRestoreRecords(cloud: String, backupDir: String): Boolean =
         filesDao.query(opType = OpType.RESTORE, blocked = false)

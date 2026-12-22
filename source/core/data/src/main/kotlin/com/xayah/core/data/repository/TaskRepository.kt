@@ -7,6 +7,7 @@ import com.xayah.core.datastore.ConstantUtil
 import com.xayah.core.model.OpType
 import com.xayah.core.model.ProcessingType
 import com.xayah.core.model.TaskType
+import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.localBackupSaveDir
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -27,29 +28,35 @@ class TaskRepository @Inject constructor(
     /** 冷启动清理残留的「处理中」尸体任务（进程死亡后不可能仍在备份）。 */
     suspend fun clearStaleProcessing() = taskDao.clearProcessing()
 
+    /** 异常中断兜底：将指定任务标记为非处理中，避免后续定时计划被永久阻塞。 */
+    suspend fun markTaskNotProcessing(taskId: Long) = taskDao.clearProcessing(taskId)
+
     fun queryProcessingInfoFlow(taskId: Long, type: ProcessingType) = taskDao.queryProcessingInfoFlow(taskId, type)
     fun queryProcessingInfoFlow(taskId: Long) = taskDao.queryProcessingInfoFlow(taskId)
     fun queryPackageFlow(taskId: Long) = taskDao.queryPackageFlow(taskId)
     fun queryMediaFlow(taskId: Long) = taskDao.queryMediaFlow(taskId)
 
-    suspend fun getRawBytes(taskType: TaskType): Double = run {
-        var total = 0.0
-        when (taskType) {
-            TaskType.PACKAGE -> {
-                val packages = packageDao.queryActivated(OpType.BACKUP)
-                packages.forEach {
-                    if (it.apkSelected) total += it.dataStats.apkBytes
-                    if (it.userSelected) total += it.dataStats.userBytes
-                    if (it.userDeSelected) total += it.dataStats.userDeBytes
-                    if (it.dataSelected) total += it.dataStats.dataBytes
-                    if (it.obbSelected) total += it.dataStats.obbBytes
-                    if (it.mediaSelected) total += it.dataStats.mediaBytes
-                }
-            }
+    suspend fun getRawBytes(taskType: TaskType): Double = when (taskType) {
+        TaskType.PACKAGE -> calculatePackageRawBytes(packageDao.queryActivated(OpType.BACKUP))
+        TaskType.MEDIA -> 0.0
+    }
 
-            TaskType.MEDIA -> {}
+    /** 基于显式应用集合计算原始字节数（定时计划等显式范围任务不读取全局勾选状态）。 */
+    fun getRawBytes(packages: List<PackageEntity>): Double = calculatePackageRawBytes(packages)
+
+    companion object {
+        fun calculatePackageRawBytes(packages: List<PackageEntity>): Double {
+            var total = 0.0
+            packages.forEach {
+                if (it.apkSelected) total += it.dataStats.apkBytes
+                if (it.userSelected) total += it.dataStats.userBytes
+                if (it.userDeSelected) total += it.dataStats.userDeBytes
+                if (it.dataSelected) total += it.dataStats.dataBytes
+                if (it.obbSelected) total += it.dataStats.obbBytes
+                if (it.mediaSelected) total += it.dataStats.mediaBytes
+            }
+            return total
         }
-        total
     }
 
     suspend fun getAvailableBytes(opType: OpType, backupPath: String? = null): Double = run {

@@ -63,7 +63,7 @@ abstract class AbstractProcessingServiceProxy {
     /**
      * Destroy the service.
      */
-    fun destroyService(clearNotification: Boolean = false) {
+    fun destroyService(clearNotification: Boolean = false, stopService: Boolean = true) {
         val connection = mConnection
         val service = mService
         mBinder = null
@@ -72,7 +72,7 @@ abstract class AbstractProcessingServiceProxy {
         if (clearNotification) runCatching { NotificationUtil.cancel(context) }.withLog()
         if (connection != null) runCatching { context.unbindService(connection) }.withLog()
         // A stale/unbound connection must not prevent stopSelf and the service's lease cleanup.
-        runCatching { service?.stopSelf() }.withLog()
+        if (stopService) runCatching { service?.stopSelf() }.withLog()
     }
 
     private suspend fun getService(): AbstractProcessingService = withMainContext {
@@ -86,7 +86,8 @@ abstract class AbstractProcessingServiceProxy {
         }
     }
 
-    suspend fun initialize() = getService().initialize()
+    suspend fun initialize(selectionScope: BackupSelectionScope = BackupSelectionScope.GlobalActivated) =
+        getService().initialize(selectionScope)
 
     suspend fun preprocessing() = getService().preprocessing()
 

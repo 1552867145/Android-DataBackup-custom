@@ -24,7 +24,11 @@ import com.xayah.core.model.database.MediaEntity
 import com.xayah.core.model.database.ProcessingInfoEntity
 import com.xayah.core.model.database.TaskDetailMediaEntity
 import com.xayah.core.model.util.set
+import com.xayah.core.service.BackupSelectionScope
 import com.xayah.core.service.R
+import com.xayah.core.service.preserveMediaActivatedFlag
+import com.xayah.core.service.resolveMediaForBackup
+import com.xayah.core.service.shouldResetBackupList
 import com.xayah.core.service.medium.AbstractMediumService
 import com.xayah.core.service.util.MediumBackupUtil
 import com.xayah.core.util.DateUtil
@@ -69,7 +73,10 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
 
     @SuppressLint("StringFormatInvalid")
     override suspend fun onInitializing() {
-        val medium = mMediaRepo.queryActivated(OpType.BACKUP)
+        mMediaEntities.clear()
+        val medium = resolveMediaForBackup(mSelectionScope) {
+            mMediaRepo.queryActivated(OpType.BACKUP)
+        }
 
         medium.forEach { media ->
             mMediaEntities.add(
@@ -291,8 +298,14 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
                         mRootService.writeJson(data = restoreEntity, dst = configDst)
                         onConfigSaved(path = configDst, archivesRelativeDir = m.archivesRelativeDir)
                         mMediaDao.upsert(restoreEntity)
-                        mMediaDao.upsert(m)
-                        media.update(mediaEntity = m)
+                        val latestActivated = if (mSelectionScope is BackupSelectionScope.ExplicitMedia) {
+                            mMediaDao.queryById(m.id)?.extraInfo?.activated
+                        } else {
+                            null
+                        }
+                        val persistedMediaEntity = preserveMediaActivatedFlag(m, mSelectionScope, latestActivated)
+                        mMediaDao.upsert(persistedMediaEntity)
+                        media.update(mediaEntity = persistedMediaEntity)
                         mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
                     } else {
                         mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
@@ -360,7 +373,8 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
 
                 // D(备份侧对齐)：与 packages 侧同因 —— 开关文案即「备份完成后取消勾选所选项」，
                 // 原实现额外要求 failureCount == 0，只要有失败就永远清不掉勾选。
-                if (mContext.readResetBackupList().first()) {
+                // 显式范围任务（定时计划）绝不能清空用户的全局手动勾选。
+                if (shouldResetBackupList(mSelectionScope, mContext.readResetBackupList().first())) {
                     mMediaDao.clearActivated(OpType.BACKUP)
                 }
                 if (runCatchingOnService { clear() }.not()) {
