@@ -60,6 +60,7 @@ class SnapshotCheckpointStore(
         val uploadedParts: Set<String> = emptySet(),
         val md5Uploaded: Boolean = false,
         val lastError: String? = null,
+        val originStallAbsOffsets: Map<String, Long>? = null,
     )
 
     data class Loaded(
@@ -346,6 +347,15 @@ class SnapshotCheckpointStore(
         val loaded = loadBySlotKey(slotKey) ?: return
         val updated = loaded.record.copy(
             lastError = errorMessage?.take(500),
+            updatedAt = clockMs(),
+        )
+        save(slotKey, updated)
+    }
+
+    fun recordOriginStallOffset(slotKey: String, originPartName: String, absOriginOffset: Long) {
+        val loaded = loadBySlotKey(slotKey) ?: return
+        val updated = loaded.record.copy(
+            originStallAbsOffsets = loaded.record.originStallAbsOffsets.orEmpty() + (originPartName to absOriginOffset),
             updatedAt = clockMs(),
         )
         save(slotKey, updated)

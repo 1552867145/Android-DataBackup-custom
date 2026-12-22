@@ -82,6 +82,8 @@ class SnapshotCommitCoordinator(
         val onMd5Uploaded: () -> Unit = {},
         val adaptiveResplit: AdaptiveResplitConfig? = null,
         val onAdaptiveResplit: ((oldPartName: String, targetSubPartBytes: Long) -> AdaptiveResplitOutcome)? = null,
+        val initialOriginStallAbsOffsets: Map<String, Long> = emptyMap(),
+        val onOriginStallRecorded: (originPartName: String, absOriginOffset: Long) -> Unit = { _, _ -> },
     )
 
     private fun join(vararg parts: String): String {
@@ -550,7 +552,9 @@ class SnapshotCommitCoordinator(
             "Checkpoint objectId mismatch"
         }
         if (!compressedManifestFile.isFile || compressedManifestFile.length() != record.manifestSize) {
-            throw SnapshotStoreException("Local compressed manifest spool missing or size mismatch: ${compressedManifestFile.path}")
+            throw CheckpointLocalCorruptionException(
+                "Local compressed manifest spool missing or size mismatch: ${compressedManifestFile.path}"
+            )
         }
 
         val currentHead = readHead()
@@ -572,8 +576,10 @@ class SnapshotCommitCoordinator(
         }
         val actualManifestSha = try {
             SnapshotCheckpointStore.sha256File(compressedManifestFile)
+        } catch (e: InterruptedIOException) {
+            throw e
         } catch (e: IOException) {
-            throw SnapshotStoreException("Failed to hash local compressed manifest spool: ${e.message}")
+            throw CheckpointLocalCorruptionException("Failed to hash local compressed manifest spool: ${e.message}")
         }
         if (!actualManifestSha.equals(record.manifestSha256, ignoreCase = true)) {
             throw CheckpointLocalCorruptionException("Local compressed manifest spool SHA-256 mismatch: ${compressedManifestFile.path}")
@@ -779,14 +785,31 @@ class SnapshotCommitCoordinator(
         }
         val orderedFiles = obj.parts.map { part ->
             val file = upload.partFiles.getValue(part.name)
-            if (!file.isFile) throw SnapshotStoreException("Missing local part: ${file.path}")
+            if (!file.isFile) {
+                val msg = "Missing local part: ${file.path}"
+                if (forceVerifyMd5) throw CheckpointLocalCorruptionException(msg)
+                throw SnapshotStoreException(msg)
+            }
             if (file.length() != part.size) {
-                throw SnapshotStoreException("Local part size mismatch: ${part.name} expected=${part.size} actual=${file.length()}")
+                val msg = "Local part size mismatch: ${part.name} expected=${part.size} actual=${file.length()}"
+                if (forceVerifyMd5) throw CheckpointLocalCorruptionException(msg)
+                throw SnapshotStoreException(msg)
             }
             file
         }
         if (forceVerifyMd5 || existingEntries != null || !upload.preverifiedMd5) {
-            val localMd5 = combinedMd5(orderedFiles)
+            val localMd5 = try {
+                combinedMd5(orderedFiles)
+            } catch (e: InterruptedIOException) {
+                throw e
+            } catch (e: IOException) {
+                if (forceVerifyMd5) {
+                    throw CheckpointLocalCorruptionException(
+                        "Failed to read local parts for MD5 verification (${obj.objectId}): ${e.message}"
+                    )
+                }
+                throw e
+            }
             if (!localMd5.equals(obj.md5, ignoreCase = true)) {
                 val msg = "Local object md5 mismatch for ${obj.objectId}: $localMd5 != ${obj.md5}"
                 if (forceVerifyMd5) throw CheckpointLocalCorruptionException(msg)
@@ -795,7 +818,9 @@ class SnapshotCommitCoordinator(
         }
         val sidecarMd5 = FileSnapshotChainUtil.md5Token(upload.md5Text)
         if (sidecarMd5 == null || !sidecarMd5.equals(obj.md5, ignoreCase = true)) {
-            throw SnapshotStoreException("Local md5 sidecar mismatch for ${obj.objectId}")
+            val msg = "Local md5 sidecar mismatch for ${obj.objectId}"
+            if (forceVerifyMd5) throw CheckpointLocalCorruptionException(msg)
+            throw SnapshotStoreException(msg)
         }
 
         val dir = objectDir(obj.objectId)
@@ -828,17 +853,12 @@ class SnapshotCommitCoordinator(
         var currentObj = obj
         var currentPartFiles = upload.partFiles
         val activeParts = obj.parts.toMutableList()
-        val partDepths = mutableMapOf<String, Int>()
-        val partOrigins = mutableMapOf<String, String>()
-        val partOriginOffsets = mutableMapOf<String, Long>()
-        val originPartSizes = mutableMapOf<String, Long>()
-        val originStallAbsOffsets = mutableMapOf<String, Long>()
-        activeParts.forEach { part ->
-            partDepths[part.name] = 0
-            partOrigins[part.name] = part.name
-            partOriginOffsets[part.name] = 0L
-            originPartSizes[part.name] = part.size
-        }
+        val inferredLineage = inferPartLineage(currentObj.archiveName, activeParts)
+        val partDepths = inferredLineage.partDepths.toMutableMap()
+        val partOrigins = inferredLineage.partOrigins.toMutableMap()
+        val partOriginOffsets = inferredLineage.partOriginOffsets.toMutableMap()
+        val originPartSizes = inferredLineage.originPartSizes.toMutableMap()
+        val originStallAbsOffsets = resumeGrant?.initialOriginStallAbsOffsets.orEmpty().toMutableMap()
         val distinctStalledOrigins = linkedSetOf<String>()
         var sessionLearnedMaxPartBytes: Long? = null
 
@@ -911,13 +931,23 @@ class SnapshotCommitCoordinator(
                 resplitHandler != null &&
                 depth < resplitConfig.maxResplitDepth &&
                 part.size > resplitConfig.minSubPartBytes
+            val currentOrigin = partOrigins[part.name] ?: part.name
+            val hasPriorOriginStall = currentOrigin in originStallAbsOffsets
+            val shouldDetectFixedOffsetStall = resplitConfig != null &&
+                depth > 0 &&
+                (hasPriorOriginStall || !canAdaptiveResplit)
+            val effectiveMinMidStreamStallBytes = if (depth > 0 && resplitConfig != null) {
+                minOf(resplitConfig.minMidStreamStallBytes, (part.size / 8L).coerceAtLeast(1L))
+            } else {
+                resplitConfig?.minMidStreamStallBytes
+                    ?: SnapshotRemoteStore.UploadOptions.DEFAULT_MIN_MID_STREAM_STALL_BYTES
+            }
             val uploadOptions = SnapshotRemoteStore.UploadOptions(
                 skipInitialExistsCheck = true,
                 ownedUnreferencedTarget = true,
                 onStatus = onProgress,
-                abortOnRepeatedSameOffsetStall = canAdaptiveResplit,
-                minMidStreamStallBytes = resplitConfig?.minMidStreamStallBytes
-                    ?: SnapshotRemoteStore.UploadOptions.DEFAULT_MIN_MID_STREAM_STALL_BYTES,
+                abortOnRepeatedSameOffsetStall = canAdaptiveResplit || shouldDetectFixedOffsetStall,
+                minMidStreamStallBytes = effectiveMinMidStreamStallBytes,
                 repeatedStallAbortThreshold = resplitConfig?.repeatedStallAbortThreshold
                     ?: SnapshotRemoteStore.UploadOptions.DEFAULT_REPEATED_STALL_ABORT_THRESHOLD,
             )
@@ -930,9 +960,6 @@ class SnapshotCommitCoordinator(
                 resumeGrant?.onPartUploaded?.invoke(part.name)
                 index++
             } catch (stall: UploadRepeatedStallException) {
-                if (!canAdaptiveResplit || resplitConfig == null || resplitHandler == null) {
-                    throw stall
-                }
                 val origin = partOrigins[part.name] ?: part.name
                 val originOffset = partOriginOffsets[part.name] ?: 0L
                 val originSize = originPartSizes[origin] ?: part.size
@@ -960,10 +987,36 @@ class SnapshotCommitCoordinator(
                         cause = stall,
                     )
                 }
+                val activeResplitConfig = resplitConfig
+                val activeResplitHandler = resplitHandler
+                if (!canAdaptiveResplit || activeResplitConfig == null || activeResplitHandler == null) {
+                    if (depth > 0 && activeResplitConfig != null) {
+                        originStallAbsOffsets[origin] = absOriginOffset
+                        runCatching { resumeGrant?.onOriginStallRecorded?.invoke(origin, absOriginOffset) }
+                        val fixedMsg = "Fixed-offset stall detected on already-resplit sub-part ${part.name} " +
+                            "(depth=$depth, origin=$origin, originOffset=$originOffset, partStalledAt=${stall.stalledAtBytes}, " +
+                            "absOriginOffset=$absOriginOffset): cannot split further and repeated identical mid-stream stall confirms " +
+                            "a deterministic byte-offset/content stall; aborting futile retries"
+                        onProgress(fixedMsg)
+                        throw UploadFixedOffsetStallException(
+                            remotePath = stall.remotePath,
+                            stalledAtBytes = stall.stalledAtBytes,
+                            expectedBytes = stall.expectedBytes,
+                            repeatCount = stall.repeatCount,
+                            originPartName = origin,
+                            originOffsetBytes = originOffset,
+                            absoluteOriginStallOffset = absOriginOffset,
+                            previousAbsoluteOriginStallOffset = prevAbsOriginOffset ?: absOriginOffset,
+                            message = fixedMsg,
+                            cause = stall,
+                        )
+                    }
+                    throw stall
+                }
                 val targetSubPartBytes = computeAdaptiveSubPartSize(
                     partSize = part.size,
                     stalledAtBytes = stall.stalledAtBytes,
-                    config = resplitConfig,
+                    config = activeResplitConfig,
                 ) ?: throw stall
 
                 val partRemotePath = "$dir/${part.name}"
@@ -976,17 +1029,16 @@ class SnapshotCommitCoordinator(
                         "absOriginOffset=$absOriginOffset, repeats=${stall.repeatCount}): splitting into <=$targetSubPartBytes-byte sub-parts"
                 )
                 val applied = try {
-                    resplitHandler(part.name, targetSubPartBytes)
+                    activeResplitHandler(part.name, targetSubPartBytes)
                 } catch (resplitError: Throwable) {
                     onProgress("Adaptive re-split failed for ${part.name}: ${resplitError.message}; preserving checkpoint")
                     stall.addSuppressed(resplitError)
                     throw stall
                 }
-                if (origin !in originStallAbsOffsets) {
-                    originStallAbsOffsets[origin] = absOriginOffset
-                }
+                originStallAbsOffsets[origin] = absOriginOffset
+                runCatching { resumeGrant?.onOriginStallRecorded?.invoke(origin, absOriginOffset) }
                 distinctStalledOrigins.add(origin)
-                if (distinctStalledOrigins.size >= resplitConfig.sessionLearnThreshold) {
+                if (distinctStalledOrigins.size >= activeResplitConfig.sessionLearnThreshold) {
                     sessionLearnedMaxPartBytes = minOf(
                         sessionLearnedMaxPartBytes ?: Long.MAX_VALUE,
                         targetSubPartBytes,
@@ -1048,6 +1100,57 @@ class SnapshotCommitCoordinator(
         internal val SNAPSHOT_STORE_LOCK = Any()
         private val rootLocks = ConcurrentHashMap<String, Any>()
         private const val FIXED_OFFSET_STALL_TOLERANCE_BYTES: Long = 8L * 1024L * 1024L
+        private val ADAPTIVE_SUBPART_SUFFIX_REGEX = Regex("""(\.s\d{2})+$""")
+
+        internal data class InferredPartLineage(
+            val partDepths: Map<String, Int>,
+            val partOrigins: Map<String, String>,
+            val partOriginOffsets: Map<String, Long>,
+            val originPartSizes: Map<String, Long>,
+        )
+
+        /**
+         * 从当前分卷列表与命名后缀（`.s00` / `.s01.s01` / `.part.s00`）无损还原每个分卷的
+         * 重切深度、原始父卷名、相对原始父卷的字节偏移以及原始父卷总大小。
+         * 使跨进程 R2 续传（含已重切过的旧版 checkpoint）也能准确保持 `maxResplitDepth` 约束
+         * 并识别固定偏移停滞。
+         */
+        internal fun inferPartLineage(
+            archiveName: String,
+            parts: List<FileSnapshotChainUtil.ObjectPart>,
+        ): InferredPartLineage {
+            val partDepths = LinkedHashMap<String, Int>(parts.size)
+            val partOrigins = LinkedHashMap<String, String>(parts.size)
+            val partOriginOffsets = LinkedHashMap<String, Long>(parts.size)
+            val originRunningOffsets = LinkedHashMap<String, Long>()
+            val singlePartSplitStem = "${archiveName}${FileSnapshotChainUtil.PART_INFIX.trimEnd('.')}"
+
+            for (part in parts) {
+                val match = ADAPTIVE_SUBPART_SUFFIX_REGEX.find(part.name)
+                val depth: Int
+                val origin: String
+                if (match != null) {
+                    val suffixChain = match.value
+                    depth = suffixChain.length / 4 // each ".sNN" is 4 chars
+                    val stem = part.name.substring(0, match.range.first)
+                    origin = if (stem == singlePartSplitStem) archiveName else stem
+                } else {
+                    depth = 0
+                    origin = part.name
+                }
+                val offset = originRunningOffsets[origin] ?: 0L
+                partDepths[part.name] = depth
+                partOrigins[part.name] = origin
+                partOriginOffsets[part.name] = offset
+                originRunningOffsets[origin] = offset + part.size
+            }
+            return InferredPartLineage(
+                partDepths = partDepths,
+                partOrigins = partOrigins,
+                partOriginOffsets = partOriginOffsets,
+                originPartSizes = originRunningOffsets,
+            )
+        }
 
         /**
          * 判断子卷停滞点折算回原分卷绝对字节偏移后，是否仍命中父卷的同一绝对字节带。

@@ -26,9 +26,9 @@ class CountingFileRequestBody(
     private val onProgress: (written: Long, total: Long) -> Unit,
 ) : RequestBody() {
     private val writtenCounter = AtomicLong(0L)
-    private val writeStartNsCounter = AtomicLong(0L)
-    private val lastProgressNsCounter = AtomicLong(0L)
-    private val writeEndNsCounter = AtomicLong(0L)
+    private val writeStartNsCounter = AtomicLong(UNSET_NS)
+    private val lastProgressNsCounter = AtomicLong(UNSET_NS)
+    private val writeEndNsCounter = AtomicLong(UNSET_NS)
 
     /** 本次 attempt 实际写入 sink 的字节数。 */
     val bytesWritten: Long
@@ -39,25 +39,26 @@ class CountingFileRequestBody(
         get() {
             val start = writeStartNsCounter.get()
             val last = lastProgressNsCounter.get()
-            if (start == 0L || last <= start) return 0L
-            return (last - start) / 1_000_000L
+            if (start == UNSET_NS || last == UNSET_NS) return 0L
+            return ((last - start).coerceAtLeast(0L)) / 1_000_000L
         }
 
     /** writeTo 整体耗时（毫秒）；未结束时返回从开始到当前的耗时。 */
     val writeTotalMs: Long
         get() {
             val start = writeStartNsCounter.get()
-            if (start == 0L) return 0L
-            val end = writeEndNsCounter.get().takeIf { it > 0L } ?: clockNs()
+            if (start == UNSET_NS) return 0L
+            val end = writeEndNsCounter.get().takeIf { it != UNSET_NS } ?: clockNs()
             return ((end - start).coerceAtLeast(0L)) / 1_000_000L
         }
 
-    /** 距最近一次成功推进字节（或 writeTo 开始）已经停滞的耗时（毫秒）。 */
-    fun stalledForMs(nowNs: Long = clockNs()): Long {
+    /** 距最近一次成功推进字节（或 writeTo 开始）已经停滞的耗时（毫秒）；若 writeTo 已退出则截至退出时刻。 */
+    fun stalledForMs(nowNs: Long? = null): Long {
         val start = writeStartNsCounter.get()
-        if (start == 0L) return 0L
-        val ref = lastProgressNsCounter.get().takeIf { it > 0L } ?: start
-        return ((nowNs - ref).coerceAtLeast(0L)) / 1_000_000L
+        if (start == UNSET_NS) return 0L
+        val ref = lastProgressNsCounter.get().takeIf { it != UNSET_NS } ?: start
+        val end = nowNs ?: writeEndNsCounter.get().takeIf { it != UNSET_NS } ?: clockNs()
+        return ((end - ref).coerceAtLeast(0L)) / 1_000_000L
     }
 
     override fun contentType(): MediaType? = contentType
@@ -70,8 +71,8 @@ class CountingFileRequestBody(
         val total = file.length()
         writtenCounter.set(0L)
         writeStartNsCounter.set(clockNs())
-        lastProgressNsCounter.set(0L)
-        writeEndNsCounter.set(0L)
+        lastProgressNsCounter.set(UNSET_NS)
+        writeEndNsCounter.set(UNSET_NS)
         var written = 0L
         val buffer = ByteArray(256 * 1024)
         onWriteStart?.invoke()
@@ -99,5 +100,9 @@ class CountingFileRequestBody(
             writeEndNsCounter.set(clockNs())
             onWriteEnd?.invoke()
         }
+    }
+
+    companion object {
+        private const val UNSET_NS: Long = Long.MIN_VALUE
     }
 }

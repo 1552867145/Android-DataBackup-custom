@@ -85,4 +85,53 @@ class QuiescenceLeaseHeartbeatTest {
         assertTrue("Expected at least one renewal start", renewals.get() >= 1)
         assertEquals(1, cancelledSeen.get())
     }
+
+    @Test
+    fun heartbeatRetriesTransientErrorsAndRecoversWhileStoppingOnRepeatedFailures() = runBlocking {
+        val attempts = AtomicInteger(0)
+        val errors = AtomicInteger(0)
+        val handle = QuiescenceLeaseHeartbeat.start(
+            parentContext = coroutineContext,
+            intervalMs = 25L,
+            errorRetryDelayMs = 15L,
+            maxConsecutiveErrors = 3,
+            dispatcher = coroutineContext,
+            onError = { errors.incrementAndGet() },
+        ) {
+            val n = attempts.incrementAndGet()
+            if (n <= 2) {
+                throw java.io.IOException("transient binder hiccup #$n")
+            }
+        }
+        delay(120L)
+        assertTrue("Heartbeat must recover and stay active after transient errors", handle.isActive)
+        assertEquals(2, errors.get())
+        assertTrue("Expected recovery renewals after transient errors, got ${attempts.get()}", attempts.get() >= 4)
+        handle.stop()
+    }
+
+    @Test
+    fun heartbeatStopDoesNotHangIndefinitelyWhenRenewalBlocks() = runBlocking {
+        val started = AtomicInteger(0)
+        val handle = QuiescenceLeaseHeartbeat.start(
+            parentContext = coroutineContext,
+            intervalMs = 15L,
+            stopTimeoutMs = 60L,
+            dispatcher = kotlinx.coroutines.Dispatchers.IO,
+        ) {
+            started.incrementAndGet()
+            // Simulate non-cancellable blocking Binder IPC
+            try {
+                Thread.sleep(2_000L)
+            } catch (_: InterruptedException) {
+                // ignore
+            }
+        }
+        delay(45L)
+        assertTrue(started.get() >= 1)
+        val t0 = System.nanoTime()
+        handle.stop()
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertTrue("stop() must return bounded by stopTimeoutMs, actual=${elapsedMs}ms", elapsedMs < 500L)
+    }
 }

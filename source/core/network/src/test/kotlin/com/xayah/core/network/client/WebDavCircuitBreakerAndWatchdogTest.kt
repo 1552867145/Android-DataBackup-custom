@@ -888,6 +888,29 @@ class WebDavCircuitBreakerAndWatchdogTest {
         assertEquals(5_000L, body.writeActiveMs)
         assertEquals(95_000L, body.writeTotalMs)
         assertEquals(90_000L, body.stalledForMs())
+
+        // Advancing clock after writeTo already exited must NOT inflate stalledForMs()
+        fakeClockNs.addAndGet(30_000_000_000L)
+        assertEquals(90_000L, body.stalledForMs())
+    }
+
+    @Test
+    fun countingFileRequestBodyHandlesNegativeNanoTimeValues() {
+        val tmp = File(Files.createTempDirectory("counting-neg-ns").toFile().apply { deleteOnExit() }, "part.bin").apply {
+            writeBytes(ByteArray(300 * 1024) { (it % 199).toByte() })
+            deleteOnExit()
+        }
+        val fakeClockNs = AtomicLong(-50_000_000_000L) // negative nanoTime
+        val body = com.xayah.core.network.io.CountingFileRequestBody(
+            file = tmp,
+            contentType = null,
+            clockNs = { fakeClockNs.get() },
+            onProgress = { _, _ -> fakeClockNs.addAndGet(1_000_000_000L) },
+        )
+        body.writeTo(Buffer())
+        assertEquals(300L * 1024L, body.bytesWritten)
+        assertEquals(1_000L, body.writeActiveMs)
+        assertEquals(2_000L, body.writeTotalMs)
     }
 
     private fun readLine(input: java.io.InputStream): String {

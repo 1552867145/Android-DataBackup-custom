@@ -6,10 +6,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -22,17 +22,24 @@ import kotlin.coroutines.CoroutineContext
  */
 internal object QuiescenceLeaseHeartbeat {
     const val DEFAULT_INTERVAL_MS: Long = 10L * 60L * 1000L // 10 min (< 30 min TTL)
+    const val DEFAULT_ERROR_RETRY_DELAY_MS: Long = 30L * 1000L // 30s retry on transient IPC error
+    const val DEFAULT_MAX_CONSECUTIVE_ERRORS: Int = 3
+    const val DEFAULT_STOP_TIMEOUT_MS: Long = 5L * 1000L
 
     class Handle internal constructor(
         private val supervisor: CompletableJob,
         private val job: Job,
+        private val stopTimeoutMs: Long = DEFAULT_STOP_TIMEOUT_MS,
     ) {
         val isActive: Boolean
             get() = job.isActive
 
         suspend fun stop() {
             try {
-                job.cancelAndJoin()
+                job.cancel()
+                withTimeoutOrNull(stopTimeoutMs) {
+                    job.join()
+                }
             } finally {
                 supervisor.cancel()
             }
@@ -42,25 +49,47 @@ internal object QuiescenceLeaseHeartbeat {
     fun start(
         parentContext: CoroutineContext,
         intervalMs: Long = DEFAULT_INTERVAL_MS,
+        errorRetryDelayMs: Long = DEFAULT_ERROR_RETRY_DELAY_MS,
+        maxConsecutiveErrors: Int = DEFAULT_MAX_CONSECUTIVE_ERRORS,
+        stopTimeoutMs: Long = DEFAULT_STOP_TIMEOUT_MS,
         dispatcher: CoroutineContext = Dispatchers.IO,
         onError: (Throwable) -> Unit = {},
         renew: suspend () -> Unit,
     ): Handle {
         require(intervalMs > 0L) { "Heartbeat interval must be positive: $intervalMs" }
+        require(errorRetryDelayMs > 0L) { "Heartbeat errorRetryDelayMs must be positive: $errorRetryDelayMs" }
+        require(maxConsecutiveErrors >= 1) { "Heartbeat maxConsecutiveErrors must be >= 1: $maxConsecutiveErrors" }
+        require(stopTimeoutMs > 0L) { "Heartbeat stopTimeoutMs must be positive: $stopTimeoutMs" }
         val supervisor = SupervisorJob(parentContext[Job])
         val job = CoroutineScope(parentContext + dispatcher + supervisor).launch {
-            while (isActive) {
-                delay(intervalMs)
-                try {
-                    renew()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Throwable) {
-                    onError(error)
-                    break
+            var consecutiveErrors = 0
+            var nextDelayMs = intervalMs
+            try {
+                while (isActive) {
+                    delay(nextDelayMs)
+                    try {
+                        renew()
+                        consecutiveErrors = 0
+                        nextDelayMs = intervalMs
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (terminal: IllegalStateException) {
+                        // Guard session itself is lost/invalidated; stop renewing immediately.
+                        onError(terminal)
+                        break
+                    } catch (error: Throwable) {
+                        onError(error)
+                        consecutiveErrors++
+                        if (consecutiveErrors >= maxConsecutiveErrors) {
+                            break
+                        }
+                        nextDelayMs = minOf(intervalMs, errorRetryDelayMs)
+                    }
                 }
+            } finally {
+                supervisor.cancel()
             }
         }
-        return Handle(supervisor, job)
+        return Handle(supervisor, job, stopTimeoutMs)
     }
 }

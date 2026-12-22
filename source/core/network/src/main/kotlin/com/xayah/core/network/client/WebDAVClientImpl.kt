@@ -1290,7 +1290,7 @@ class WebDAVClientImpl internal constructor(
                 },
             )
 
-            val startedAtMs = System.currentTimeMillis()
+            val startedAtNs = System.nanoTime()
             val callRef = AtomicReference<Call?>(null)
             val writeFinished = AtomicBoolean(false)
             val writeCompletedNormally = AtomicBoolean(false)
@@ -1351,18 +1351,22 @@ class WebDAVClientImpl internal constructor(
                     watchdog.stop()
                     callRef.set(null)
                 }
+                val responseDoneNs = System.nanoTime()
                 val verifiedSize = requireRemoteSizeOrNull(remotePath, expectedSize)
                 if (verifiedSize != expectedSize) {
                     throw PartialRemoteFileException(remotePath, verifiedSize, expectedSize)
                 }
+                val verifyDoneNs = System.nanoTime()
                 retryPolicy.recordSuccess()
                 circuitBreaker.onSuccess()
-                val totalMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+                val httpTotalMs = ((responseDoneNs - startedAtNs).coerceAtLeast(0L)) / 1_000_000L
+                val verifyMs = ((verifyDoneNs - responseDoneNs).coerceAtLeast(0L)) / 1_000_000L
+                val totalMs = (((verifyDoneNs - startedAtNs).coerceAtLeast(0L)) / 1_000_000L).coerceAtLeast(1L)
                 if (expectedSize >= LARGE_PART_TIMING_LOG_THRESHOLD_BYTES) {
                     val writeMs = requestBody.writeTotalMs
-                    val awaitResponseMs = (totalMs - writeMs).coerceAtLeast(0L)
+                    val awaitResponseMs = (httpTotalMs - writeMs).coerceAtLeast(0L)
                     val okMsg = "PUT ok path=$remotePath size=$expectedSize writeMs=$writeMs " +
-                        "awaitResponseMs=$awaitResponseMs totalMs=$totalMs " +
+                        "awaitResponseMs=$awaitResponseMs verifyMs=$verifyMs totalMs=$totalMs " +
                         "rateLimitBps=${uploadPacer.currentRateLimitBytesPerSec()}"
                     log { okMsg }
                     options.onStatus(okMsg)
@@ -1372,7 +1376,7 @@ class WebDAVClientImpl internal constructor(
             } catch (rawError: IOException) {
                 writeFinished.set(true)
                 watchdog.stop()
-                val attemptElapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                val attemptElapsedMs = ((System.nanoTime() - startedAtNs).coerceAtLeast(0L)) / 1_000_000L
                 val e: IOException = if (
                     !Thread.currentThread().isInterrupted &&
                     watchdog.isTripped &&
@@ -1657,7 +1661,8 @@ class WebDAVClientImpl internal constructor(
                                     options.onStatus(msg)
                                     retryPolicy.recordSuccess()
                                     circuitBreaker.onSuccess()
-                                    uploadPacer.onPartSuccess(expectedSize, (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L))
+                                    val acceptedElapsedMs = (((System.nanoTime() - startedAtNs).coerceAtLeast(0L)) / 1_000_000L).coerceAtLeast(1L)
+                                    uploadPacer.onPartSuccess(expectedSize, acceptedElapsedMs)
                                     return
                                 }
                             }

@@ -340,6 +340,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                     subParts = res.subParts,
                                 )
                             },
+                            initialOriginStallAbsOffsets = rec.originStallAbsOffsets.orEmpty(),
+                            onOriginStallRecorded = { originName, absOffset ->
+                                cpStore.recordOriginStallOffset(slotKey, originName, absOffset)
+                            },
                         )
                         val uploadedBefore = rec.uploadedParts.size
                         val totalParts = rec.`object`.parts.size
@@ -638,6 +642,9 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                     subParts = res.subParts,
                                 )
                             },
+                            onOriginStallRecorded = { originName, absOffset ->
+                                cpStore.recordOriginStallOffset(slotKey, originName, absOffset)
+                            },
                         )
                     }
 
@@ -727,6 +734,9 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                     updatedPartFiles = res.allPartFiles,
                                     subParts = res.subParts,
                                 )
+                            },
+                            onOriginStallRecorded = { originName, absOffset ->
+                                cpStore.recordOriginStallOffset(slotKey, originName, absOffset)
                             },
                         )
                     }
