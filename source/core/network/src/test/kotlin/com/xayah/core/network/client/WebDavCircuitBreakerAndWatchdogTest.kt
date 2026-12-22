@@ -985,6 +985,192 @@ class WebDavCircuitBreakerAndWatchdogTest {
         )
     }
 
+    @Test
+    fun webDavUploadStrictLogsNegotiatedProtocolOnRealSocketFailure() {
+        val logs = CopyOnWriteArrayList<String>()
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val stopServer = AtomicBoolean(false)
+        val serverThread = Thread {
+            while (!stopServer.get()) {
+                val sock = try {
+                    server.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                Thread {
+                    sock.use { s ->
+                        val input = s.getInputStream()
+                        val requestLine = readLine(input)
+                        val headers = mutableListOf<String>()
+                        while (true) {
+                            val line = readLine(input)
+                            if (line.isEmpty()) break
+                            headers += line
+                        }
+                        if (requestLine.startsWith("PUT ")) {
+                            // Read a small prefix of the request body then abruptly close socket
+                            val buf = ByteArray(1024)
+                            runCatching { input.read(buf) }
+                            runCatching { s.setSoLinger(true, 0) }
+                        } else if (requestLine.startsWith("PROPFIND ")) {
+                            val out = s.getOutputStream()
+                            val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            out.write(resp.toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val port = server.localPort
+            val entity = CloudEntity("proto", CloudType.WEBDAV, "http://127.0.0.1:$port/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(
+                    transientDelaysMs = longArrayOf(),
+                    rateLimitDelaysMs = longArrayOf(),
+                    jitterUnitRandom = { 0.0 },
+                    sleeper = {},
+                ),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = { logs += it },
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+                circuitBreaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {}),
+            )
+            client.connectForTest(OkHttpClient.Builder().build())
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add("obj")
+
+            val tmp = File(Files.createTempDirectory("dav-proto").toFile().apply { deleteOnExit() }, "part.aai").apply {
+                writeBytes(ByteArray(2 * 1024 * 1024) { (it % 251).toByte() })
+                deleteOnExit()
+            }
+            assertThrows(IOException::class.java) {
+                client.uploadNewFileStrict(
+                    tmp,
+                    "obj",
+                    SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+                )
+            }
+            assertTrue(
+                "Failure diagnostics must retain protocol=http/1.1 even after EventListener.callFailed, saw=$logs",
+                logs.any { "scheme=http" in it && "protocol=http/1.1" in it },
+            )
+        } finally {
+            stopServer.set(true)
+            runCatching { server.close() }
+            serverThread.join(2000L)
+        }
+    }
+
+    @Test
+    fun sameStallOffsetBandCoversEmpiricalTcpJitterOnSubParts() {
+        val entity = CloudEntity("band", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+        )
+        // Empirical 113.8 MiB s01.s01 sub-part with 4.75 MiB LAN TCP SO_SNDBUF jitter between unlimited & paced attempts
+        val s01s01Size = 119_304_648L
+        val pacedStall = 45_613_056L
+        val unlimitedOvershootStall = pacedStall + 4_980_736L // +4.75 MiB
+        assertTrue(
+            "4.75 MiB empirical TCP jitter on 113.8 MiB sub-part must match same-offset band",
+            client.isSameStallOffsetBand(unlimitedOvershootStall, pacedStall, s01s01Size),
+        )
+        assertFalse(
+            "12 MiB difference on 113.8 MiB sub-part must NOT match same-offset band",
+            client.isSameStallOffsetBand(pacedStall + 12L * 1024L * 1024L, pacedStall, s01s01Size),
+        )
+    }
+
+    @Test
+    fun repeatedSameOffsetMidStreamTcpResetAbortsEarlyWithoutTrippingCircuitBreaker() {
+        val dir = "backup/objects/obj_rst"
+        val putHits = AtomicInteger(0)
+        val circuitSleeps = mutableListOf<Long>()
+        val payloadBytes = ByteArray(1024 * 1024) { (it % 239).toByte() }
+        val resetCutoff = 512L * 1024L
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    putHits.incrementAndGet()
+                    val sink = object : ForwardingSink(Buffer()) {
+                        var total = 0L
+                        override fun write(source: Buffer, byteCount: Long) {
+                            if (total >= resetCutoff) {
+                                throw java.net.SocketException("Connection reset by peer")
+                            }
+                            super.write(source, byteCount)
+                            total += byteCount
+                        }
+                    }.buffer()
+                    req.body?.writeTo(sink)
+                    error("unreachable")
+                }
+                "PROPFIND" -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(404).message("Not Found").body(ByteArray(0).toResponseBody()).build()
+                else -> error("Unexpected ${req.method}")
+            }
+        }
+
+        val entity = CloudEntity("rst", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val breaker = WebDavCircuitBreaker(
+            tripThreshold = 1,
+            cooldownScheduleMs = longArrayOf(300_000L),
+            sleeper = { circuitSleeps += it },
+        )
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = breaker,
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("rst-stall").toFile().apply { deleteOnExit() }, "part.aai").apply {
+            writeBytes(payloadBytes)
+            deleteOnExit()
+        }
+        val ex = assertThrows(UploadRepeatedStallException::class.java) {
+            client.uploadNewFileStrict(
+                tmp,
+                dir,
+                SnapshotRemoteStore.UploadOptions(
+                    skipInitialExistsCheck = true,
+                    ownedUnreferencedTarget = true,
+                    abortOnRepeatedSameOffsetStall = true,
+                    minMidStreamStallBytes = 64L * 1024L,
+                    repeatedStallAbortThreshold = 2,
+                ),
+            )
+        }
+        assertEquals(2, putHits.get())
+        assertEquals(resetCutoff, ex.stalledAtBytes)
+        assertTrue("Mid-stream TCP reset should not trip circuit breaker cooldown", circuitSleeps.isEmpty())
+    }
+
     private fun readLine(input: java.io.InputStream): String {
         val buf = java.io.ByteArrayOutputStream()
         while (true) {

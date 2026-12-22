@@ -45,6 +45,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.internal.http2.StreamResetException
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
 import java.io.ByteArrayOutputStream
@@ -103,18 +104,10 @@ class WebDAVClientImpl internal constructor(
     private val putBytes = AtomicLong()
     private val objectGetBytes = AtomicLong()
     private val objectPutBytes = AtomicLong()
-    private val callProtocols = ConcurrentHashMap<Call, String>()
+    private val callProtocols = ConcurrentHashMap<Call, AtomicReference<String?>>()
     private val transfers = object : EventListener() {
         override fun connectionAcquired(call: Call, connection: Connection) {
-            callProtocols[call] = connection.protocol().toString()
-        }
-
-        override fun callEnd(call: Call) {
-            callProtocols.remove(call)
-        }
-
-        override fun callFailed(call: Call, ioe: IOException) {
-            callProtocols.remove(call)
+            callProtocols[call]?.set(connection.protocol().toString())
         }
 
         override fun responseBodyEnd(call: Call, byteCount: Long) {
@@ -160,6 +153,7 @@ class WebDAVClientImpl internal constructor(
         private const val MAX_TEXT_BYTES = 4L * 1024L * 1024L
         private const val MAX_XML_BYTES = 16L * 1024L * 1024L
         private const val LARGE_PART_TIMING_LOG_THRESHOLD_BYTES = 32L * 1024L * 1024L
+        private const val SAME_OFFSET_STALL_MIN_TOLERANCE_BYTES = 8L * 1024L * 1024L
         private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
         private val DEFAULT_SIZE_CHECK_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
         private val DEFAULT_PARTIAL_CONFIRM_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
@@ -292,8 +286,8 @@ class WebDAVClientImpl internal constructor(
 
                 builder.sslSocketFactory(sslContext.socketFactory, trustAllCerts[0] as X509TrustManager)
                 builder.hostnameVerifier { _, _ -> true }
-            } catch (_: Exception) {
-                // do nothing
+            } catch (e: Exception) {
+                log { "Failed to configure insecure TLS socket factory: ${formatErrorSummary(e)}" }
             }
         }
 
@@ -1270,8 +1264,18 @@ class WebDAVClientImpl internal constructor(
                 (t is java.net.SocketException && t.message?.contains("timed out", ignoreCase = true) == true)
         }
 
-    private fun isSameStallOffsetBand(previousBytes: Long, currentBytes: Long, expectedBytes: Long): Boolean {
-        val rawTol = maxOf(4L * 1024L * 1024L, expectedBytes / 100L)
+    private fun isMidStreamTransportReset(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.take(6).any { t ->
+            t is StreamResetException ||
+                (t is java.net.SocketException && (
+                    t.message?.contains("reset", ignoreCase = true) == true ||
+                        t.message?.contains("broken pipe", ignoreCase = true) == true ||
+                        t.message?.contains("aborted", ignoreCase = true) == true
+                    ))
+        }
+
+    internal fun isSameStallOffsetBand(previousBytes: Long, currentBytes: Long, expectedBytes: Long): Boolean {
+        val rawTol = maxOf(SAME_OFFSET_STALL_MIN_TOLERANCE_BYTES, expectedBytes / 100L)
         val tol = minOf(rawTol, maxOf(1024L, expectedBytes / 10L))
         return kotlin.math.abs(currentBytes - previousBytes) <= tol
     }
@@ -1359,7 +1363,9 @@ class WebDAVClientImpl internal constructor(
             val requestScheme = request.url.scheme
             var negotiatedProtocol: String? = null
             try {
+                val protocolRef = AtomicReference<String?>(null)
                 val call = requireUploadCallClient(expectedSize, followRedirects = false).newCall(request)
+                callProtocols[call] = protocolRef
                 callRef.set(call)
                 try {
                     call.execute().use { response ->
@@ -1369,7 +1375,7 @@ class WebDAVClientImpl internal constructor(
                         }
                     }
                 } finally {
-                    val recordedProtocol = callProtocols.remove(call)
+                    val recordedProtocol = callProtocols.remove(call)?.get()
                     if (negotiatedProtocol == null && recordedProtocol != null) {
                         negotiatedProtocol = recordedProtocol
                     }
@@ -1389,6 +1395,9 @@ class WebDAVClientImpl internal constructor(
                 val verifyMs = ((verifyDoneNs - responseDoneNs).coerceAtLeast(0L)) / 1_000_000L
                 val totalMs = (((verifyDoneNs - startedAtNs).coerceAtLeast(0L)) / 1_000_000L).coerceAtLeast(1L)
                 if (expectedSize >= LARGE_PART_TIMING_LOG_THRESHOLD_BYTES) {
+                    // 单个大分卷上传完成后清理上传池空闲连接，确保下一大分卷获得全新 TCP 流与拥塞窗口，
+                    // 避免有状态 NAT/路由器/VPN/反代的单流长连接配额或空闲断链导致 isOneShot 重试浪费。
+                    runCatching { uploadClient?.connectionPool?.evictAll() }
                     val writeMs = requestBody.writeTotalMs
                     val awaitResponseMs = (httpTotalMs - writeMs).coerceAtLeast(0L)
                     val protocolField = negotiatedProtocol?.let { " protocol=$it" } ?: ""
@@ -1487,7 +1496,8 @@ class WebDAVClientImpl internal constructor(
                 }
 
                 val longTimeoutOrStall = isLongTimeoutOrStall(e)
-                val isMidStreamWriteStall = longTimeoutOrStall &&
+                val midStreamReset = !longTimeoutOrStall && isMidStreamTransportReset(e)
+                val isMidStreamWriteStall = (longTimeoutOrStall || midStreamReset) &&
                     !writeCompletedNormally.get() &&
                     written >= options.minMidStreamStallBytes &&
                     written < expectedSize

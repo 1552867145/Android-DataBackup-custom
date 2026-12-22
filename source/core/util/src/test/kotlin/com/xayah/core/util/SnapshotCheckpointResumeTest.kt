@@ -2321,7 +2321,44 @@ class SnapshotCheckpointResumeTest {
         assertTrue("listAll must not throw NPE on malformed checkpoint JSON", cpStore.listAll().isEmpty())
         assertEquals(listOf(slotKey), cpStore.findExpiredSlotKeys())
         assertEquals(1, cpStore.purgeExpired())
-        assertFalse("Corrupt checkpoint slot must be purged", cpStore.slotDir(slotKey).exists())
+        assertTrue("Corrupt checkpoint slot must be purged", !cpStore.slotDir(slotKey).exists())
+    }
+
+    @Test
+    fun isValidRecordRejectsCorruptNestedFieldsAndDefaultsMissingManifestSpoolName() {
+        val cpRoot = Files.createTempDirectory("cp-nested-valid").toFile().apply { deleteOnExit() }
+        val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+
+        // 1. Corrupt nested catalogRef {} must be rejected safely (not cause NPE later)
+        val badCatSlot = cpStore.slotKey("dav", "/remote", "com.example.badcat", 0, "user")
+        cpStore.prepareFreshSlot(badCatSlot)
+        cpStore.metadataFile(badCatSlot).writeText(
+            """{"schemaVersion":1,"checkpointId":"c1","cloudName":"dav","remotePath":"/remote","packageName":"com.example.badcat","userId":0,"dataType":"user","mode":"v2","createdAt":1,"updatedAt":1,"expiresAt":999999,"snapshotId":"s1","compressionType":"ZSTD","sourceDataBytes":1,"displayBytes":1,"object":{"objectId":"o1","archiveName":"user.tar.zst","md5":"d41d8cd98f00b204e9800998ecf8427e","totalSize":1,"parts":[{"name":"user.tar.zst.part.aaa","size":1}]},"md5Text":"d41d8cd98f00b204e9800998ecf8427e  user.tar.zst\n","manifestSha256":"abc","manifestSize":1,"uploadedParts":[],"catalogRef":{}}""",
+            Charsets.UTF_8,
+        )
+        assertNull("Corrupt empty catalogRef must be rejected", cpStore.loadBySlotKey(badCatSlot))
+        assertTrue(badCatSlot in cpStore.findExpiredSlotKeys())
+
+        // 2. Null element inside uploadedParts must be rejected
+        val badPartsSlot = cpStore.slotKey("dav", "/remote", "com.example.badparts", 0, "user")
+        cpStore.prepareFreshSlot(badPartsSlot)
+        cpStore.metadataFile(badPartsSlot).writeText(
+            """{"schemaVersion":1,"checkpointId":"c2","cloudName":"dav","remotePath":"/remote","packageName":"com.example.badparts","userId":0,"dataType":"user","mode":"v1","createdAt":1,"updatedAt":1,"expiresAt":999999,"snapshotId":"s1","compressionType":"ZSTD","sourceDataBytes":1,"displayBytes":1,"object":{"objectId":"o1","archiveName":"user.tar.zst","md5":"d41d8cd98f00b204e9800998ecf8427e","totalSize":1,"parts":[{"name":"user.tar.zst.part.aaa","size":1}]},"md5Text":"d41d8cd98f00b204e9800998ecf8427e  user.tar.zst\n","manifestSha256":"abc","manifestSize":1,"uploadedParts":[null]}""",
+            Charsets.UTF_8,
+        )
+        assertNull("Null element in uploadedParts must be rejected", cpStore.loadBySlotKey(badPartsSlot))
+
+        // 3. Omitted manifestSpoolName must safely default to manifest.spool instead of losing checkpoint
+        val legacySlot = cpStore.slotKey("dav", "/remote", "com.example.legacy", 0, "user")
+        cpStore.prepareFreshSlot(legacySlot)
+        cpStore.metadataFile(legacySlot).writeText(
+            """{"schemaVersion":1,"checkpointId":"c3","cloudName":"dav","remotePath":"/remote","packageName":"com.example.legacy","userId":0,"dataType":"user","mode":"v1","createdAt":1,"updatedAt":1,"expiresAt":999999,"snapshotId":"s1","compressionType":"ZSTD","sourceDataBytes":1,"displayBytes":1,"object":{"objectId":"o1","archiveName":"user.tar.zst","md5":"d41d8cd98f00b204e9800998ecf8427e","totalSize":1,"parts":[{"name":"user.tar.zst.part.aaa","size":1}]},"md5Text":"d41d8cd98f00b204e9800998ecf8427e  user.tar.zst\n","manifestSha256":"abc","manifestSize":1,"uploadedParts":[]}""",
+            Charsets.UTF_8,
+        )
+        val loadedLegacy = cpStore.loadBySlotKey(legacySlot)
+        assertNotNull("Checkpoint omitting manifestSpoolName should default cleanly", loadedLegacy)
+        assertEquals(SnapshotCheckpointStore.MANIFEST_SPOOL_NAME, loadedLegacy!!.record.manifestSpoolName)
+        assertEquals(SnapshotCheckpointStore.MANIFEST_SPOOL_NAME, loadedLegacy.manifestFile.name)
     }
 
     @Test

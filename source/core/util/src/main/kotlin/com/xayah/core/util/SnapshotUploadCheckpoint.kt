@@ -227,18 +227,29 @@ class SnapshotCheckpointStore(
         }.getOrNull() ?: return null
         if (!isValidRecord(record)) return null
         if (record.expiresAt > 0L && clockMs() > record.expiresAt) return null
+        val effectiveManifestSpoolName = (record.manifestSpoolName as String?)
+            ?.takeIf { it.isNotBlank() }
+            ?: MANIFEST_SPOOL_NAME
+        val normalizedRecord = if ((record.manifestSpoolName as Any?) == null || record.manifestSpoolName.isBlank()) {
+            record.copy(manifestSpoolName = effectiveManifestSpoolName)
+        } else {
+            record
+        }
         val staging = stagingDir(slotKey)
-        val manifestFile = File(dir, record.manifestSpoolName)
-        val catalogFile = record.catalogSpoolName?.let { File(dir, it) }
+        val manifestFile = File(dir, effectiveManifestSpoolName)
+        val catalogFile = normalizedRecord.catalogSpoolName?.takeIf { it.isNotBlank() }?.let { File(dir, it) }
         return Loaded(
             slotKey = slotKey,
             slotDir = dir,
             stagingDir = staging,
             manifestFile = manifestFile,
             catalogFile = catalogFile,
-            record = record,
+            record = normalizedRecord,
         )
     }
+
+    private fun isSafeLocalFileName(name: String): Boolean =
+        name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name
 
     /**
      * Gson 反序列化会绕过 Kotlin 非空类型检查，损坏或截断的合法 JSON（如 `{"schemaVersion":1}`）
@@ -246,6 +257,7 @@ class SnapshotCheckpointStore(
      */
     private fun isValidRecord(record: Record?): Boolean {
         if (record == null || record.schemaVersion != SCHEMA_VERSION) return false
+        if ((record.checkpointId as Any?) == null || record.checkpointId.isBlank()) return false
         if ((record.cloudName as Any?) == null) return false
         if ((record.remotePath as Any?) == null) return false
         if ((record.packageName as Any?) == null || record.packageName.isBlank()) return false
@@ -254,9 +266,30 @@ class SnapshotCheckpointStore(
         if ((record.snapshotId as Any?) == null || record.snapshotId.isBlank()) return false
         if ((record.compressionType as Any?) == null || record.compressionType.isBlank()) return false
         if ((record.md5Text as Any?) == null) return false
-        if ((record.manifestSpoolName as Any?) == null || record.manifestSpoolName.isBlank()) return false
+        val rawManifestSpool = record.manifestSpoolName as String?
+        if (rawManifestSpool != null && rawManifestSpool.isNotBlank() && !isSafeLocalFileName(rawManifestSpool)) {
+            return false
+        }
         if ((record.manifestSha256 as Any?) == null || record.manifestSha256.isBlank()) return false
+        val rawCatalogSpool = record.catalogSpoolName
+        if (rawCatalogSpool != null && rawCatalogSpool.isNotBlank() && !isSafeLocalFileName(rawCatalogSpool)) {
+            return false
+        }
+        val cat = record.catalogRef
+        if (cat != null) {
+            if ((cat.objectId as Any?) == null || cat.objectId.isBlank()) return false
+            if ((cat.path as Any?) == null || cat.path.isBlank()) return false
+            if ((cat.sha256 as Any?) == null || cat.sha256.isBlank()) return false
+        }
         if ((record.uploadedParts as Any?) == null) return false
+        if (record.uploadedParts.any { (it as Any?) == null || it.isBlank() }) return false
+        val stallOffsets = record.originStallAbsOffsets
+        if (stallOffsets != null && stallOffsets.entries.any { (k, v) ->
+                (k as Any?) == null || k.isBlank() || (v as Any?) == null || v < 0L
+            }
+        ) {
+            return false
+        }
         val obj = record.`object`
         if ((obj as Any?) == null) return false
         if ((obj.objectId as Any?) == null || obj.objectId.isBlank()) return false
