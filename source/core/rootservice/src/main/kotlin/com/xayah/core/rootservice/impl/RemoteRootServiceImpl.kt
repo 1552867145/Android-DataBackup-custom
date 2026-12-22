@@ -966,34 +966,17 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     }
 
     private fun recoverPendingJournalsForTarget(target: File, excludeStage: File) {
-        val parent = target.parentFile ?: return
-        val candidates = parent.listFiles() ?: return
-        val targetPath = target.path
-        val targetCanonical = target.canonicalPath
-        val excludeCanonical = excludeStage.canonicalPath
-        for (candidate in candidates) {
-            if (!validStage(candidate)) continue
-            if (candidate.canonicalPath == excludeCanonical) continue
-            val journalFile = File(candidate, SnapshotInstaller.JOURNAL_FILE_NAME)
-            if (!journalFile.isFile) continue
-            val data = try {
-                SnapshotInstaller.readJournal(journalFile)
-            } catch (failure: Throwable) {
-                Log.e("SnapshotRoot", "Corrupt snapshot journal left intact for diagnosis: ${journalFile.path}", failure)
-                throw IOException("Corrupt snapshot journal blocks restore: ${journalFile.path}", failure)
-            }
-            if (data.target != targetPath && data.target != targetCanonical) continue
-            if (data.state == SnapshotInstaller.JournalState.PUBLISHING || data.state == SnapshotInstaller.JournalState.PUBLISHED) {
-                Log.w("SnapshotRoot", "Recovering unfinished snapshot journal (${data.state}) for $targetPath from ${candidate.path}")
-                SnapshotInstaller.rollbackFromJournal(
-                    journalFile = journalFile,
-                    exists = ::lstatExists,
-                    rename = { from, to -> Os.rename(from.path, to.path) },
-                    restoreDirectories = { dirs -> restoreJournalDirectories(candidate.path, dirs) },
-                )
-            }
-            deletePathStrictInternal(candidate.path)
-        }
+        SnapshotInstallJournalRecovery.recoverPendingJournalsForTarget(
+            target = target,
+            excludeStage = excludeStage,
+            isValidStage = ::validStage,
+            exists = ::lstatExists,
+            rename = { from, to -> Os.rename(from.path, to.path) },
+            restoreDirectories = ::restoreJournalDirectories,
+            deleteStage = ::deletePathStrictInternal,
+            onWarn = { message -> Log.w("SnapshotRoot", message) },
+            onError = { message, failure -> Log.e("SnapshotRoot", message, failure) },
+        )
     }
 
     override fun finishSnapshotInstall(stage: String, commit: Boolean): Boolean = synchronized(installLock) {
@@ -1021,40 +1004,14 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         }
         // RootService may have restarted between installSnapshotTree and finishSnapshotInstall.
         // Fall back to the on-disk WAL journal in stage.
-        val journalFile = File(stage, SnapshotInstaller.JOURNAL_FILE_NAME)
-        if (!journalFile.isFile) return@synchronized false
-        val data = SnapshotInstaller.readJournal(journalFile)
-        return@synchronized if (commit) {
-            when (data.state) {
-                SnapshotInstaller.JournalState.PUBLISHED -> {
-                    SnapshotInstaller.appendJournalState(journalFile, SnapshotInstaller.JournalState.COMMITTED)
-                    true
-                }
-                SnapshotInstaller.JournalState.COMMITTED -> true
-                SnapshotInstaller.JournalState.PUBLISHING,
-                SnapshotInstaller.JournalState.ROLLED_BACK -> false
-            }
-        } else {
-            when (data.state) {
-                SnapshotInstaller.JournalState.ROLLED_BACK -> true
-                SnapshotInstaller.JournalState.COMMITTED -> false
-                SnapshotInstaller.JournalState.PUBLISHING,
-                SnapshotInstaller.JournalState.PUBLISHED -> {
-                    try {
-                        SnapshotInstaller.rollbackFromJournal(
-                            journalFile = journalFile,
-                            exists = ::lstatExists,
-                            rename = { from, to -> Os.rename(from.path, to.path) },
-                            restoreDirectories = { dirs -> restoreJournalDirectories(stage, dirs) },
-                        )
-                        true
-                    } catch (failure: Throwable) {
-                        Log.e("SnapshotRoot", "Snapshot journal rollback incomplete; originals retained: stage=$stage", failure)
-                        throw IOException("Snapshot rollback incomplete; originals retained: stage=$stage", failure)
-                    }
-                }
-            }
-        }
+        return@synchronized SnapshotInstallJournalRecovery.finishFromJournal(
+            stage = stage,
+            commit = commit,
+            exists = ::lstatExists,
+            rename = { from, to -> Os.rename(from.path, to.path) },
+            restoreDirectories = { dirs -> restoreJournalDirectories(stage, dirs) },
+            onError = { message, failure -> Log.e("SnapshotRoot", message, failure) },
+        )
     }
 
     override fun installSnapshotTree(

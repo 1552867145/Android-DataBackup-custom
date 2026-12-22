@@ -3,10 +3,14 @@ package com.xayah.core.util
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption
 
@@ -14,6 +18,9 @@ import java.nio.file.LinkOption
 object SnapshotInstaller {
     const val JOURNAL_FILE_NAME = "install-journal.jsonl"
     private const val JOURNAL_VERSION = 1
+    internal const val STREAM_BUFFER_SIZE = 64 * 1024
+    internal const val DEFAULT_REVERSE_READ_CHUNK_SIZE = 64 * 1024
+    internal const val DIRECTORY_METADATA_BATCH_SIZE = 128
     private val gson = Gson()
 
     enum class JournalState {
@@ -37,16 +44,79 @@ object SnapshotInstaller {
         val to: String,
     )
 
-    data class JournalData(
+    data class JournalHeader(
+        val stage: String,
+        val target: String,
+        val old: String,
+        val tree: String,
+        val clean: Boolean,
+    )
+
+    data class JournalSummary(
         val stage: String,
         val target: String,
         val old: String,
         val tree: String,
         val clean: Boolean,
         val state: JournalState,
-        val moves: List<MoveRecord>,
-        val previousDirectories: List<DirectoryMetadata>,
+        val moveCount: Long,
+        val directoryCount: Long,
     )
+
+    private class ReverseLineBuffer(
+        initialCapacity: Int = 256,
+        private val maxRetainedCapacity: Int = DEFAULT_REVERSE_READ_CHUNK_SIZE,
+    ) {
+        private var data = ByteArray(initialCapacity)
+        var size: Int = 0
+            private set
+
+        fun appendReversedSlice(src: ByteArray, fromInclusive: Int, toExclusive: Int) {
+            val count = toExclusive - fromInclusive
+            if (count <= 0) return
+            val required = size + count
+            require(required >= 0) { "Journal line exceeds maximum supported byte length" }
+            ensureCapacity(required)
+            var dst = size
+            for (i in toExclusive - 1 downTo fromInclusive) {
+                data[dst++] = src[i]
+            }
+            size = dst
+        }
+
+        fun decodeAndReset(stripTrailingCr: Boolean): String {
+            val start = if (stripTrailingCr && size > 0 && data[0] == '\r'.code.toByte()) 1 else 0
+            val len = size - start
+            val result = if (len == 0) {
+                ""
+            } else {
+                var lo = start
+                var hi = size - 1
+                while (lo < hi) {
+                    val tmp = data[lo]
+                    data[lo] = data[hi]
+                    data[hi] = tmp
+                    lo++
+                    hi--
+                }
+                String(data, start, len, Charsets.UTF_8)
+            }
+            size = 0
+            if (data.size > maxRetainedCapacity) {
+                data = ByteArray(256)
+            }
+            return result
+        }
+
+        private fun ensureCapacity(required: Int) {
+            if (required <= data.size) return
+            var next = data.size
+            while (next < required) {
+                next = if (next > Int.MAX_VALUE / 2) required else next * 2
+            }
+            data = data.copyOf(next)
+        }
+    }
 
     internal class JournalWriter(private val file: File) : AutoCloseable {
         init {
@@ -57,18 +127,23 @@ object SnapshotInstaller {
 
         private fun trimIncompleteTail(target: File) {
             if (!target.exists() || target.length() == 0L) return
-            java.io.RandomAccessFile(target, "rw").use { raf ->
+            RandomAccessFile(target, "rw").use { raf ->
                 val len = raf.length()
-                raf.seek(len - 1)
+                raf.seek(len - 1L)
                 if (raf.read() == '\n'.code) return
-                var pos = len - 1
-                while (pos > 0) {
-                    pos--
+                val buf = ByteArray(4096)
+                var pos = len - 1L
+                while (pos > 0L) {
+                    val toRead = minOf(buf.size.toLong(), pos).toInt()
+                    pos -= toRead
                     raf.seek(pos)
-                    if (raf.read() == '\n'.code) {
-                        raf.setLength(pos + 1)
-                        raf.fd.sync()
-                        return
+                    raf.readFully(buf, 0, toRead)
+                    for (i in toRead - 1 downTo 0) {
+                        if (buf[i] == '\n'.code.toByte()) {
+                            raf.setLength(pos + i + 1L)
+                            raf.fd.sync()
+                            return
+                        }
                     }
                 }
                 raf.setLength(0L)
@@ -137,8 +212,22 @@ object SnapshotInstaller {
         private val exists: (File) -> Boolean = ::defaultExists,
         val journalFile: File? = null,
     ) {
+        private var rolledBack = false
+
         fun rollback() {
-            rollbackMoves(undo.map { MoveRecord(it.second.path, it.first.path) }, old, exists, rename)
+            if (rolledBack) return
+            if (journalFile != null) {
+                check(journalFile.isFile) {
+                    "Rollback journal missing: ${journalFile.path}. Originals retained at $old"
+                }
+                rollbackMovesFromJournal(journalFile, old, exists, rename)
+            } else if (undo.isNotEmpty()) {
+                for (i in undo.lastIndex downTo 0) {
+                    val (to, from) = undo[i]
+                    rollbackSingleMove(from.path, to.path, old, exists, rename)
+                }
+            }
+            rolledBack = true
         }
 
         fun markCommitted() {
@@ -156,72 +245,312 @@ object SnapshotInstaller {
         JournalWriter(journalFile).use { it.writeState(state) }
     }
 
-    fun readJournal(journalFile: File): JournalData {
-        val lines = journalFile.readLines(Charsets.UTF_8)
-        var stage: String? = null
-        var target: String? = null
-        var old: String? = null
-        var tree: String? = null
-        var clean = false
-        var state = JournalState.PUBLISHING
-        val moves = mutableListOf<MoveRecord>()
-        val previousDirectories = mutableListOf<DirectoryMetadata>()
+    private fun JsonObject.requireString(name: String): String {
+        val element = get(name)
+        require(element != null && element.isJsonPrimitive && element.asJsonPrimitive.isString) {
+            "Missing or invalid string field '$name'"
+        }
+        return element.asString
+    }
 
-        lines.forEachIndexed { index, raw ->
+    private fun JsonObject.requireBoolean(name: String): Boolean {
+        val element = get(name)
+        require(element != null && element.isJsonPrimitive && element.asJsonPrimitive.isBoolean) {
+            "Missing or invalid boolean field '$name'"
+        }
+        return element.asBoolean
+    }
+
+    private fun JsonObject.requireInt(name: String): Int {
+        val element = get(name)
+        require(element != null && element.isJsonPrimitive && element.asJsonPrimitive.isNumber) {
+            "Missing or invalid integer field '$name'"
+        }
+        return element.asInt
+    }
+
+    private fun JsonObject.requireLong(name: String): Long {
+        val element = get(name)
+        require(element != null && element.isJsonPrimitive && element.asJsonPrimitive.isNumber) {
+            "Missing or invalid long field '$name'"
+        }
+        return element.asLong
+    }
+
+    private fun JsonObject.optionalString(name: String): String? {
+        val element = get(name) ?: return null
+        return if (element.isJsonPrimitive && element.asJsonPrimitive.isString) element.asString else null
+    }
+
+    private fun parseHeader(obj: JsonObject): JournalHeader {
+        val version = obj.requireInt("version")
+        require(version == JOURNAL_VERSION) { "Unsupported journal version: $version" }
+        return JournalHeader(
+            stage = obj.requireString("stage"),
+            target = obj.requireString("target"),
+            old = obj.requireString("old"),
+            tree = obj.requireString("tree"),
+            clean = obj.requireBoolean("clean"),
+        )
+    }
+
+    private fun parseDirectoryMetadata(obj: JsonObject): DirectoryMetadata = DirectoryMetadata(
+        path = obj.requireString("path"),
+        size = obj.requireLong("size"),
+        mtime = obj.requireLong("mtime"),
+        mode = obj.requireInt("mode"),
+        uid = obj.requireInt("uid"),
+        gid = obj.requireInt("gid"),
+    )
+
+    private fun parseMoveRecord(obj: JsonObject): MoveRecord = MoveRecord(
+        from = obj.requireString("from"),
+        to = obj.requireString("to"),
+    )
+
+    private inline fun forEachLineForward(
+        file: File,
+        onLine: (index: Long, rawLine: String, isLastLine: Boolean) -> Boolean,
+    ) {
+        BufferedReader(InputStreamReader(FileInputStream(file), Charsets.UTF_8), STREAM_BUFFER_SIZE).use { reader ->
+            var index = 0L
+            var current = reader.readLine()
+            while (current != null) {
+                val next = reader.readLine()
+                val shouldContinue = onLine(index, current, next == null)
+                if (!shouldContinue) return
+                current = next
+                index++
+            }
+        }
+    }
+
+    /**
+     * Streams lines in reverse order from EOF to BOF using a fixed-size byte chunk buffer.
+     * Splitting raw bytes on LF (`0x0A`) before UTF-8 decoding guarantees multi-byte UTF-8
+     * sequences straddling chunk boundaries are never corrupted.
+     */
+    internal fun forEachLineReversed(
+        file: File,
+        chunkSize: Int = DEFAULT_REVERSE_READ_CHUNK_SIZE,
+        onLine: (line: String, isLastLineInFile: Boolean) -> Unit,
+    ) {
+        require(chunkSize > 0) { "chunkSize must be positive: $chunkSize" }
+        RandomAccessFile(file, "r").use { raf ->
+            val fileLength = raf.length()
+            if (fileLength == 0L) return
+
+            raf.seek(fileLength - 1L)
+            val fileEndsWithNewline = raf.read() == '\n'.code
+            var position = if (fileEndsWithNewline) fileLength - 1L else fileLength
+
+            val chunk = ByteArray(chunkSize)
+            val lineBuffer = ReverseLineBuffer(maxRetainedCapacity = maxOf(chunkSize, DEFAULT_REVERSE_READ_CHUNK_SIZE))
+            var isFirstEmitted = true
+            var lineEndedWithNewline = fileEndsWithNewline
+
+            while (position > 0L) {
+                val toRead = minOf(chunkSize.toLong(), position).toInt()
+                position -= toRead
+                raf.seek(position)
+                raf.readFully(chunk, 0, toRead)
+
+                var segmentEnd = toRead
+                for (i in toRead - 1 downTo 0) {
+                    if (chunk[i] == '\n'.code.toByte()) {
+                        val lineStart = i + 1
+                        val line = if (lineBuffer.size == 0) {
+                            var effectiveEnd = segmentEnd
+                            if (lineEndedWithNewline && effectiveEnd > lineStart && chunk[effectiveEnd - 1] == '\r'.code.toByte()) {
+                                effectiveEnd--
+                            }
+                            if (effectiveEnd == lineStart) {
+                                ""
+                            } else {
+                                String(chunk, lineStart, effectiveEnd - lineStart, Charsets.UTF_8)
+                            }
+                        } else {
+                            lineBuffer.appendReversedSlice(chunk, lineStart, segmentEnd)
+                            lineBuffer.decodeAndReset(stripTrailingCr = lineEndedWithNewline)
+                        }
+                        onLine(line, isFirstEmitted)
+                        isFirstEmitted = false
+                        lineEndedWithNewline = true
+                        segmentEnd = i
+                    }
+                }
+                if (segmentEnd > 0) {
+                    lineBuffer.appendReversedSlice(chunk, 0, segmentEnd)
+                }
+            }
+
+            val firstLine = lineBuffer.decodeAndReset(stripTrailingCr = lineEndedWithNewline)
+            onLine(firstLine, isFirstEmitted)
+        }
+    }
+
+    /**
+     * Reads only up to the HEADER record of the WAL using O(1) memory and I/O.
+     * Useful for matching a candidate stage against a target before scanning the full journal.
+     */
+    fun readJournalHeader(journalFile: File): JournalHeader {
+        var header: JournalHeader? = null
+        forEachLineForward(journalFile) { index, raw, isLastLine ->
             val line = raw.trim()
-            if (line.isEmpty()) return@forEachIndexed
+            if (line.isEmpty()) return@forEachLineForward true
+            val obj = try {
+                JsonParser.parseString(line).asJsonObject
+            } catch (e: Exception) {
+                if (isLastLine) return@forEachLineForward false
+                throw IllegalStateException("Corrupt journal line $index in $journalFile", e)
+            }
+            when (val type = obj.optionalString("type")) {
+                "HEADER" -> {
+                    val versionElement = obj.get("version")
+                    if (versionElement != null && versionElement.isJsonPrimitive && versionElement.asJsonPrimitive.isNumber) {
+                        val version = try {
+                            versionElement.asInt
+                        } catch (e: Exception) {
+                            if (isLastLine) return@forEachLineForward false
+                            throw IllegalStateException("Corrupt HEADER record at line $index in $journalFile", e)
+                        }
+                        require(version == JOURNAL_VERSION) { "Unsupported journal version: $version" }
+                    }
+                    header = try {
+                        parseHeader(obj)
+                    } catch (e: Exception) {
+                        if (isLastLine) return@forEachLineForward false
+                        throw IllegalStateException("Corrupt HEADER record at line $index in $journalFile", e)
+                    }
+                    return@forEachLineForward false
+                }
+                "DIR_META",
+                "MOVE",
+                JournalState.PUBLISHED.name,
+                JournalState.COMMITTED.name,
+                JournalState.ROLLED_BACK.name -> return@forEachLineForward true
+                else -> {
+                    if (isLastLine) return@forEachLineForward false
+                    throw IllegalStateException("Unknown journal record type '$type' at line $index in $journalFile")
+                }
+            }
+        }
+        return requireNotNull(header) { "Missing HEADER in journal $journalFile" }
+    }
+
+    /**
+     * Streams the entire WAL forward with O(1) memory, validating records and returning
+     * the header, terminal state, and entry counts without retaining MOVE or DIR_META lists.
+     */
+    fun readJournalSummary(journalFile: File): JournalSummary {
+        var header: JournalHeader? = null
+        var state = JournalState.PUBLISHING
+        var moveCount = 0L
+        var directoryCount = 0L
+
+        forEachLineForward(journalFile) { index, raw, isLastLine ->
+            val line = raw.trim()
+            if (line.isEmpty()) return@forEachLineForward true
             val obj = try {
                 JsonParser.parseString(line).asJsonObject
             } catch (e: Exception) {
                 // A truncated tail line means the process crashed before the WAL record was flushed
                 // and therefore before the corresponding filesystem rename executed.
-                if (index == lines.lastIndex) return@forEachIndexed
+                if (isLastLine) return@forEachLineForward false
                 throw IllegalStateException("Corrupt journal line $index in $journalFile", e)
             }
-            when (val type = obj.get("type")?.asString) {
+            when (val type = obj.optionalString("type")) {
                 "HEADER" -> {
-                    val version = obj.get("version")?.asInt
-                    require(version == JOURNAL_VERSION) { "Unsupported journal version: $version" }
-                    stage = obj.get("stage").asString
-                    target = obj.get("target").asString
-                    old = obj.get("old").asString
-                    tree = obj.get("tree").asString
-                    clean = obj.get("clean").asBoolean
+                    val versionElement = obj.get("version")
+                    if (versionElement != null && versionElement.isJsonPrimitive && versionElement.asJsonPrimitive.isNumber) {
+                        val version = try {
+                            versionElement.asInt
+                        } catch (e: Exception) {
+                            if (isLastLine) return@forEachLineForward false
+                            throw IllegalStateException("Corrupt HEADER record at line $index in $journalFile", e)
+                        }
+                        require(version == JOURNAL_VERSION) { "Unsupported journal version: $version" }
+                    }
+                    header = try {
+                        parseHeader(obj)
+                    } catch (e: Exception) {
+                        if (isLastLine) return@forEachLineForward false
+                        throw IllegalStateException("Corrupt HEADER record at line $index in $journalFile", e)
+                    }
                 }
                 "DIR_META" -> {
-                    previousDirectories.add(
-                        DirectoryMetadata(
-                            path = obj.get("path").asString,
-                            size = obj.get("size").asLong,
-                            mtime = obj.get("mtime").asLong,
-                            mode = obj.get("mode").asInt,
-                            uid = obj.get("uid").asInt,
-                            gid = obj.get("gid").asInt,
-                        )
-                    )
+                    try {
+                        parseDirectoryMetadata(obj)
+                    } catch (e: Exception) {
+                        if (isLastLine) return@forEachLineForward false
+                        throw IllegalStateException("Corrupt DIR_META record at line $index in $journalFile", e)
+                    }
+                    directoryCount++
                 }
                 "MOVE" -> {
-                    moves.add(MoveRecord(from = obj.get("from").asString, to = obj.get("to").asString))
+                    try {
+                        parseMoveRecord(obj)
+                    } catch (e: Exception) {
+                        if (isLastLine) return@forEachLineForward false
+                        throw IllegalStateException("Corrupt MOVE record at line $index in $journalFile", e)
+                    }
+                    moveCount++
                 }
                 JournalState.PUBLISHED.name -> state = JournalState.PUBLISHED
                 JournalState.COMMITTED.name -> state = JournalState.COMMITTED
                 JournalState.ROLLED_BACK.name -> state = JournalState.ROLLED_BACK
                 else -> {
-                    if (index == lines.lastIndex) return@forEachIndexed
+                    if (isLastLine) return@forEachLineForward false
                     throw IllegalStateException("Unknown journal record type '$type' at line $index in $journalFile")
                 }
             }
+            true
         }
-        return JournalData(
-            stage = requireNotNull(stage) { "Missing HEADER in journal $journalFile" },
-            target = requireNotNull(target) { "Missing target in journal $journalFile" },
-            old = requireNotNull(old) { "Missing old in journal $journalFile" },
-            tree = requireNotNull(tree) { "Missing tree in journal $journalFile" },
-            clean = clean,
+
+        val resolvedHeader = requireNotNull(header) { "Missing HEADER in journal $journalFile" }
+        return JournalSummary(
+            stage = resolvedHeader.stage,
+            target = resolvedHeader.target,
+            old = resolvedHeader.old,
+            tree = resolvedHeader.tree,
+            clean = resolvedHeader.clean,
             state = state,
-            moves = moves,
-            previousDirectories = previousDirectories,
+            moveCount = moveCount,
+            directoryCount = directoryCount,
         )
+    }
+
+    fun readJournal(journalFile: File): JournalSummary = readJournalSummary(journalFile)
+
+    private fun rollbackSingleMove(
+        fromPath: String,
+        toPath: String,
+        old: File,
+        exists: (File) -> Boolean,
+        rename: (File, File) -> Unit,
+    ) {
+        val from = File(fromPath)
+        val to = File(toPath)
+        val fromExists = exists(from)
+        val toExists = exists(to)
+        when {
+            toExists && !fromExists -> {
+                try {
+                    rename(to, from)
+                } catch (rollback: Throwable) {
+                    throw IllegalStateException("Rollback incomplete. Originals retained at $old", rollback)
+                }
+            }
+            fromExists && !toExists -> {
+                // Already undone or crash happened after WAL write and before rename.
+            }
+            !fromExists && !toExists -> {
+                throw IllegalStateException("Rollback inconsistent: neither $from nor $to exists. Originals retained at $old")
+            }
+            else -> {
+                throw IllegalStateException("Rollback inconsistent: both $from and $to exist. Originals retained at $old")
+            }
+        }
     }
 
     /**
@@ -235,33 +564,82 @@ object SnapshotInstaller {
         rename: (File, File) -> Unit = { from, to -> check(from.renameTo(to)) { "Rename failed: $from" } },
     ) {
         for (move in moves.asReversed()) {
-            val from = File(move.from)
-            val to = File(move.to)
-            val fromExists = exists(from)
-            val toExists = exists(to)
-            when {
-                toExists && !fromExists -> {
-                    try {
-                        rename(to, from)
-                    } catch (rollback: Throwable) {
-                        throw IllegalStateException("Rollback incomplete. Originals retained at $old", rollback)
-                    }
+            rollbackSingleMove(move.from, move.to, old, exists, rename)
+        }
+    }
+
+    internal fun rollbackMovesFromJournal(
+        journalFile: File,
+        old: File,
+        exists: (File) -> Boolean = ::defaultExists,
+        rename: (File, File) -> Unit = { from, to -> check(from.renameTo(to)) { "Rename failed: $from" } },
+        reverseChunkSize: Int = DEFAULT_REVERSE_READ_CHUNK_SIZE,
+    ) {
+        forEachLineReversed(journalFile, chunkSize = reverseChunkSize) { raw, isLastLineInFile ->
+            val line = raw.trim()
+            if (line.isEmpty()) return@forEachLineReversed
+            val obj = try {
+                JsonParser.parseString(line).asJsonObject
+            } catch (e: Exception) {
+                if (isLastLineInFile) return@forEachLineReversed
+                throw IllegalStateException("Corrupt journal line in $journalFile", e)
+            }
+            if (obj.optionalString("type") == "MOVE") {
+                val move = try {
+                    parseMoveRecord(obj)
+                } catch (e: Exception) {
+                    if (isLastLineInFile) return@forEachLineReversed
+                    throw IllegalStateException("Corrupt MOVE record in $journalFile", e)
                 }
-                fromExists && !toExists -> {
-                    // Already undone or crash happened after WAL write and before rename.
-                }
-                !fromExists && !toExists -> {
-                    throw IllegalStateException("Rollback inconsistent: neither $from nor $to exists. Originals retained at $old")
-                }
-                else -> {
-                    throw IllegalStateException("Rollback inconsistent: both $from and $to exist. Originals retained at $old")
-                }
+                rollbackSingleMove(move.from, move.to, old, exists, rename)
             }
         }
     }
 
+    internal fun streamJournalDirectoryMetadata(
+        journalFile: File,
+        expectedCount: Long = Long.MAX_VALUE,
+        batchSize: Int = DIRECTORY_METADATA_BATCH_SIZE,
+        onBatch: (List<DirectoryMetadata>) -> Unit,
+    ) {
+        require(batchSize > 0) { "batchSize must be positive: $batchSize" }
+        if (expectedCount <= 0L) return
+        val batch = ArrayList<DirectoryMetadata>(minOf(batchSize.toLong(), expectedCount).toInt())
+        var emitted = 0L
+        forEachLineForward(journalFile) { index, raw, isLastLine ->
+            val line = raw.trim()
+            if (line.isEmpty()) return@forEachLineForward true
+            val obj = try {
+                JsonParser.parseString(line).asJsonObject
+            } catch (e: Exception) {
+                if (isLastLine) return@forEachLineForward false
+                throw IllegalStateException("Corrupt journal line $index in $journalFile", e)
+            }
+            if (obj.optionalString("type") == "DIR_META") {
+                val meta = try {
+                    parseDirectoryMetadata(obj)
+                } catch (e: Exception) {
+                    if (isLastLine) return@forEachLineForward false
+                    throw IllegalStateException("Corrupt DIR_META record at line $index in $journalFile", e)
+                }
+                batch.add(meta)
+                emitted++
+                if (batch.size >= batchSize) {
+                    onBatch(batch.toList())
+                    batch.clear()
+                }
+                if (emitted >= expectedCount) return@forEachLineForward false
+            }
+            true
+        }
+        if (batch.isNotEmpty()) {
+            onBatch(batch.toList())
+            batch.clear()
+        }
+    }
+
     /**
-     * Rolls back an unfinished journal on disk and marks it ROLLED_BACK.
+     * Rolls back an unfinished journal on disk using bounded O(1) memory and marks it ROLLED_BACK.
      * Returns true if a rollback was performed, false if already COMMITTED or ROLLED_BACK.
      */
     fun rollbackFromJournal(
@@ -269,14 +647,46 @@ object SnapshotInstaller {
         exists: (File) -> Boolean = ::defaultExists,
         rename: (File, File) -> Unit = { from, to -> check(from.renameTo(to)) { "Rename failed: $from" } },
         restoreDirectories: (List<DirectoryMetadata>) -> Unit = {},
+        summary: JournalSummary? = null,
+    ): Boolean = rollbackFromJournalInternal(
+        journalFile = journalFile,
+        summary = summary,
+        exists = exists,
+        rename = rename,
+        restoreDirectories = restoreDirectories,
+        reverseChunkSize = DEFAULT_REVERSE_READ_CHUNK_SIZE,
+        directoryBatchSize = DIRECTORY_METADATA_BATCH_SIZE,
+    )
+
+    internal fun rollbackFromJournalInternal(
+        journalFile: File,
+        summary: JournalSummary? = null,
+        exists: (File) -> Boolean = ::defaultExists,
+        rename: (File, File) -> Unit = { from, to -> check(from.renameTo(to)) { "Rename failed: $from" } },
+        restoreDirectories: (List<DirectoryMetadata>) -> Unit = {},
+        reverseChunkSize: Int = DEFAULT_REVERSE_READ_CHUNK_SIZE,
+        directoryBatchSize: Int = DIRECTORY_METADATA_BATCH_SIZE,
     ): Boolean {
-        val data = readJournal(journalFile)
-        if (data.state == JournalState.COMMITTED || data.state == JournalState.ROLLED_BACK) {
+        val resolved = summary ?: readJournalSummary(journalFile)
+        if (resolved.state == JournalState.COMMITTED || resolved.state == JournalState.ROLLED_BACK) {
             return false
         }
-        rollbackMoves(data.moves, File(data.old), exists, rename)
-        if (data.previousDirectories.isNotEmpty()) {
-            restoreDirectories(data.previousDirectories)
+        if (resolved.moveCount > 0L) {
+            rollbackMovesFromJournal(
+                journalFile = journalFile,
+                old = File(resolved.old),
+                exists = exists,
+                rename = rename,
+                reverseChunkSize = reverseChunkSize,
+            )
+        }
+        if (resolved.directoryCount > 0L) {
+            streamJournalDirectoryMetadata(
+                journalFile = journalFile,
+                expectedCount = resolved.directoryCount,
+                batchSize = directoryBatchSize,
+                onBatch = restoreDirectories,
+            )
         }
         appendJournalState(journalFile, JournalState.ROLLED_BACK)
         return true
@@ -290,9 +700,12 @@ object SnapshotInstaller {
         previousDirectories: List<DirectoryMetadata> = emptyList(),
         rename: (File, File) -> Unit = { from, to -> check(from.renameTo(to)) { "Rename failed: $from" } },
     ): Pending {
-        val undo = mutableListOf<Pair<File, File>>()
+        val undoMutable: MutableList<Pair<File, File>>? = if (journalFile == null) mutableListOf() else null
+        val undo: List<Pair<File, File>> = undoMutable ?: emptyList()
+        var moveCount = 0L
         val journal = journalFile?.let { file ->
-            JournalWriter(file).also { writer ->
+            val writer = JournalWriter(file)
+            try {
                 writer.writeHeader(
                     stage = old.parentFile ?: file.parentFile ?: old,
                     target = target,
@@ -301,13 +714,18 @@ object SnapshotInstaller {
                     clean = clean,
                 )
                 previousDirectories.forEach { writer.writeDirectoryMetadata(it) }
+                writer
+            } catch (failure: Throwable) {
+                runCatching { writer.close() }
+                throw failure
             }
         }
         fun move(from: File, to: File) {
             // Write-ahead log: record the move BEFORE executing the rename.
             journal?.writeMove(from, to)
             rename(from, to)
-            undo.add(to to from)
+            undoMutable?.add(to to from)
+            moveCount++
         }
         fun merge(source: File, destination: File) {
             val before = checkNotNull(destination.listFiles()) { "Cannot list snapshot install destination: path=$destination" }.associateBy { it.name }
@@ -322,7 +740,7 @@ object SnapshotInstaller {
                 if (!clean && replacement != null && isDirectory(existing) && isDirectory(replacement)) {
                     merge(replacement, existing)
                 } else {
-                    move(existing, File(old, undo.size.toString()))
+                    move(existing, File(old, moveCount.toString()))
                     if (replacement != null) move(replacement, existing)
                 }
             }
