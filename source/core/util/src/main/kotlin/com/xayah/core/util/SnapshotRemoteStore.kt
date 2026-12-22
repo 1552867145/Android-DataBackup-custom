@@ -12,7 +12,7 @@ import java.nio.file.Files
  * 单卷写入阶段连续在近似相同的字节偏移处停滞超时时抛出，
  * 提示上层跳过无意义的同尺寸死循环，执行自适应单卷重切或保留断点。
  */
-class UploadRepeatedStallException(
+open class UploadRepeatedStallException(
     val remotePath: String,
     val stalledAtBytes: Long,
     val expectedBytes: Long,
@@ -20,6 +20,30 @@ class UploadRepeatedStallException(
     message: String,
     cause: Throwable? = null,
 ) : IOException(message, cause)
+
+/**
+ * 自适应单卷重切后，子卷再次在与父卷近似相同的“原分卷绝对字节偏移”处停滞时抛出。
+ * 表明停滞绑定于固定字节范围/内容特征（或等量硬墙），而非单卷大小上限，继续重切无法绕过。
+ */
+class UploadFixedOffsetStallException(
+    remotePath: String,
+    stalledAtBytes: Long,
+    expectedBytes: Long,
+    repeatCount: Int,
+    val originPartName: String,
+    val originOffsetBytes: Long,
+    val absoluteOriginStallOffset: Long,
+    val previousAbsoluteOriginStallOffset: Long,
+    message: String,
+    cause: Throwable? = null,
+) : UploadRepeatedStallException(
+    remotePath = remotePath,
+    stalledAtBytes = stalledAtBytes,
+    expectedBytes = expectedBytes,
+    repeatCount = repeatCount,
+    message = message,
+    cause = cause,
+)
 
 /**
  * 文件级增量快照的严格远端存储抽象。

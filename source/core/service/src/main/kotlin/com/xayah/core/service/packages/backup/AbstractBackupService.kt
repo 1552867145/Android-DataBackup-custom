@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 internal abstract class AbstractBackupService : AbstractPackagesService() {
     override suspend fun onInitializingPreprocessingEntities(entities: MutableList<ProcessingInfoEntity>) {
@@ -293,6 +294,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
 
                 val metrics = startPackageMetrics()
                 var quiescenceToken: String? = null
+                var quiescenceHeartbeat: QuiescenceLeaseHeartbeat.Handle? = null
                 try {
                     if (killAppOption == KillAppOption.DISABLED) {
                         log { "Backup process guard disabled: package=${pkg.packageEntity.packageName} user=${pkg.packageEntity.userId}" }
@@ -303,6 +305,17 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                             val stopped = mRootService.beginPackageQuiescence(pkg.packageEntity.packageName, pkg.packageEntity.userId)
                             quiescenceToken = stopped.token
                             log { "Backup process guard: $stopped" }
+                        }
+                        quiescenceHeartbeat = QuiescenceLeaseHeartbeat.start(
+                            parentContext = coroutineContext,
+                            onError = { error ->
+                                log {
+                                    "Backup process guard lease renewal failed: package=${pkg.packageEntity.packageName} " +
+                                        "user=${pkg.packageEntity.userId} error=${error.message}"
+                                }
+                            },
+                        ) {
+                            mRootService.assertPackageQuiescence(pkg.packageEntity.packageName, pkg.packageEntity.userId)
                         }
                     }
 
@@ -408,6 +421,10 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                             mPackagesBackupUtil.backupPermissions(p = p)
                             mPackagesBackupUtil.backupSsaid(p = p)
                         }
+                        withContext(NonCancellable) {
+                            quiescenceHeartbeat?.stop()
+                            quiescenceHeartbeat = null
+                        }
                         mRootService.assertPackageQuiescence(p.packageName, p.userId)
 
                         if (pkg.isSuccess) {
@@ -471,6 +488,10 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
                 } finally {
                     withContext(NonCancellable) {
+                        runCatching {
+                            quiescenceHeartbeat?.stop()
+                            quiescenceHeartbeat = null
+                        }
                         runCatching { onPackageBackupEnd(p = pkg.packageEntity, t = pkg) }
                         // Backup and maintenance are serialized in this process. Release any
                         // partial/preflight disk scans even when cancellation skips type cleanup.

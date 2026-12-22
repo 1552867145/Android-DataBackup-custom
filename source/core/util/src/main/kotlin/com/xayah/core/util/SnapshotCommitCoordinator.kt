@@ -11,6 +11,12 @@ import java.util.concurrent.ConcurrentHashMap
 open class SnapshotStoreException(message: String) : IOException(message)
 
 /**
+ * R2 续传入口校验发现本地 checkpoint 暂存分卷或 manifest/catalog 已被篡改或损坏时抛出。
+ * 上层可据此安全作废受损断点并回退到全新扫描打包，同时与普通远端网络错误清晰区分。
+ */
+class CheckpointLocalCorruptionException(message: String) : SnapshotStoreException(message)
+
+/**
  * 快照提交协调器。
  *
  * 提交顺序严格固定：
@@ -570,7 +576,7 @@ class SnapshotCommitCoordinator(
             throw SnapshotStoreException("Failed to hash local compressed manifest spool: ${e.message}")
         }
         if (!actualManifestSha.equals(record.manifestSha256, ignoreCase = true)) {
-            throw SnapshotStoreException("Local compressed manifest spool SHA-256 mismatch: ${compressedManifestFile.path}")
+            throw CheckpointLocalCorruptionException("Local compressed manifest spool SHA-256 mismatch: ${compressedManifestFile.path}")
         }
 
         val obj = record.`object`
@@ -782,7 +788,9 @@ class SnapshotCommitCoordinator(
         if (forceVerifyMd5 || existingEntries != null || !upload.preverifiedMd5) {
             val localMd5 = combinedMd5(orderedFiles)
             if (!localMd5.equals(obj.md5, ignoreCase = true)) {
-                throw SnapshotStoreException("Local object md5 mismatch for ${obj.objectId}: $localMd5 != ${obj.md5}")
+                val msg = "Local object md5 mismatch for ${obj.objectId}: $localMd5 != ${obj.md5}"
+                if (forceVerifyMd5) throw CheckpointLocalCorruptionException(msg)
+                throw SnapshotStoreException(msg)
             }
         }
         val sidecarMd5 = FileSnapshotChainUtil.md5Token(upload.md5Text)
@@ -822,9 +830,14 @@ class SnapshotCommitCoordinator(
         val activeParts = obj.parts.toMutableList()
         val partDepths = mutableMapOf<String, Int>()
         val partOrigins = mutableMapOf<String, String>()
+        val partOriginOffsets = mutableMapOf<String, Long>()
+        val originPartSizes = mutableMapOf<String, Long>()
+        val originStallAbsOffsets = mutableMapOf<String, Long>()
         activeParts.forEach { part ->
             partDepths[part.name] = 0
             partOrigins[part.name] = part.name
+            partOriginOffsets[part.name] = 0L
+            originPartSizes[part.name] = part.size
         }
         val distinctStalledOrigins = linkedSetOf<String>()
         var sessionLearnedMaxPartBytes: Long? = null
@@ -870,13 +883,17 @@ class SnapshotCommitCoordinator(
                 if (outcome.isSuccess) {
                     val applied = outcome.getOrThrow()
                     val origin = partOrigins[part.name] ?: part.name
+                    val baseOffset = partOriginOffsets[part.name] ?: 0L
                     currentObj = applied.updatedObject
                     currentPartFiles = applied.updatedPartFiles
                     activeParts.removeAt(index)
                     activeParts.addAll(index, applied.subParts)
+                    var runningOffset = baseOffset
                     applied.subParts.forEach { sub ->
                         partDepths[sub.name] = depth + 1
                         partOrigins[sub.name] = origin
+                        partOriginOffsets[sub.name] = runningOffset
+                        runningOffset += sub.size
                     }
                     onProgress(
                         "Adaptive proactive re-split ready for ${part.name}: " +
@@ -916,6 +933,33 @@ class SnapshotCommitCoordinator(
                 if (!canAdaptiveResplit || resplitConfig == null || resplitHandler == null) {
                     throw stall
                 }
+                val origin = partOrigins[part.name] ?: part.name
+                val originOffset = partOriginOffsets[part.name] ?: 0L
+                val originSize = originPartSizes[origin] ?: part.size
+                val absOriginOffset = originOffset + stall.stalledAtBytes
+                val prevAbsOriginOffset = originStallAbsOffsets[origin]
+                if (depth > 0 && prevAbsOriginOffset != null &&
+                    isSameAbsoluteOriginStallOffset(prevAbsOriginOffset, absOriginOffset, originSize)
+                ) {
+                    val delta = kotlin.math.abs(absOriginOffset - prevAbsOriginOffset)
+                    val fixedMsg = "Fixed-offset stall detected across re-split for ${part.name} " +
+                        "(origin=$origin, originOffset=$originOffset, partStalledAt=${stall.stalledAtBytes}, " +
+                        "absOriginOffset=$absOriginOffset, prevAbsOriginOffset=$prevAbsOriginOffset, delta=${delta}B): " +
+                        "stall tracks a fixed byte range/content offset rather than a per-file size ceiling; aborting further re-split"
+                    onProgress(fixedMsg)
+                    throw UploadFixedOffsetStallException(
+                        remotePath = stall.remotePath,
+                        stalledAtBytes = stall.stalledAtBytes,
+                        expectedBytes = stall.expectedBytes,
+                        repeatCount = stall.repeatCount,
+                        originPartName = origin,
+                        originOffsetBytes = originOffset,
+                        absoluteOriginStallOffset = absOriginOffset,
+                        previousAbsoluteOriginStallOffset = prevAbsOriginOffset,
+                        message = fixedMsg,
+                        cause = stall,
+                    )
+                }
                 val targetSubPartBytes = computeAdaptiveSubPartSize(
                     partSize = part.size,
                     stalledAtBytes = stall.stalledAtBytes,
@@ -929,7 +973,7 @@ class SnapshotCommitCoordinator(
 
                 onProgress(
                     "Adaptive re-split triggered for ${part.name} (size=${part.size}, stalledAt=${stall.stalledAtBytes}, " +
-                        "repeats=${stall.repeatCount}): splitting into <=$targetSubPartBytes-byte sub-parts"
+                        "absOriginOffset=$absOriginOffset, repeats=${stall.repeatCount}): splitting into <=$targetSubPartBytes-byte sub-parts"
                 )
                 val applied = try {
                     resplitHandler(part.name, targetSubPartBytes)
@@ -938,7 +982,9 @@ class SnapshotCommitCoordinator(
                     stall.addSuppressed(resplitError)
                     throw stall
                 }
-                val origin = partOrigins[part.name] ?: part.name
+                if (origin !in originStallAbsOffsets) {
+                    originStallAbsOffsets[origin] = absOriginOffset
+                }
                 distinctStalledOrigins.add(origin)
                 if (distinctStalledOrigins.size >= resplitConfig.sessionLearnThreshold) {
                     sessionLearnedMaxPartBytes = minOf(
@@ -954,9 +1000,12 @@ class SnapshotCommitCoordinator(
                 currentPartFiles = applied.updatedPartFiles
                 activeParts.removeAt(index)
                 activeParts.addAll(index, applied.subParts)
+                var runningOffset = originOffset
                 applied.subParts.forEach { sub ->
                     partDepths[sub.name] = depth + 1
                     partOrigins[sub.name] = origin
+                    partOriginOffsets[sub.name] = runningOffset
+                    runningOffset += sub.size
                 }
                 onProgress(
                     "Adaptive re-split complete for ${part.name}: " +
@@ -998,6 +1047,22 @@ class SnapshotCommitCoordinator(
     companion object {
         internal val SNAPSHOT_STORE_LOCK = Any()
         private val rootLocks = ConcurrentHashMap<String, Any>()
+        private const val FIXED_OFFSET_STALL_TOLERANCE_BYTES: Long = 8L * 1024L * 1024L
+
+        /**
+         * 判断子卷停滞点折算回原分卷绝对字节偏移后，是否仍命中父卷的同一绝对字节带。
+         * 容差取 `min(8 MiB, max(1 KiB, originPartSize / 20))`，足以覆盖 256 KiB 块边界余数与
+         * 局域网 TCP 发送窗口抖动（实测 ~85 KiB – 4.75 MiB），同时避免误判真正的单卷大小上限。
+         */
+        internal fun isSameAbsoluteOriginStallOffset(
+            prevAbsOffset: Long,
+            currAbsOffset: Long,
+            originPartSize: Long,
+        ): Boolean {
+            val maxRelative = (originPartSize / 20L).coerceAtLeast(1024L)
+            val tolerance = minOf(FIXED_OFFSET_STALL_TOLERANCE_BYTES, maxRelative)
+            return kotlin.math.abs(currAbsOffset - prevAbsOffset) <= tolerance
+        }
 
         /**
          * 根据原分卷大小 [partSize] 与实测同位停滞点 [stalledAtBytes] 计算自适应子卷目标大小：

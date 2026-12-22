@@ -22,13 +22,43 @@ class CountingFileRequestBody(
     private val isCancelled: () -> Boolean = { false },
     private val onWriteStart: (() -> Unit)? = null,
     private val onWriteEnd: (() -> Unit)? = null,
+    private val clockNs: () -> Long = System::nanoTime,
     private val onProgress: (written: Long, total: Long) -> Unit,
 ) : RequestBody() {
     private val writtenCounter = AtomicLong(0L)
+    private val writeStartNsCounter = AtomicLong(0L)
+    private val lastProgressNsCounter = AtomicLong(0L)
+    private val writeEndNsCounter = AtomicLong(0L)
 
     /** 本次 attempt 实际写入 sink 的字节数。 */
     val bytesWritten: Long
         get() = writtenCounter.get()
+
+    /** 从 writeTo 开始到最近一次成功推进字节数的有效写入耗时（毫秒）。 */
+    val writeActiveMs: Long
+        get() {
+            val start = writeStartNsCounter.get()
+            val last = lastProgressNsCounter.get()
+            if (start == 0L || last <= start) return 0L
+            return (last - start) / 1_000_000L
+        }
+
+    /** writeTo 整体耗时（毫秒）；未结束时返回从开始到当前的耗时。 */
+    val writeTotalMs: Long
+        get() {
+            val start = writeStartNsCounter.get()
+            if (start == 0L) return 0L
+            val end = writeEndNsCounter.get().takeIf { it > 0L } ?: clockNs()
+            return ((end - start).coerceAtLeast(0L)) / 1_000_000L
+        }
+
+    /** 距最近一次成功推进字节（或 writeTo 开始）已经停滞的耗时（毫秒）。 */
+    fun stalledForMs(nowNs: Long = clockNs()): Long {
+        val start = writeStartNsCounter.get()
+        if (start == 0L) return 0L
+        val ref = lastProgressNsCounter.get().takeIf { it > 0L } ?: start
+        return ((nowNs - ref).coerceAtLeast(0L)) / 1_000_000L
+    }
 
     override fun contentType(): MediaType? = contentType
 
@@ -39,6 +69,9 @@ class CountingFileRequestBody(
     override fun writeTo(sink: BufferedSink) {
         val total = file.length()
         writtenCounter.set(0L)
+        writeStartNsCounter.set(clockNs())
+        lastProgressNsCounter.set(0L)
+        writeEndNsCounter.set(0L)
         var written = 0L
         val buffer = ByteArray(256 * 1024)
         onWriteStart?.invoke()
@@ -58,10 +91,12 @@ class CountingFileRequestBody(
                     sink.write(buffer, 0, n)
                     written += n
                     writtenCounter.set(written)
+                    lastProgressNsCounter.set(clockNs())
                     onProgress(written, total)
                 }
             }
         } finally {
+            writeEndNsCounter.set(clockNs())
             onWriteEnd?.invoke()
         }
     }

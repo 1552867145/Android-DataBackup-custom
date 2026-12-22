@@ -279,30 +279,30 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         )
 
         if (!representationFile.isFile || representationFile.length() != record.manifestSize) {
-            throw SnapshotStoreException("Local v2 representation spool missing or size mismatch: ${representationFile.path}")
+            throw CheckpointLocalCorruptionException("Local v2 representation spool missing or size mismatch: ${representationFile.path}")
         }
         val actualRepSha = try {
             SnapshotCheckpointStore.sha256File(representationFile)
         } catch (e: IOException) {
-            throw SnapshotStoreException("Failed to hash local v2 representation spool: ${e.message}")
+            throw CheckpointLocalCorruptionException("Failed to hash local v2 representation spool: ${e.message}")
         }
         if (!actualRepSha.equals(record.manifestSha256, ignoreCase = true)) {
-            throw SnapshotStoreException("Local v2 representation spool SHA-256 mismatch: ${representationFile.path}")
+            throw CheckpointLocalCorruptionException("Local v2 representation spool SHA-256 mismatch: ${representationFile.path}")
         }
         val catalogRef = record.catalogRef
         if (catalogRef != null) {
             val catFile = catalogFile?.takeIf { it.isFile }
-                ?: throw SnapshotStoreException("Missing local v2 catalog spool")
+                ?: throw CheckpointLocalCorruptionException("Missing local v2 catalog spool")
             if (catFile.length() != catalogRef.size) {
-                throw SnapshotStoreException("Local v2 catalog spool size mismatch: ${catFile.path}")
+                throw CheckpointLocalCorruptionException("Local v2 catalog spool size mismatch: ${catFile.path}")
             }
             val actualCatSha = try {
                 SnapshotCheckpointStore.sha256File(catFile)
             } catch (e: IOException) {
-                throw SnapshotStoreException("Failed to hash local v2 catalog spool: ${e.message}")
+                throw CheckpointLocalCorruptionException("Failed to hash local v2 catalog spool: ${e.message}")
             }
             if (!actualCatSha.equals(catalogRef.sha256, ignoreCase = true)) {
-                throw SnapshotStoreException("Local v2 catalog spool SHA-256 mismatch: ${catFile.path}")
+                throw CheckpointLocalCorruptionException("Local v2 catalog spool SHA-256 mismatch: ${catFile.path}")
             }
         }
 

@@ -849,6 +849,47 @@ class WebDavCircuitBreakerAndWatchdogTest {
         assertEquals("Normal retry budget (initial + 2 retries = 3 attempts) must run", 3, putHits.get())
     }
 
+    @Test
+    fun countingFileRequestBodyTracksWriteActiveAndStalledTiming() {
+        val tmp = File(Files.createTempDirectory("counting-timing").toFile().apply { deleteOnExit() }, "part.bin").apply {
+            writeBytes(ByteArray(512 * 1024) { (it % 251).toByte() })
+            deleteOnExit()
+        }
+        val fakeClockNs = AtomicLong(1_000_000_000L) // 1s
+        lateinit var body: com.xayah.core.network.io.CountingFileRequestBody
+        body = com.xayah.core.network.io.CountingFileRequestBody(
+            file = tmp,
+            contentType = null,
+            clockNs = { fakeClockNs.get() },
+            onProgress = { _, _ -> },
+        )
+        val sink = object : ForwardingSink(Buffer()) {
+            var written = 0L
+            var chunk1Aged = false
+            override fun write(source: Buffer, byteCount: Long) {
+                super.write(source, byteCount)
+                written += byteCount
+                if (!chunk1Aged && written >= 256L * 1024L) {
+                    // Simulate 5s of active LAN write completing chunk 1
+                    chunk1Aged = true
+                    fakeClockNs.addAndGet(5_000_000_000L)
+                } else if (written > 256L * 1024L) {
+                    // Simulate 90s stall on second 256 KiB chunk before socket closed
+                    fakeClockNs.addAndGet(90_000_000_000L)
+                    throw java.net.SocketException("Socket closed")
+                }
+            }
+        }.buffer()
+
+        assertThrows(java.net.SocketException::class.java) {
+            body.writeTo(sink)
+        }
+        assertEquals(256L * 1024L, body.bytesWritten)
+        assertEquals(5_000L, body.writeActiveMs)
+        assertEquals(95_000L, body.writeTotalMs)
+        assertEquals(90_000L, body.stalledForMs())
+    }
+
     private fun readLine(input: java.io.InputStream): String {
         val buf = java.io.ByteArrayOutputStream()
         while (true) {

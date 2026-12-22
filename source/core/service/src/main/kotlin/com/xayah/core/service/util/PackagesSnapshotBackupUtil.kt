@@ -13,6 +13,7 @@ import com.xayah.core.model.util.getCompressPara
 import com.xayah.core.rootservice.parcelables.SnapshotEntryParcelable
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.CheckpointHeadMismatchException
+import com.xayah.core.util.CheckpointLocalCorruptionException
 import com.xayah.core.util.FileSnapshotChainUtil as Chain
 import com.xayah.core.util.ManifestCompression
 import com.xayah.core.util.PackageLogicalSnapshot as Logical
@@ -162,7 +163,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 if (loaded != null &&
                     loaded.record.compressionType == p.indexInfo.compressionType.name &&
                     isCheckpointHeadCompatible(loaded.record, head) &&
-                    cpStore.validateLocalArtifacts(loaded).valid
+                    cpStore.validateLocalArtifacts(loaded, verifyPartMd5 = false).valid
                 ) {
                     LogUtil.log {
                         "PackagesSnapshotBackupUtil" to "Preflight detected resumable checkpoint for " +
@@ -308,7 +309,9 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                     val headOk = isCheckpointHeadCompatible(rec, head)
                     val compOk = rec.compressionType == compression
                     val localCheck = if (headOk && compOk) {
-                        cpStore.validateLocalArtifacts(existingCheckpoint)
+                        // 先做快速结构/大小/manifest SHA-256 预检；紧随其后的 commitFromCheckpoint /
+                        // commitAdvanceFromCheckpoint 会执行唯一一次权威全量分卷 MD5 校验，避免 50+ GiB 重复算两遍
+                        cpStore.validateLocalArtifacts(existingCheckpoint, verifyPartMd5 = false)
                     } else {
                         SnapshotCheckpointStore.ValidationResult(false, "skipped (headOk=$headOk compOk=$compOk)")
                     }
@@ -407,6 +410,15 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             checkpointPersisted = false
                             id = UUID.randomUUID().toString()
                             // 远端 head 已变，作废断点并回落到下面的全新扫描打包
+                        } catch (corrupt: CheckpointLocalCorruptionException) {
+                            LogUtil.log {
+                                "PackagesSnapshotBackupUtil" to "R2 discarding corrupted local checkpoint after MD5/SHA-256 check: " +
+                                    "package=${p.packageName} user=${p.userId} type=${type.type}: ${corrupt.message}"
+                            }
+                            deleteSlotStrict(cpStore, slotKey)
+                            checkpointPersisted = false
+                            id = UUID.randomUUID().toString()
+                            // 本地断点分卷或 manifest 校验失败，作废断点并回落到全新扫描打包
                         }
                     } else {
                         LogUtil.log {

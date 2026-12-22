@@ -145,6 +145,7 @@ class WebDAVClientImpl internal constructor(
     companion object {
         private const val MAX_TEXT_BYTES = 4L * 1024L * 1024L
         private const val MAX_XML_BYTES = 16L * 1024L * 1024L
+        private const val LARGE_PART_TIMING_LOG_THRESHOLD_BYTES = 32L * 1024L * 1024L
         private val DEFAULT_SIZE_CHECK_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
         private val DEFAULT_PARTIAL_CONFIRM_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
         private const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
@@ -1356,7 +1357,17 @@ class WebDAVClientImpl internal constructor(
                 }
                 retryPolicy.recordSuccess()
                 circuitBreaker.onSuccess()
-                uploadPacer.onPartSuccess(expectedSize, (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L))
+                val totalMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+                if (expectedSize >= LARGE_PART_TIMING_LOG_THRESHOLD_BYTES) {
+                    val writeMs = requestBody.writeTotalMs
+                    val awaitResponseMs = (totalMs - writeMs).coerceAtLeast(0L)
+                    val okMsg = "PUT ok path=$remotePath size=$expectedSize writeMs=$writeMs " +
+                        "awaitResponseMs=$awaitResponseMs totalMs=$totalMs " +
+                        "rateLimitBps=${uploadPacer.currentRateLimitBytesPerSec()}"
+                    log { okMsg }
+                    options.onStatus(okMsg)
+                }
+                uploadPacer.onPartSuccess(expectedSize, totalMs)
                 return
             } catch (rawError: IOException) {
                 writeFinished.set(true)
@@ -1377,6 +1388,10 @@ class WebDAVClientImpl internal constructor(
                 val phase = if (writeCompletedNormally.get()) "awaitResponse" else "writeTo"
                 val diag = buildString {
                     append(" elapsedMs=").append(attemptElapsedMs)
+                    append(" writeActiveMs=").append(requestBody.writeActiveMs)
+                    if (!writeCompletedNormally.get() && requestBody.writeTotalMs > 0L) {
+                        append(" stalledForMs=").append(requestBody.stalledForMs())
+                    }
                     append(" phase=").append(phase)
                     append(" rateLimitBps=").append(uploadPacer.currentRateLimitBytesPerSec())
                     if (watchdog.isTripped) {

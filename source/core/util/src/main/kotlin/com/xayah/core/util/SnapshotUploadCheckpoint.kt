@@ -238,8 +238,14 @@ class SnapshotCheckpointStore(
         )
     }
 
-    /** 校验本地分卷文件、md5 sidecar、对象拼接 MD5、压缩/序列化 manifest 与 v2 catalog 的存在性、大小与哈希。 */
-    fun validateLocalArtifacts(loaded: Loaded): ValidationResult {
+    /**
+     * 校验本地分卷文件、md5 sidecar、压缩/序列化 manifest 与 v2 catalog 的存在性、大小与哈希。
+     *
+     * @param verifyPartMd5 是否在此阶段全量流式读取并核对分卷拼接 MD5（默认 true）。
+     *   当紧随其后的 `commitFromCheckpoint` / `commitAdvanceFromCheckpoint` 会强制执行一次全量 MD5 校验时，
+     *   调用方可传 `false` 先做 O(1) 结构与 manifest SHA-256 预检，避免 50+ GiB 断点被重复哈希两遍。
+     */
+    fun validateLocalArtifacts(loaded: Loaded, verifyPartMd5: Boolean = true): ValidationResult {
         val rec = loaded.record
         if (rec.expiresAt > 0L && clockMs() > rec.expiresAt) {
             return ValidationResult(false, "Checkpoint expired")
@@ -297,18 +303,20 @@ class SnapshotCheckpointStore(
                 return ValidationResult(false, "Missing v2 representation metadata")
             }
         }
-        val actualObjectMd5 = try {
-            SnapshotCommitCoordinator.combinedMd5(orderedPartFiles)
-        } catch (e: InterruptedIOException) {
-            throw e
-        } catch (e: IOException) {
-            return ValidationResult(false, "Local object MD5 mismatch: failed to read local parts (${e.message})")
-        }
-        if (!actualObjectMd5.equals(rec.`object`.md5, ignoreCase = true)) {
-            return ValidationResult(
-                false,
-                "Local object MD5 mismatch: actual=$actualObjectMd5 expected=${rec.`object`.md5}",
-            )
+        if (verifyPartMd5) {
+            val actualObjectMd5 = try {
+                SnapshotCommitCoordinator.combinedMd5(orderedPartFiles)
+            } catch (e: InterruptedIOException) {
+                throw e
+            } catch (e: IOException) {
+                return ValidationResult(false, "Local object MD5 mismatch: failed to read local parts (${e.message})")
+            }
+            if (!actualObjectMd5.equals(rec.`object`.md5, ignoreCase = true)) {
+                return ValidationResult(
+                    false,
+                    "Local object MD5 mismatch: actual=$actualObjectMd5 expected=${rec.`object`.md5}",
+                )
+            }
         }
         return ValidationResult(true)
     }
