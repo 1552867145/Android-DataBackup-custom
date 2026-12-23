@@ -6,7 +6,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.StringWriter
 import java.io.Writer
-import java.nio.file.Files
+import java.util.UUID
 
 /**
  * 单卷写入阶段连续在近似相同的字节偏移处停滞超时时抛出，
@@ -107,7 +107,10 @@ interface SnapshotRemoteStore {
         val name = normalized.substringAfterLast('/')
         val parent = normalized.substringBeforeLast('/', "")
         require(name.isNotEmpty()) { "Invalid remote path: $path" }
-        val tempDir = Files.createTempDirectory("snapshot-bytes-").toFile()
+        val tmpRoot = File(System.getProperty("java.io.tmpdir") ?: ".")
+        val tempDir = File(tmpRoot, "snapshot-bytes-${UUID.randomUUID()}").apply {
+            if (!mkdirs()) throw IOException("Failed to create temp directory: $path")
+        }
         val spool = File(tempDir, name)
         try {
             spool.outputStream().buffered(64 * 1024).use(producer)

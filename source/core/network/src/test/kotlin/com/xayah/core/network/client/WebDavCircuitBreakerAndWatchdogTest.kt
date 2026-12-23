@@ -2951,6 +2951,390 @@ class WebDavCircuitBreakerAndWatchdogTest {
         assertEquals(1, deleteHits.get())
     }
 
+    @Test
+    fun zeroByteTransientRetryPreservesPriorAttemptDelayedMaterializationEligibility() {
+        val dir = "backup/objects/obj_zero_byte_delay"
+        val payload = ByteArray(512 * 1024) { (it % 199).toByte() }
+        val putHits = AtomicInteger(0)
+        val deleteHits = AtomicInteger(0)
+        val remoteMaterialized = AtomicBoolean(false)
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            when (req.method) {
+                "PUT" -> {
+                    when (val hit = putHits.incrementAndGet()) {
+                        1 -> {
+                            // Attempt 0 completes full upload and flushes, then drops response; gateway hasn't materialized yet
+                            req.body!!.writeTo(Buffer())
+                            throw java.io.EOFException("lost response after full upload")
+                        }
+                        2 -> {
+                            // Attempt 1 fails immediately with 0 bytes written (e.g., transient 502 while gateway is busy)
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(502)
+                                .message("Bad Gateway")
+                                .body("".toResponseBody(null))
+                                .build()
+                        }
+                        3 -> {
+                            // Attempt 0 finishes materializing before Attempt 2 arrives -> gateway returns HTTP 412
+                            remoteMaterialized.set(true)
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(412)
+                                .message("Precondition Failed")
+                                .body("".toResponseBody(null))
+                                .build()
+                        }
+                        else -> error("Unexpected PUT hit $hit")
+                    }
+                }
+                "PROPFIND" -> {
+                    if (!remoteMaterialized.get()) {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(404)
+                            .message("Not Found")
+                            .body("".toResponseBody(null))
+                            .build()
+                    } else {
+                        val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${payload.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(207)
+                            .message("Multi-Status")
+                            .body(xml.toResponseBody(null))
+                            .build()
+                    }
+                }
+                "DELETE" -> {
+                    deleteHits.incrementAndGet()
+                    remoteMaterialized.set(false)
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(204)
+                        .message("No Content")
+                        .body("".toResponseBody(null))
+                        .build()
+                }
+                else -> error("Unexpected method ${req.method}")
+            }
+        }
+        val entity = CloudEntity("zb", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+        val client = WebDAVClientImpl(
+            entity = entity,
+            extra = WebDAVExtra(insecure = false),
+            retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L, 0L, 0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+            uploadPacer = UploadPacer(sleeper = {}),
+            logger = {},
+            partialConfirmDelaysMs = longArrayOf(),
+            sizeCheckDelaysMs = longArrayOf(),
+            circuitBreaker = WebDavCircuitBreaker(tripThreshold = 10, sleeper = {}),
+        )
+        client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(client) as MutableSet<String>).add(dir)
+
+        val tmp = File(Files.createTempDirectory("zb").toFile().apply { deleteOnExit() }, "part.aai").apply {
+            writeBytes(payload)
+            deleteOnExit()
+        }
+        client.uploadNewFileStrict(
+            tmp,
+            dir,
+            SnapshotRemoteStore.UploadOptions(skipInitialExistsCheck = true, ownedUnreferencedTarget = true),
+        )
+        assertEquals(3, putHits.get())
+        assertEquals("Valid complete remote file must be accepted without deletion", 0, deleteHits.get())
+    }
+
+    @Test
+    fun writeNewBytesStreamStrictRecoversLostResponseAndDelayed412ViaExactReadBack() {
+        val dir = "backup/snapshots"
+        val payload = ByteArray(128 * 1024) { (it % 233).toByte() }
+        val deleteHits = AtomicInteger(0)
+
+        // Scenario A: Attempt 0 completes write, drops response, remote has identical bytes -> accepted via read-back
+        run {
+            val putHits = AtomicInteger(0)
+            val remoteBytes = AtomicReference<ByteArray?>(null)
+            val interceptor = Interceptor { chain ->
+                val req = chain.request()
+                when (req.method) {
+                    "PUT" -> {
+                        putHits.incrementAndGet()
+                        val buf = Buffer()
+                        req.body!!.writeTo(buf)
+                        remoteBytes.set(buf.readByteArray())
+                        throw java.io.EOFException("lost response on manifest stream")
+                    }
+                    "PROPFIND" -> {
+                        val b = remoteBytes.get()
+                        if (b == null) {
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found").body("".toResponseBody(null)).build()
+                        } else {
+                            val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${b.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(207).message("Multi-Status").body(xml.toResponseBody(null)).build()
+                        }
+                    }
+                    "GET" -> {
+                        val b = remoteBytes.get()!!
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(b.toResponseBody(null)).build()
+                    }
+                    "DELETE" -> {
+                        deleteHits.incrementAndGet()
+                        error("Must never delete immutable manifest stream")
+                    }
+                    else -> error("Unexpected method ${req.method}")
+                }
+            }
+            val entity = CloudEntity("smA", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+            )
+            client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(dir)
+
+            client.writeNewBytesStreamStrict("$dir/s1.json", "application/octet-stream") { it.write(payload) }
+            assertEquals(1, putHits.get())
+            assertEquals(0, deleteHits.get())
+        }
+
+        // Scenario B: Attempt 0 drops response (probe initially 404), Attempt 1 gets delayed HTTP 412 with exact match -> accepted
+        run {
+            val putHits = AtomicInteger(0)
+            val remoteBytes = AtomicReference<ByteArray?>(null)
+            val materialized = AtomicBoolean(false)
+            val interceptor = Interceptor { chain ->
+                val req = chain.request()
+                when (req.method) {
+                    "PUT" -> {
+                        when (putHits.incrementAndGet()) {
+                            1 -> {
+                                val buf = Buffer()
+                                req.body!!.writeTo(buf)
+                                remoteBytes.set(buf.readByteArray())
+                                throw java.io.EOFException("lost response before async finalize")
+                            }
+                            2 -> {
+                                materialized.set(true)
+                                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(412).message("Precondition Failed").body("".toResponseBody(null)).build()
+                            }
+                            else -> error("Unexpected PUT")
+                        }
+                    }
+                    "PROPFIND" -> {
+                        val b = if (materialized.get()) remoteBytes.get() else null
+                        if (b == null) {
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found").body("".toResponseBody(null)).build()
+                        } else {
+                            val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${b.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(207).message("Multi-Status").body(xml.toResponseBody(null)).build()
+                        }
+                    }
+                    "GET" -> {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(remoteBytes.get()!!.toResponseBody(null)).build()
+                    }
+                    "DELETE" -> error("Must never delete immutable manifest stream")
+                    else -> error("Unexpected method ${req.method}")
+                }
+            }
+            val entity = CloudEntity("smB", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L, 0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+            )
+            client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(dir)
+
+            client.writeNewBytesStreamStrict("$dir/s2.json", "application/octet-stream") { it.write(payload) }
+            assertEquals(2, putHits.get())
+        }
+
+        // Scenario C: Remote bytes differ on lost response -> must throw without deleting
+        run {
+            val remoteBytes = AtomicReference<ByteArray?>(null)
+            val interceptor = Interceptor { chain ->
+                val req = chain.request()
+                when (req.method) {
+                    "PUT" -> {
+                        val buf = Buffer()
+                        req.body!!.writeTo(buf)
+                        val corrupted = buf.readByteArray()
+                        corrupted[corrupted.lastIndex] = (corrupted.last().toInt() xor 0xFF).toByte()
+                        remoteBytes.set(corrupted)
+                        throw java.io.EOFException("lost response with mismatching remote bytes")
+                    }
+                    "PROPFIND" -> {
+                        val b = remoteBytes.get()
+                        if (b == null) {
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found").body("".toResponseBody(null)).build()
+                        } else {
+                            val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${b.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(207).message("Multi-Status").body(xml.toResponseBody(null)).build()
+                        }
+                    }
+                    "GET" -> {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(remoteBytes.get()!!.toResponseBody(null)).build()
+                    }
+                    "DELETE" -> error("Must never delete immutable manifest stream")
+                    else -> error("Unexpected method ${req.method}")
+                }
+            }
+            val entity = CloudEntity("smC", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+            )
+            client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(dir)
+
+            assertThrows(java.io.EOFException::class.java) {
+                client.writeNewBytesStreamStrict("$dir/s3.json", "application/octet-stream") { it.write(payload) }
+            }
+        }
+    }
+
+    @Test
+    fun putNewBytesRecoversOnFinalAttemptLostResponseAndDelayed412() {
+        val dir = "backup/meta"
+        val text = """{"schemaVersion":2,"snapshots":{"user":"s1"}}"""
+
+        // Final-attempt lost response (0 retries configured -> !decision.shouldRetry on attempt 0)
+        run {
+            val remoteBytes = AtomicReference<ByteArray?>(null)
+            val interceptor = Interceptor { chain ->
+                val req = chain.request()
+                when (req.method) {
+                    "PUT" -> {
+                        val buf = Buffer()
+                        req.body!!.writeTo(buf)
+                        remoteBytes.set(buf.readByteArray())
+                        throw java.io.EOFException("final attempt lost response")
+                    }
+                    "PROPFIND" -> {
+                        val b = remoteBytes.get()
+                        if (b == null) {
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found").body("".toResponseBody(null)).build()
+                        } else {
+                            val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${b.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(207).message("Multi-Status").body(xml.toResponseBody(null)).build()
+                        }
+                    }
+                    "GET" -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(remoteBytes.get()!!.toResponseBody(null)).build()
+                    else -> error("Unexpected method ${req.method}")
+                }
+            }
+            val entity = CloudEntity("pnb1", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(), jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+            )
+            client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(dir)
+
+            client.writeNewTextStrict("$dir/final.json", text)
+        }
+
+        // Delayed HTTP 412 after prior lost response
+        run {
+            val putHits = AtomicInteger(0)
+            val remoteBytes = AtomicReference<ByteArray?>(null)
+            val materialized = AtomicBoolean(false)
+            val interceptor = Interceptor { chain ->
+                val req = chain.request()
+                when (req.method) {
+                    "PUT" -> {
+                        when (putHits.incrementAndGet()) {
+                            1 -> {
+                                val buf = Buffer()
+                                req.body!!.writeTo(buf)
+                                remoteBytes.set(buf.readByteArray())
+                                throw java.io.EOFException("lost response")
+                            }
+                            2 -> {
+                                materialized.set(true)
+                                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(412).message("Precondition Failed").body("".toResponseBody(null)).build()
+                            }
+                            else -> error("Unexpected PUT")
+                        }
+                    }
+                    "PROPFIND" -> {
+                        val b = if (materialized.get()) remoteBytes.get() else null
+                        if (b == null) {
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found").body("".toResponseBody(null)).build()
+                        } else {
+                            val xml = """<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>${req.url.encodedPath}</d:href><d:propstat><d:prop><d:getcontentlength>${b.size}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+                            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(207).message("Multi-Status").body(xml.toResponseBody(null)).build()
+                        }
+                    }
+                    "GET" -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(remoteBytes.get()!!.toResponseBody(null)).build()
+                    else -> error("Unexpected method ${req.method}")
+                }
+            }
+            val entity = CloudEntity("pnb2", CloudType.WEBDAV, "http://127.0.0.1:5244/dav", "u", "p", "backup", "{}", true)
+            val client = WebDAVClientImpl(
+                entity = entity,
+                extra = WebDAVExtra(insecure = false),
+                retryPolicy = WebDavRetryPolicy(transientDelaysMs = longArrayOf(0L, 0L), jitterUnitRandom = { 0.0 }, sleeper = {}),
+                uploadPacer = UploadPacer(sleeper = {}),
+                logger = {},
+                partialConfirmDelaysMs = longArrayOf(),
+                sizeCheckDelaysMs = longArrayOf(),
+            )
+            client.connectForTest(OkHttpClient.Builder().addInterceptor(interceptor).build())
+            val field = WebDAVClientImpl::class.java.getDeclaredField("knownExistingDirs")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (field.get(client) as MutableSet<String>).add(dir)
+
+            client.writeNewTextStrict("$dir/delayed412.json", text)
+            assertEquals(2, putHits.get())
+        }
+    }
+
     private fun readLine(input: java.io.InputStream): String {
         val buf = java.io.ByteArrayOutputStream()
         while (true) {

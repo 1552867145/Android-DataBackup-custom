@@ -586,12 +586,20 @@ class SnapshotCommitCoordinator(
         }
         val currentHeadId = currentHead?.snapshots?.get(record.dataType)
         val currentRepId = currentHead?.representations?.get(record.dataType)
-        if (currentHeadId != record.expectedHeadId || currentRepId != null) {
+        if (currentHeadId != record.expectedHeadId || currentRepId != record.expectedRepresentationId) {
             throw CheckpointHeadMismatchException(
-                "Remote head changed since checkpoint created: expected=$currentHeadId!=${record.expectedHeadId} rep=$currentRepId"
+                "Remote head changed since checkpoint created: expected=${record.expectedHeadId}/${record.expectedRepresentationId} actual=$currentHeadId/$currentRepId"
             )
         }
-        if (record.expectedHeadId != null && !store.existsStrict(manifestPath(record.expectedHeadId))) {
+        if (record.expectedRepresentationId != null) {
+            val expectedRepPath = PackageLogicalSnapshotStore(store, baseDir)
+                .representationPath(record.expectedRepresentationId)
+            if (!store.existsStrict(expectedRepPath)) {
+                throw CheckpointHeadMismatchException(
+                    "Expected parent representation missing on remote: ${record.expectedRepresentationId}"
+                )
+            }
+        } else if (record.expectedHeadId != null && !store.existsStrict(manifestPath(record.expectedHeadId))) {
             throw CheckpointHeadMismatchException("Expected parent manifest missing on remote: ${record.expectedHeadId}")
         }
         val actualManifestSha = try {
@@ -639,9 +647,16 @@ class SnapshotCommitCoordinator(
                 ?: throw SnapshotStoreException("Existing resumed snapshot manifest unreadable: $manifestRemotePath")
             val remoteObj = (listOf(remoteManifest.base) + remoteManifest.deltaSteps.mapNotNull { it.`object` })
                 .firstOrNull { it.objectId == effectiveObj.objectId }
+            val isBaseObject = remoteManifest.base.objectId == effectiveObj.objectId &&
+                remoteManifest.deltaSteps.isEmpty()
+            val parentMatches = if (isBaseObject) {
+                remoteManifest.parentSnapshotId == null
+            } else {
+                remoteManifest.parentSnapshotId == record.expectedHeadId
+            }
             if (remoteManifest.snapshotId != record.snapshotId ||
                 remoteManifest.dataType != record.dataType ||
-                remoteManifest.parentSnapshotId != record.expectedHeadId ||
+                !parentMatches ||
                 remoteManifest.compressionType != record.compressionType ||
                 remoteObj != effectiveObj
             ) {
@@ -662,7 +677,8 @@ class SnapshotCommitCoordinator(
             snapshotId = record.snapshotId,
             expectedHeadId = record.expectedHeadId,
             publishHead = publishHead,
-            requireNullRepresentation = true,
+            checkExpectedRepresentation = true,
+            expectedRepresentationId = record.expectedRepresentationId,
             onProgress = onProgress,
         )
     }
@@ -672,7 +688,8 @@ class SnapshotCommitCoordinator(
         snapshotId: String,
         expectedHeadId: String?,
         publishHead: Boolean,
-        requireNullRepresentation: Boolean = false,
+        checkExpectedRepresentation: Boolean = false,
+        expectedRepresentationId: String? = null,
         onProgress: (String) -> Unit,
     ): FileSnapshotChainUtil.SnapshotHead = synchronized(lockFor(baseDir)) {
         val oldHead = readHead()
@@ -683,7 +700,7 @@ class SnapshotCommitCoordinator(
             return@synchronized oldHead
         }
         if (oldHead?.snapshots?.get(dataType) != expectedHeadId ||
-            (requireNullRepresentation && oldHead?.representations?.get(dataType) != null)
+            (checkExpectedRepresentation && oldHead?.representations?.get(dataType) != expectedRepresentationId)
         ) {
             throw CheckpointHeadMismatchException("Snapshot head changed during backup")
         }
@@ -1035,6 +1052,7 @@ class SnapshotCommitCoordinator(
                 val absOriginOffset = originOffset + stall.stalledAtBytes
                 val prevAbsOriginOffset = originStallAbsOffsets[origin]
                 if (depth > 0 && prevAbsOriginOffset != null &&
+                    (originOffset > 0L || !canAdaptiveResplit) &&
                     isSameAbsoluteOriginStallOffset(prevAbsOriginOffset, absOriginOffset, originSize)
                 ) {
                     val delta = kotlin.math.abs(absOriginOffset - prevAbsOriginOffset)

@@ -306,10 +306,15 @@ class SnapshotCheckpointStore(
             return false
         }
         if (record.mode == MODE_V2) {
-            if (record.representationId.isNullOrBlank() ||
+            val repId = record.representationId
+            if (repId.isNullOrBlank() ||
                 record.manifestChecksumText.isNullOrBlank() ||
                 record.expectedHeadId.isNullOrBlank() ||
-                record.expectedRepresentationId.isNullOrBlank()
+                record.expectedRepresentationId.isNullOrBlank() ||
+                record.manifestChecksumText != PackageLogicalSnapshotStore.checksumText(
+                    record.manifestSha256.lowercase(Locale.US),
+                    repId,
+                )
             ) {
                 return false
             }
@@ -415,12 +420,20 @@ class SnapshotCheckpointStore(
                     return ValidationResult(false, "v2 catalog spool SHA-256 mismatch")
                 }
             }
-            if (rec.representationId.isNullOrBlank() ||
+            val repId = rec.representationId
+            if (repId.isNullOrBlank() ||
                 rec.manifestChecksumText.isNullOrBlank() ||
                 rec.expectedHeadId.isNullOrBlank() ||
                 rec.expectedRepresentationId.isNullOrBlank()
             ) {
                 return ValidationResult(false, "Missing v2 representation metadata")
+            }
+            if (rec.manifestChecksumText != PackageLogicalSnapshotStore.checksumText(
+                    actualManifestHash.lowercase(Locale.US),
+                    repId,
+                )
+            ) {
+                return ValidationResult(false, "v2 representation checksumText mismatch")
             }
         }
         if (verifyPartMd5) {

@@ -472,6 +472,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                         pkg.update(dataType = DataType.PACKAGE_DATA, state = OperationState.ERROR)
                         pkg.update(dataType = DataType.PACKAGE_OBB, state = OperationState.ERROR)
                         pkg.update(dataType = DataType.PACKAGE_MEDIA, state = OperationState.ERROR)
+                        mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
                     }
                     metrics?.invoke()?.let { summary ->
                         log { summary }

@@ -292,6 +292,9 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         if (!actualRepSha.equals(record.manifestSha256, ignoreCase = true)) {
             throw CheckpointLocalCorruptionException("Local v2 representation spool SHA-256 mismatch: ${representationFile.path}")
         }
+        if (checksumText != checksumText(actualRepSha, repId)) {
+            throw CheckpointLocalCorruptionException("Local v2 representation checksumText mismatch: $repId")
+        }
         val catalogRef = record.catalogRef
         if (catalogRef != null) {
             val catFile = catalogFile?.takeIf { it.isFile }
@@ -361,7 +364,7 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         val effectiveChecksumText = if (effectiveObj != obj) {
             checksumText(SnapshotCheckpointStore.sha256File(activeRepresentationFile), repId)
         } else {
-            checksumText
+            checksumText(actualRepSha, repId)
         }
         val cksumPath = checksumPath(repId)
         if (store.existsStrict(cksumPath)) {
@@ -373,6 +376,14 @@ class PackageLogicalSnapshotStore(private val store: SnapshotRemoteStore, privat
         }
         val verifiedManifest = readRepresentation(repId)
             ?: throw SnapshotStoreException("Resumed v2 representation read-back failed: $repPath")
+        if (verifiedManifest.representationId != repId ||
+            verifiedManifest.snapshotId != record.snapshotId ||
+            verifiedManifest.dataType != record.dataType ||
+            verifiedManifest.compressionType != record.compressionType ||
+            effectiveObj !in verifiedManifest.objects
+        ) {
+            throw SnapshotStoreException("Resumed v2 representation metadata mismatch: $repPath")
+        }
         verifyBackupMetadata(verifiedManifest)
         onProgress("Resume v2: verified representation $repId")
 

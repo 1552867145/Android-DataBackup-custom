@@ -419,30 +419,25 @@ class WebDAVClientImpl internal constructor(
 
     private fun clearEmptyDirectoriesRecursivelyInternal(src: String): Boolean {
         var isEmpty = true
-        withClient { client ->
-            val resources: List<DavResource> = client.list(src)
-
-            for (res in resources) {
-                if (!res.isDirectory) {
-                    isEmpty = false
-                } else {
-                    if (clearEmptyDirectoriesRecursivelyInternal(res.path).not()) {
-                        isEmpty = false
-                    }
-                }
+        val children = listFiles(src)
+        if (children.files.isNotEmpty()) {
+            isEmpty = false
+        }
+        for (dir in children.directories) {
+            val childPath = if (src.isEmpty()) dir.name else "$src/${dir.name}"
+            if (!clearEmptyDirectoriesRecursivelyInternal(childPath)) {
+                isEmpty = false
             }
-
-            if (isEmpty) {
-                client.delete(src)
-            }
-
+        }
+        if (isEmpty) {
+            removeDirectory(src)
         }
         return isEmpty
     }
 
 
     override fun clearEmptyDirectoriesRecursively(src: String) {
-        clearEmptyDirectoriesRecursivelyInternal(getPath(src))
+        clearEmptyDirectoriesRecursivelyInternal(src.trimEnd('/'))
     }
 
     override fun deleteRecursively(src: String) = removeDirectory(src)
@@ -507,7 +502,7 @@ class WebDAVClientImpl internal constructor(
                 size += client.list(getPath("${src}/${i.name}"))[0].contentLength
             }
             for (i in files.directories) {
-                size("${src}/${i.name}")
+                size += sizeRecursively("${src}/${i.name}")
             }
         }
         return size
@@ -1009,12 +1004,111 @@ class WebDAVClientImpl internal constructor(
             }
         }
 
+    private fun tryAcceptImmutableBytesAfterAmbiguousPut(
+        normalized: String,
+        expectedBytes: ByteArray,
+        reason: String,
+        originalError: IOException,
+    ): Boolean {
+        val remoteSize = try {
+            remoteSizeStrict(normalized, resetEscalationOnSuccess = false)
+        } catch (probeErr: java.nio.channels.ClosedByInterruptException) {
+            Thread.currentThread().interrupt()
+            throw probeErr
+        } catch (probeErr: IOException) {
+            if (Thread.currentThread().isInterrupted) throw probeErr
+            originalError.addSuppressed(probeErr)
+            return false
+        }
+        if (remoteSize != expectedBytes.size.toLong()) return false
+        val existing = try {
+            readRemoteBytesExact(normalized, maxOf(MAX_TEXT_BYTES, expectedBytes.size.toLong() + 1024L))
+        } catch (readErr: java.nio.channels.ClosedByInterruptException) {
+            Thread.currentThread().interrupt()
+            throw readErr
+        } catch (readErr: IOException) {
+            if (Thread.currentThread().isInterrupted) throw readErr
+            originalError.addSuppressed(readErr)
+            return false
+        }
+        if (existing != null && existing.contentEquals(expectedBytes)) {
+            log { "PUT text accepted after $reason (exact read-back match): $normalized" }
+            retryPolicy.recordSuccess()
+            return true
+        }
+        return false
+    }
+
+    private fun remoteMatchesFileExact(normalized: String, localFile: File): Boolean {
+        val remoteStream = openInputStreamStrict(normalized) ?: return false
+        return remoteStream.use { remote ->
+            localFile.inputStream().use { local ->
+                val localBuf = ByteArray(64 * 1024)
+                val remoteBuf = ByteArray(64 * 1024)
+                while (true) {
+                    val localRead = local.read(localBuf)
+                    if (localRead < 0) {
+                        return@use remote.read() < 0
+                    }
+                    var offset = 0
+                    while (offset < localRead) {
+                        val n = remote.read(remoteBuf, offset, localRead - offset)
+                        if (n < 0) return@use false
+                        offset += n
+                    }
+                    for (i in 0 until localRead) {
+                        if (localBuf[i] != remoteBuf[i]) return@use false
+                    }
+                }
+                @Suppress("UNREACHABLE_CODE")
+                false
+            }
+        }
+    }
+
+    private fun tryAcceptImmutableStreamAfterAmbiguousPut(
+        normalized: String,
+        spool: File,
+        expectedSize: Long,
+        reason: String,
+        originalError: IOException,
+    ): Boolean {
+        val remoteSize = try {
+            remoteSizeStrict(normalized, resetEscalationOnSuccess = false)
+        } catch (probeErr: java.nio.channels.ClosedByInterruptException) {
+            Thread.currentThread().interrupt()
+            throw probeErr
+        } catch (probeErr: IOException) {
+            if (Thread.currentThread().isInterrupted) throw probeErr
+            originalError.addSuppressed(probeErr)
+            return false
+        }
+        if (remoteSize != expectedSize) return false
+        val matched = try {
+            remoteMatchesFileExact(normalized, spool)
+        } catch (readErr: java.nio.channels.ClosedByInterruptException) {
+            Thread.currentThread().interrupt()
+            throw readErr
+        } catch (readErr: IOException) {
+            if (Thread.currentThread().isInterrupted) throw readErr
+            originalError.addSuppressed(readErr)
+            return false
+        }
+        if (matched) {
+            log { "PUT stream accepted after $reason (exact read-back match): $normalized" }
+            retryPolicy.recordSuccess()
+            return true
+        }
+        return false
+    }
+
     private fun putNewBytes(path: String, bytes: ByteArray, contentType: String) {
         val normalized = normalizedRemotePath(path)
         val parentDir = parentRemotePath(normalized)
         if (existsStrict(normalized)) throw IOException("Remote file already exists: $normalized")
         var attempt = 0
         var repairedMissingParent = false
+        var priorAttemptLostResponse = false
         while (true) {
             val startedAtMs = System.currentTimeMillis()
             val request = davRequest(
@@ -1044,14 +1138,29 @@ class WebDAVClientImpl internal constructor(
                         continue
                     }
                 }
+                if (e is WebDavHttpException && e.statusCode == 412 && attempt > 0 && priorAttemptLostResponse) {
+                    if (tryAcceptImmutableBytesAfterAmbiguousPut(normalized, bytes, "delayed HTTP 412", e)) {
+                        return
+                    }
+                }
                 val decision = retryPolicy.evaluateRetry(e, attempt)
                 if (!decision.shouldRetry) {
+                    if (e !is WebDavHttpException ||
+                        (decision.category != WebDavRetryPolicy.RetryCategory.NON_RETRYABLE && attempt > 0 && priorAttemptLostResponse)
+                    ) {
+                        if (tryAcceptImmutableBytesAfterAmbiguousPut(normalized, bytes, "final-attempt lost response", e)) {
+                            return
+                        }
+                    }
                     log {
                         "PUT text failed permanently path=$normalized attempt=$attempt " +
                             "category=${decision.category} code=${decision.statusCode} elapsedMs=$elapsedMs " +
                             formatErrorSummary(e)
                     }
                     throw e
+                }
+                if (e !is WebDavHttpException) {
+                    priorAttemptLostResponse = true
                 }
                 when (decision.category) {
                     WebDavRetryPolicy.RetryCategory.RATE_LIMITED ->
@@ -1074,7 +1183,9 @@ class WebDAVClientImpl internal constructor(
                 val remoteSize = remoteSizeStrict(normalized, resetEscalationOnSuccess = false)
                 if (remoteSize != null) {
                     // 不删除目标；若内容与待写字节完全一致（丢回包场景），可安全接受。
-                    if (remoteSize == bytes.size.toLong() && e !is WebDavHttpException) {
+                    if (remoteSize == bytes.size.toLong() &&
+                        (e !is WebDavHttpException || (attempt > 0 && priorAttemptLostResponse))
+                    ) {
                         val existing = readRemoteBytesExact(normalized, maxOf(MAX_TEXT_BYTES, bytes.size.toLong() + 1024L))
                         if (existing != null && existing.contentEquals(bytes)) {
                             log { "PUT text accepted after lost response (exact read-back match): $normalized" }
@@ -1196,6 +1307,7 @@ class WebDAVClientImpl internal constructor(
             if (existsStrict(normalized)) throw IOException("Remote file already exists: $normalized")
             var attempt = 0
             var repairedMissingParent = false
+            var priorAttemptCompleted = false
             while (true) {
                 val startedAtMs = System.currentTimeMillis()
                 val body = CountingFileRequestBody(
@@ -1219,6 +1331,9 @@ class WebDAVClientImpl internal constructor(
                     return
                 } catch (e: IOException) {
                     val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                    val currentCompleted = body.isWriteCompleted &&
+                        body.bytesWritten == expectedSize &&
+                        e !is WebDavHttpException
                     if (e is WebDavHttpException && (e.statusCode == 404 || e.statusCode == 409) &&
                         !repairedMissingParent && parentDir.isNotEmpty()
                     ) {
@@ -1230,14 +1345,41 @@ class WebDAVClientImpl internal constructor(
                             continue
                         }
                     }
+                    if (e is WebDavHttpException && e.statusCode == 412 && attempt > 0 && priorAttemptCompleted) {
+                        if (tryAcceptImmutableStreamAfterAmbiguousPut(normalized, spool, expectedSize, "delayed HTTP 412", e)) {
+                            return
+                        }
+                    }
                     val decision = retryPolicy.evaluateRetry(e, attempt)
                     if (!decision.shouldRetry) {
+                        if (currentCompleted ||
+                            (decision.category != WebDavRetryPolicy.RetryCategory.NON_RETRYABLE &&
+                                attempt > 0 && priorAttemptCompleted && body.bytesWritten == 0L)
+                        ) {
+                            if (tryAcceptImmutableStreamAfterAmbiguousPut(
+                                    normalized,
+                                    spool,
+                                    expectedSize,
+                                    "final-attempt lost response",
+                                    e,
+                                )
+                            ) {
+                                return
+                            }
+                        }
                         log {
                             "PUT stream failed permanently path=$normalized attempt=$attempt " +
                                 "category=${decision.category} code=${decision.statusCode} written=${body.bytesWritten}/$expectedSize " +
                                 "elapsedMs=$elapsedMs ${formatErrorSummary(e)}"
                         }
                         throw e
+                    }
+                    val eligibleForReadBack = currentCompleted ||
+                        (attempt > 0 && priorAttemptCompleted && body.bytesWritten == 0L)
+                    if (currentCompleted) {
+                        priorAttemptCompleted = true
+                    } else if (body.bytesWritten > 0L) {
+                        priorAttemptCompleted = false
                     }
                     when (decision.category) {
                         WebDavRetryPolicy.RetryCategory.RATE_LIMITED ->
@@ -1260,7 +1402,25 @@ class WebDAVClientImpl internal constructor(
                     retryPolicy.sleep(decision.delayMs)
                     val remoteSize = remoteSizeStrict(normalized, resetEscalationOnSuccess = false)
                     if (remoteSize != null) {
-                        // Never delete immutable manifest/stream files on ambiguous result.
+                        // Never delete immutable manifest/stream files on ambiguous result;
+                        // accept only when full write completed and streaming read-back matches byte-for-byte.
+                        if (remoteSize == expectedSize && eligibleForReadBack) {
+                            val matched = try {
+                                remoteMatchesFileExact(normalized, spool)
+                            } catch (readErr: java.nio.channels.ClosedByInterruptException) {
+                                Thread.currentThread().interrupt()
+                                throw readErr
+                            } catch (readErr: IOException) {
+                                if (Thread.currentThread().isInterrupted) throw readErr
+                                e.addSuppressed(readErr)
+                                false
+                            }
+                            if (matched) {
+                                log { "PUT stream accepted after lost response (exact read-back match): $normalized" }
+                                retryPolicy.recordSuccess()
+                                return
+                            }
+                        }
                         throw e
                     }
                     attempt++
@@ -1882,12 +2042,14 @@ class WebDAVClientImpl internal constructor(
                                 " nextRateLimitBps=${uploadPacer.currentRateLimitBytesPerSec()}$diag"
                             log { msg }
                             options.onStatus(msg)
-                            priorAttemptEligibleForLostResponse =
+                            val currentEligible =
                                 writeCompletedNormally.get() && written >= expectedSize && e !is WebDavHttpException
-                            priorAttemptElapsedMs = if (priorAttemptEligibleForLostResponse) {
-                                attemptElapsedMs.coerceAtLeast(1L)
-                            } else {
-                                0L
+                            if (currentEligible) {
+                                priorAttemptEligibleForLostResponse = true
+                                priorAttemptElapsedMs = attemptElapsedMs.coerceAtLeast(1L)
+                            } else if (written > 0L) {
+                                priorAttemptEligibleForLostResponse = false
+                                priorAttemptElapsedMs = 0L
                             }
                             if (!circuitTripped) retryPolicy.sleep(decision.delayMs)
                             attempt++

@@ -130,11 +130,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
     ): Boolean {
         val actualHeadId = head?.snapshots?.get(record.dataType)
         val actualRepId = head?.representations?.get(record.dataType)
-        return if (record.mode == SnapshotCheckpointStore.MODE_V2) {
-            actualHeadId == record.expectedHeadId && actualRepId == record.expectedRepresentationId
-        } else {
-            actualHeadId == record.expectedHeadId && actualRepId == null
-        }
+        return actualHeadId == record.expectedHeadId && actualRepId == record.expectedRepresentationId
     }
 
     // Only used by the preserve guard. A failed scan must not rotate the last good version.
@@ -296,12 +292,12 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                 val rootDir = Chain.packagesRoot(remote, p.packageName, p.userId)
                 val coordinator = SnapshotCommitCoordinator(store, rootDir)
                 val logicalStore = PackageLogicalSnapshotStore(store, rootDir)
-                val cached = preflight.remove(PreflightKey(p.packageName, p.userId, type))
+                var cached = preflight.remove(PreflightKey(p.packageName, p.userId, type))
                 cached?.entries?.let { ownedScans.add(it) }
                 stage = "read-head"
-                val head = coordinator.readHead()
-                val headId = head?.snapshots?.get(type.type)
-                val representationId = head?.representations?.get(type.type)
+                var head = coordinator.readHead()
+                var headId = head?.snapshots?.get(type.type)
+                var representationId = head?.representations?.get(type.type)
                 val compression = p.indexInfo.compressionType.name
 
                 // -----------------------------------------------------------------
@@ -422,8 +418,16 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             }
                             deleteSlotStrict(cpStore, slotKey)
                             checkpointPersisted = false
+                            if (deferHeadPublish) {
+                                throw headChanged
+                            }
                             id = UUID.randomUUID().toString()
-                            // 远端 head 已变，作废断点并回落到下面的全新扫描打包
+                            cached = null
+                            stage = "read-head"
+                            head = coordinator.readHead()
+                            headId = head?.snapshots?.get(type.type)
+                            representationId = head?.representations?.get(type.type)
+                            // 远端 head 已变，作废断点并基于最新 head 回落到下面的全新扫描打包
                         } catch (corrupt: CheckpointLocalCorruptionException) {
                             LogUtil.log {
                                 "PackagesSnapshotBackupUtil" to "R2 discarding corrupted local checkpoint after MD5/SHA-256 check: " +
@@ -727,6 +731,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             expiresAt = cpStore.defaultExpiresAt(now),
                             snapshotId = id,
                             expectedHeadId = headId,
+                            expectedRepresentationId = representationId,
                             compressionType = compression,
                             sourceDataBytes = bytes,
                             displayBytes = displayBytes,
