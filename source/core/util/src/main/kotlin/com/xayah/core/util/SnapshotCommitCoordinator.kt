@@ -900,13 +900,22 @@ class SnapshotCommitCoordinator(
                 throw SnapshotStoreException("Unexpected directory inside resumed object $dir; refusing to delete")
             }
             val allowedNames = expectedNames + sidecarName
-            val unknownExtra = existingEntries.map { it.name }.toSet() - allowedNames
+            val supersededParents = supersededResplitParentNames(obj.archiveName, expectedNames)
+            val unknownExtra = existingEntries.map { it.name }.toSet() - allowedNames - supersededParents
             if (unknownExtra.isNotEmpty()) {
                 throw SnapshotStoreException(
                     "Unknown extra files inside resumed object $dir: ${unknownExtra.sorted()}; refusing to delete or overwrite"
                 )
             }
-            remoteByName = existingEntries.associateBy { it.name }
+            existingEntries.forEach { entry ->
+                if (entry.name in supersededParents) {
+                    onProgress(
+                        "Resume: cleaning superseded resplit parent remote part ${entry.name} (remoteSize=${entry.size})"
+                    )
+                    deleteOwnedAndConfirmAbsent("$dir/${entry.name}", "superseded resplit parent remote part")
+                }
+            }
+            remoteByName = existingEntries.filterNot { it.name in supersededParents }.associateBy { it.name }
         } else {
             store.mkdirsStrict(dir)
             remoteByName = emptyMap()
@@ -1163,6 +1172,9 @@ class SnapshotCommitCoordinator(
                     "Adaptive re-split complete for ${part.name}: " +
                         "${applied.subParts.size} sub-parts (${applied.subParts.joinToString(",") { "${it.name}:${it.size}" }})"
                 )
+                if (store.existsStrict(partRemotePath)) {
+                    deleteOwnedAndConfirmAbsent(partRemotePath, "delayed stalled remote part after adaptive re-split")
+                }
             }
         }
 
@@ -1209,6 +1221,30 @@ class SnapshotCommitCoordinator(
             val partOriginOffsets: Map<String, Long>,
             val originPartSizes: Map<String, Long>,
         )
+
+        /**
+         * 从当前预期子卷集合反推已被自适应重切取代的祖先父卷名（仅包含不在 [expectedPartNames] 中的严格祖先）。
+         * 用于在已持有独占归属证明的 R2 续传恢复期间，定向清理异步延迟落盘的旧父卷残余，避免误判为 unknownExtra 锁死续传。
+         */
+        internal fun supersededResplitParentNames(
+            archiveName: String,
+            expectedPartNames: Set<String>,
+        ): Set<String> {
+            val parents = linkedSetOf<String>()
+            val singlePartSplitStem = "${archiveName}${FileSnapshotChainUtil.PART_INFIX.trimEnd('.')}"
+            expectedPartNames.forEach { name ->
+                var current = name
+                while (ADAPTIVE_SUBPART_SUFFIX_REGEX.containsMatchIn(current)) {
+                    val stripped = current.substring(0, current.length - 4)
+                    val parentName = if (stripped == singlePartSplitStem) archiveName else stripped
+                    if (parentName.isNotEmpty() && parentName !in expectedPartNames) {
+                        parents.add(parentName)
+                    }
+                    current = stripped
+                }
+            }
+            return parents
+        }
 
         /**
          * 从当前分卷列表与命名后缀（`.s00` / `.s01.s01` / `.part.s00`）无损还原每个分卷的

@@ -494,6 +494,16 @@ class SnapshotCheckpointStore(
         save(slotKey, updated)
     }
 
+    fun refreshExpiry(slotKey: String) {
+        val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
+        val now = clockMs()
+        val updated = loaded.record.copy(
+            updatedAt = now,
+            expiresAt = refreshedExpiresAt(loaded.record.expiresAt, now),
+        )
+        save(slotKey, updated)
+    }
+
     fun recordFailure(slotKey: String, errorMessage: String?) {
         val loaded = loadBySlotKeyInternal(slotKey, allowExpired = true) ?: return
         val updated = loaded.record.copy(

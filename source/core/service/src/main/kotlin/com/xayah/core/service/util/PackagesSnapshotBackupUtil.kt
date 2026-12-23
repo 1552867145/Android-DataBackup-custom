@@ -267,12 +267,15 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
         deferHeadPublish: Boolean = false,
         cloudName: String = "",
         onCheckpointStaged: (slotKey: String) -> Unit = {},
+        protectedSlotKeys: Set<String> = emptySet(),
     ): PendingHeadUpdate? = withContext(Dispatchers.IO) {
         with(backup) {
             val cpStore = checkpointStore()
             runCatching {
                 cpStore.findExpiredSlotKeys().forEach { expiredSlotKey ->
-                    deleteSlotStrict(cpStore, expiredSlotKey)
+                    if (expiredSlotKey !in protectedSlotKeys) {
+                        deleteSlotStrict(cpStore, expiredSlotKey)
+                    }
                 }
             }
             val slotKey = cpStore.slotKey(cloudName, remote, p.packageName, p.userId, type.type)
@@ -395,6 +398,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             p.setDataBytes(type, rec.sourceDataBytes)
                             p.setDisplayBytes(type, rec.displayBytes)
                             if (deferHeadPublish) {
+                                runCatching { cpStore.refreshExpiry(slotKey) }
                                 onCheckpointStaged(slotKey)
                             } else {
                                 deleteSlotStrict(cpStore, slotKey)

@@ -3915,4 +3915,271 @@ class SnapshotCheckpointResumeTest {
         }
         assertTrue(payload.contentEquals(uploaded["/remote/snapshots/s1.json"]!!))
     }
+
+    @Test
+    fun adaptiveResplitCleansDelayedMaterializedParentPartDuringSplitAndOnNextResume() {
+        // 1. Unit check for supersededResplitParentNames helper (multi-part & single-file chains)
+        assertEquals(
+            setOf("user.tar.zst.part.aai.s01", "user.tar.zst.part.aai"),
+            SnapshotCommitCoordinator.supersededResplitParentNames(
+                archiveName = "user.tar.zst",
+                expectedPartNames = setOf(
+                    "user.tar.zst.part.aai.s00",
+                    "user.tar.zst.part.aai.s01.s00",
+                    "user.tar.zst.part.aai.s01.s01",
+                    "user.tar.zst.part.aai.s01.s02",
+                    "user.tar.zst.part.aai.s02",
+                ),
+            ),
+        )
+        assertEquals(
+            setOf("user.tar.zst.part.s00", "user.tar.zst"),
+            SnapshotCommitCoordinator.supersededResplitParentNames(
+                archiveName = "user.tar.zst",
+                expectedPartNames = setOf("user.tar.zst.part.s00.s00", "user.tar.zst.part.s00.s01", "user.tar.zst.part.s01"),
+            ),
+        )
+
+        // 2. Same-run scenario: parent part materializes asynchronously DURING activeResplitHandler -> cleaned after resplit so verifyLayout passes
+        run {
+            val cpRoot = Files.createTempDirectory("cp-delayed-parent-samerun").toFile().apply { deleteOnExit() }
+            val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+            val slotKey = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+            val staging = cpStore.prepareFreshSlot(slotKey)
+            val bytes = ByteArray(16 * 1024) { (it % 251).toByte() }
+            val partFile = File(staging, "user.tar.zst.part.aai").apply { writeBytes(bytes) }
+            val obj = Chain.SnapshotObject(
+                objectId = "s1_base",
+                archiveName = "user.tar.zst",
+                md5 = md5(bytes),
+                totalSize = bytes.size.toLong(),
+                parts = listOf(Chain.ObjectPart(partFile.name, partFile.length())),
+            )
+            val manifest = Chain.SnapshotManifest(
+                snapshotId = "s1",
+                dataType = "user",
+                createdAt = 1000L,
+                archivePrefix = "com.tencent.mm",
+                compressionType = "ZSTD",
+                entries = listOf(Chain.SnapshotEntry("a.bin", Chain.EntryType.FILE, 100, 1, 384, 1000, 1000, contentSha256 = sha256("a"))),
+                base = obj,
+                ancestorIds = emptyList(),
+            )
+            val manifestFile = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+            val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestFile) { out ->
+                ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+            }
+            cpStore.save(
+                slotKey,
+                SnapshotCheckpointStore.Record(
+                    cloudName = "dav",
+                    remotePath = "/remote",
+                    packageName = "com.tencent.mm",
+                    userId = 0,
+                    dataType = "user",
+                    mode = SnapshotCheckpointStore.MODE_V1,
+                    createdAt = 1000L,
+                    updatedAt = 1000L,
+                    expiresAt = cpStore.defaultExpiresAt(1000L),
+                    snapshotId = "s1",
+                    expectedHeadId = null,
+                    compressionType = "ZSTD",
+                    sourceDataBytes = 100L,
+                    displayBytes = obj.totalSize,
+                    `object` = obj,
+                    md5Text = "${obj.md5}  user.tar.zst\n",
+                    manifestSha256 = mSha,
+                    manifestSize = mSize,
+                ),
+            )
+            val remote = FakeRemoteStore()
+            val coordinator = SnapshotCommitCoordinator(remote, "/remote")
+            val objDir = coordinator.objectDir(obj.objectId)
+            remote.customUploadHandler = { localFile, remoteDir, _ ->
+                if (localFile.name == partFile.name) {
+                    throw UploadRepeatedStallException(
+                        remotePath = "$remoteDir/${localFile.name}",
+                        stalledAtBytes = 8 * 1024L,
+                        expectedBytes = localFile.length(),
+                        repeatCount = 2,
+                        message = "stall before async flush",
+                    )
+                }
+                false
+            }
+            val loaded = cpStore.loadBySlotKey(slotKey)!!
+            val grant = SnapshotCommitCoordinator.ResumeGrant(
+                objectId = obj.objectId,
+                uploadedParts = emptySet(),
+                onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+                onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(
+                    minSubPartBytes = 4 * 1024L,
+                    maxSubPartBytes = 8 * 1024L,
+                    alignBytes = 1024L,
+                    minMidStreamStallBytes = 1024L,
+                ),
+                onAdaptiveResplit = { oldName, target ->
+                    val res = cpStore.replacePartWithSubParts(slotKey, oldName, target, minFreeMarginBytes = 0L)
+                    // Simulate OpenList asynchronously flushing the aborted parent part DURING the local split window
+                    remote.files["$objDir/$oldName"] = bytes.copyOf(8 * 1024)
+                    SnapshotCommitCoordinator.AdaptiveResplitOutcome(
+                        updatedObject = res.updatedObject,
+                        updatedPartFiles = res.allPartFiles,
+                        subParts = res.subParts,
+                        updatedManifestFile = res.manifestFile,
+                    )
+                },
+            )
+            coordinator.commitFromCheckpoint(
+                record = loaded.record,
+                upload = SnapshotCommitCoordinator.UploadObject(obj, cpStore.partFilesMap(loaded), loaded.record.md5Text),
+                compressedManifestFile = loaded.manifestFile,
+                resumeGrant = grant,
+                publishHead = true,
+            )
+            assertFalse("Delayed parent part must be cleaned after resplit", "$objDir/${partFile.name}" in remote.files)
+            assertNotNull(coordinator.readHead())
+        }
+
+        // 3. Next-run R2 resume scenario: superseded parent remnants on remote are cleaned, while truly unknown extra files are still rejected
+        run {
+            val cpRoot = Files.createTempDirectory("cp-delayed-parent-resume").toFile().apply { deleteOnExit() }
+            val cpStore = SnapshotCheckpointStore(cpRoot, clockMs = { 5_000L })
+            val slotKey = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+            val staging = cpStore.prepareFreshSlot(slotKey)
+            val s00Bytes = ByteArray(4 * 1024) { 1 }
+            val s01s00Bytes = ByteArray(4 * 1024) { 2 }
+            val s01s01Bytes = ByteArray(4 * 1024) { 3 }
+            val s00 = File(staging, "user.tar.zst.part.aai.s00").apply { writeBytes(s00Bytes) }
+            val s01s00 = File(staging, "user.tar.zst.part.aai.s01.s00").apply { writeBytes(s01s00Bytes) }
+            val s01s01 = File(staging, "user.tar.zst.part.aai.s01.s01").apply { writeBytes(s01s01Bytes) }
+            val obj = Chain.SnapshotObject(
+                objectId = "s2_base",
+                archiveName = "user.tar.zst",
+                md5 = md5(s00Bytes + s01s00Bytes + s01s01Bytes),
+                totalSize = s00.length() + s01s00.length() + s01s01.length(),
+                parts = listOf(
+                    Chain.ObjectPart(s00.name, s00.length()),
+                    Chain.ObjectPart(s01s00.name, s01s00.length()),
+                    Chain.ObjectPart(s01s01.name, s01s01.length()),
+                ),
+            )
+            val manifest = Chain.SnapshotManifest(
+                snapshotId = "s2",
+                dataType = "user",
+                createdAt = 1000L,
+                archivePrefix = "com.tencent.mm",
+                compressionType = "ZSTD",
+                entries = listOf(Chain.SnapshotEntry("a.bin", Chain.EntryType.FILE, 100, 1, 384, 1000, 1000, contentSha256 = sha256("a"))),
+                base = obj,
+                ancestorIds = emptyList(),
+            )
+            val manifestFile = File(cpStore.slotDir(slotKey), SnapshotCheckpointStore.MANIFEST_SPOOL_NAME)
+            val (mSize, mSha) = cpStore.writeSpoolAndHash(manifestFile) { out ->
+                ManifestCompression.writeCompressedUtf8(out) { Chain.writeManifest(manifest, it) }
+            }
+            cpStore.save(
+                slotKey,
+                SnapshotCheckpointStore.Record(
+                    cloudName = "dav",
+                    remotePath = "/remote",
+                    packageName = "com.tencent.mm",
+                    userId = 0,
+                    dataType = "user",
+                    mode = SnapshotCheckpointStore.MODE_V1,
+                    createdAt = 1000L,
+                    updatedAt = 1000L,
+                    expiresAt = cpStore.defaultExpiresAt(1000L),
+                    snapshotId = "s2",
+                    expectedHeadId = null,
+                    compressionType = "ZSTD",
+                    sourceDataBytes = 100L,
+                    displayBytes = obj.totalSize,
+                    `object` = obj,
+                    md5Text = "${obj.md5}  user.tar.zst\n",
+                    manifestSha256 = mSha,
+                    manifestSize = mSize,
+                    uploadedParts = setOf(s00.name, s01s00.name),
+                ),
+            )
+            val loaded = cpStore.loadBySlotKey(slotKey)!!
+            val remote = FakeRemoteStore()
+            val coordinator = SnapshotCommitCoordinator(remote, "/remote")
+            val objDir = coordinator.objectDir(obj.objectId)
+            remote.mkdirsStrict(objDir)
+            remote.files["$objDir/${s00.name}"] = s00Bytes
+            remote.files["$objDir/${s01s00.name}"] = s01s00Bytes
+            // Delayed-materialized superseded ancestors from prior interrupted run
+            remote.files["$objDir/user.tar.zst.part.aai"] = ByteArray(1024) { 9 }
+            remote.files["$objDir/user.tar.zst.part.aai.s01"] = ByteArray(512) { 8 }
+            // Also verify truly unknown extra file is still strictly rejected first
+            remote.files["$objDir/rogue_extra.bin"] = ByteArray(16) { 7 }
+
+            val grant = SnapshotCommitCoordinator.ResumeGrant(
+                objectId = obj.objectId,
+                uploadedParts = loaded.record.uploadedParts,
+                onPartUploaded = { cpStore.markPartUploaded(slotKey, it) },
+                onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+            )
+            val upload = SnapshotCommitCoordinator.UploadObject(obj, cpStore.partFilesMap(loaded), loaded.record.md5Text)
+            assertThrows(SnapshotStoreException::class.java) {
+                coordinator.commitFromCheckpoint(loaded.record, upload, loaded.manifestFile, grant, publishHead = true)
+            }
+            // Remove rogue file -> superseded parents are automatically cleaned and resume completes!
+            remote.files.remove("$objDir/rogue_extra.bin")
+            coordinator.commitFromCheckpoint(loaded.record, upload, loaded.manifestFile, grant, publishHead = true)
+            assertFalse("$objDir/user.tar.zst.part.aai" in remote.files)
+            assertFalse("$objDir/user.tar.zst.part.aai.s01" in remote.files)
+            assertEquals("s2", coordinator.readHead()!!.snapshots["user"])
+        }
+    }
+
+    @Test
+    fun refreshExpirySlidesCheckpointTtlForwardForStagedResumeNearBoundary() {
+        val cpRoot = Files.createTempDirectory("cp-refresh-expiry").toFile().apply { deleteOnExit() }
+        var nowMs = 1_000L
+        val cpStore = SnapshotCheckpointStore(cpRoot, ttlMs = 10_000L, clockMs = { nowMs })
+        val slotKey = cpStore.slotKey("dav", "/remote", "com.tencent.mm", 0, "user")
+        val staging = cpStore.prepareFreshSlot(slotKey)
+        val bytes = ByteArray(1024) { 1 }
+        val partFile = File(staging, "user.tar.zst.part.aaa").apply { writeBytes(bytes) }
+        val obj = Chain.SnapshotObject(
+            objectId = "s1_base",
+            archiveName = "user.tar.zst",
+            md5 = md5(bytes),
+            totalSize = bytes.size.toLong(),
+            parts = listOf(Chain.ObjectPart(partFile.name, partFile.length())),
+        )
+        cpStore.save(
+            slotKey,
+            SnapshotCheckpointStore.Record(
+                cloudName = "dav",
+                remotePath = "/remote",
+                packageName = "com.tencent.mm",
+                userId = 0,
+                dataType = "user",
+                mode = SnapshotCheckpointStore.MODE_V1,
+                createdAt = nowMs,
+                updatedAt = nowMs,
+                expiresAt = cpStore.defaultExpiresAt(nowMs), // 11_000L
+                snapshotId = "s1",
+                expectedHeadId = null,
+                compressionType = "ZSTD",
+                sourceDataBytes = 1024L,
+                displayBytes = 1024L,
+                `object` = obj,
+                md5Text = "${obj.md5}  user.tar.zst\n",
+                manifestSha256 = sha256("m"),
+                manifestSize = 10L,
+                uploadedParts = setOf(partFile.name),
+                md5Uploaded = true,
+            ),
+        )
+        nowMs = 10_500L // right before expiry (11_000L)
+        cpStore.refreshExpiry(slotKey)
+        nowMs = 15_000L // past original 11_000L expiry, but within refreshed 20_500L
+        assertFalse("Refreshed staged checkpoint must not be expired", slotKey in cpStore.findExpiredSlotKeys())
+        assertEquals(20_500L, cpStore.loadBySlotKey(slotKey)!!.record.expiresAt)
+    }
 }

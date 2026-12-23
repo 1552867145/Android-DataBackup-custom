@@ -389,6 +389,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
                 deferHeadPublish = batch != null,
                 cloudName = mCloudEntity.name,
                 onCheckpointStaged = { slotKey -> batch?.stagedCheckpointSlots?.add(slotKey) },
+                protectedSlotKeys = batch?.stagedCheckpointSlots?.toSet().orEmpty(),
             )
             val state = t.get(type).state
             if (state == OperationState.DONE) {
