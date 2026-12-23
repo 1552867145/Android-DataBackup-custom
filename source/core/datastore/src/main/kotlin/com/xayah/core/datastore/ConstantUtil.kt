@@ -31,8 +31,8 @@ object ConstantUtil {
         "Download" to "${DEFAULT_PATH_PARENT}/Download",
     )
 
-    const val DOC_LINK = "https://github.com/boluo4169-commits/Android-DataBackup-custom"
-    const val GITHUB_LINK = "https://github.com/boluo4169-commits/Android-DataBackup-custom"
+    const val DOC_LINK = "https://github.com/1552867145/Android-DataBackup-custom"
+    const val GITHUB_LINK = "https://github.com/1552867145/Android-DataBackup-custom"
     const val CHANGELOG_LINK = "$GITHUB_LINK/blob/main/CHANGELOG.md"
     const val CHAT_LINK = "https://t.me/databackupchat"
 
