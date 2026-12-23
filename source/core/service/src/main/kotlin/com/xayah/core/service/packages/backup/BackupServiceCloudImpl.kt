@@ -76,7 +76,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     override suspend fun onTargetDirsCreated() {
         var phase = false
         try {
-            mCloudRepo.getClient().also { (c, e) ->
+            mCloudRepo.getClient(mSelectionScope.cloudName?.ifBlank { null }).also { (c, e) ->
                 mCloudEntity = e
                 mClient = c
             }
@@ -579,7 +579,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     override suspend fun clear() {
         mRootService.deleteRecursively(mRootDir)
-        mClient.disconnect()
+        if (::mClient.isInitialized) mClient.disconnect()
     }
 
     // 修复：保留历史备份在云场景失效。归档旧主备份需在远程执行 rename，否则旧备份被新备份上传覆盖。

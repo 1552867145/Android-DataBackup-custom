@@ -38,7 +38,7 @@ class SchedulePackageSelectorTest {
     }
 
     @Test
-    fun `schedule entity defaults selectedPackages to empty list`() {
+    fun `schedule entity defaults selectedPackages to empty list and storageMode to Local`() {
         val entity = ScheduleEntity(
             name = "Daily 02:00",
             frequency = ScheduleFrequency.DAILY,
@@ -47,5 +47,22 @@ class SchedulePackageSelectorTest {
             scope = ScheduleScope.APPS_ALL,
         )
         assertTrue(entity.selectedPackages.isEmpty())
+        assertEquals(StorageMode.Local, entity.storageMode)
+        assertEquals("", entity.cloudName)
+    }
+
+    @Test
+    fun `schedule entity preserves explicit cloud target configuration`() {
+        val entity = ScheduleEntity(
+            name = "Daily 03:00",
+            frequency = ScheduleFrequency.DAILY,
+            hour = 3,
+            minute = 0,
+            scope = ScheduleScope.APPS_ALL_FILES,
+            storageMode = StorageMode.Cloud,
+            cloudName = "MyWebDAV",
+        )
+        assertEquals(StorageMode.Cloud, entity.storageMode)
+        assertEquals("MyWebDAV", entity.cloudName)
     }
 }

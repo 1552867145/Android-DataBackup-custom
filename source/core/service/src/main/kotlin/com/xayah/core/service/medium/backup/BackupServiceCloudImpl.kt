@@ -58,20 +58,38 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     override suspend fun onTargetDirsCreated() {
-        mCloudRepo.getClient().also { (c, e) ->
-            mCloudEntity = e
-            mClient = c
+        try {
+            mCloudRepo.getClient(mSelectionScope.cloudName?.ifBlank { null }).also { (c, e) ->
+                mCloudEntity = e
+                mClient = c
+            }
+
+            mRemotePath = mCloudEntity.remote
+            mRemoteFilesDir = mPathUtil.getCloudRemoteFilesDir(mRemotePath)
+            mRemoteConfigsDir = mPathUtil.getCloudRemoteConfigsDir(mRemotePath)
+            mTaskEntity.update(cloud = mCloudEntity.name, backupDir = mRemotePath)
+
+            log { "Trying to create: $mRemoteFilesDir." }
+            log { "Trying to create: $mRemoteConfigsDir." }
+            mClient.mkdirRecursively(mRemoteFilesDir)
+            mClient.mkdirRecursively(mRemoteConfigsDir)
+        } catch (e: Throwable) {
+            mCloudInitFailure = e.message ?: e.javaClass.simpleName
+            throw e
         }
+    }
 
-        mRemotePath = mCloudEntity.remote
-        mRemoteFilesDir = mPathUtil.getCloudRemoteFilesDir(mRemotePath)
-        mRemoteConfigsDir = mPathUtil.getCloudRemoteConfigsDir(mRemotePath)
-        mTaskEntity.update(cloud = mCloudEntity.name, backupDir = mRemotePath)
-
-        log { "Trying to create: $mRemoteFilesDir." }
-        log { "Trying to create: $mRemoteConfigsDir." }
-        mClient.mkdirRecursively(mRemoteFilesDir)
-        mClient.mkdirRecursively(mRemoteConfigsDir)
+    override suspend fun onProcessing() {
+        if (!::mClient.isInitialized) {
+            val reason = "Cloud target initialization failed: ${mCloudInitFailure.orEmpty()}"
+            log { reason }
+            mMediaEntities.forEach { media ->
+                media.update(state = OperationState.ERROR, log = reason)
+            }
+            mTaskEntity.update(totalCount = mMediaEntities.size, successCount = 0, failureCount = mMediaEntities.size)
+            return
+        }
+        super.onProcessing()
     }
 
     private fun getRemoteFileDir(archivesRelativeDir: String) = "${mRemoteFilesDir}/${archivesRelativeDir}"
@@ -197,6 +215,10 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     override suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {
+        if (!::mClient.isInitialized) {
+            entity.update(state = OperationState.ERROR, progress = 1f, log = "Cloud client not initialized: ${mCloudInitFailure.orEmpty()}")
+            return
+        }
         entity.update(state = OperationState.UPLOADING)
         var flag = true
         var progress = 0f
@@ -215,6 +237,10 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     override suspend fun onConfigsSaved(path: String, entity: ProcessingInfoEntity) {
+        if (!::mClient.isInitialized) {
+            entity.update(state = OperationState.ERROR, progress = 1f, log = "Cloud client not initialized: ${mCloudInitFailure.orEmpty()}")
+            return
+        }
         entity.update(state = OperationState.UPLOADING)
         var flag = true
         var progress = 0f
@@ -234,7 +260,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     override suspend fun clear() {
         mRootService.deleteRecursively(mRootDir)
-        mClient.disconnect()
+        if (::mClient.isInitialized) mClient.disconnect()
     }
 
     @Inject
@@ -258,4 +284,5 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     private lateinit var mRemotePath: String
     private lateinit var mRemoteFilesDir: String
     private lateinit var mRemoteConfigsDir: String
+    private var mCloudInitFailure: String? = null
 }

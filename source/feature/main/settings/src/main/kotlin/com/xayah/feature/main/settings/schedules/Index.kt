@@ -4,10 +4,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -51,7 +54,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.model.ScheduleFrequency
 import com.xayah.core.model.SchedulePackageSelector
 import com.xayah.core.model.ScheduleScope
+import com.xayah.core.model.StorageMode
 import com.xayah.core.model.UserInfo
+import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.ScheduleEntity
 import com.xayah.core.model.includeApps
@@ -78,6 +83,8 @@ fun PageSchedules(viewModel: SchedulesViewModel = hiltViewModel()) {
     val context = LocalContext.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val schedules by viewModel.schedules.collectAsStateWithLifecycle()
+    val clouds by viewModel.clouds.collectAsStateWithLifecycle()
+    val activatedCloudName by viewModel.activatedCloudName.collectAsStateWithLifecycle()
     val backupApps by viewModel.backupApps.collectAsStateWithLifecycle()
     val users by viewModel.users.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<ScheduleEntity?>(null) }
@@ -138,6 +145,8 @@ fun PageSchedules(viewModel: SchedulesViewModel = hiltViewModel()) {
     if (showSheet) {
         ScheduleFormSheet(
             initial = editing,
+            clouds = clouds,
+            activatedCloudName = activatedCloudName,
             users = users,
             backupApps = backupApps,
             onDismiss = { showSheet = false },
@@ -190,6 +199,35 @@ private fun buildScheduleName(context: android.content.Context, schedule: Schedu
     return "$freq $time"
 }
 
+internal fun resolveEffectiveScheduleCloudName(
+    selectedCloudName: String,
+    activatedCloudName: String,
+    availableCloudNames: List<String>,
+): String {
+    if (availableCloudNames.isEmpty()) return ""
+    val trimmed = selectedCloudName.trim()
+    if (trimmed.isNotEmpty() && trimmed in availableCloudNames) return trimmed
+    val active = activatedCloudName.trim()
+    if (active.isNotEmpty() && active in availableCloudNames) return active
+    return availableCloudNames.first()
+}
+
+internal fun formatScheduleTargetSummary(
+    storageMode: StorageMode,
+    cloudName: String,
+): String = when (storageMode) {
+    StorageMode.Local -> "本地"
+    StorageMode.Cloud -> {
+        val trimmed = cloudName.trim()
+        if (trimmed.isNotEmpty()) "云端 ($trimmed)" else "云端"
+    }
+}
+
+internal fun canConfirmScheduleTarget(
+    storageMode: StorageMode,
+    effectiveCloudName: String,
+): Boolean = storageMode == StorageMode.Local || effectiveCloudName.isNotBlank()
+
 @Composable
 private fun scopeLabel(schedule: ScheduleEntity): String {
     val context = LocalContext.current
@@ -198,11 +236,13 @@ private fun scopeLabel(schedule: ScheduleEntity): String {
         ScheduleScope.APPS_ALL_FILES -> context.getString(R.string.schedule_scope_apps_files)
         ScheduleScope.FILES_ONLY -> context.getString(R.string.schedule_scope_files)
     }
-    return if (schedule.includeApps && schedule.selectedPackages.isNotEmpty()) {
+    val scopePart = if (schedule.includeApps && schedule.selectedPackages.isNotEmpty()) {
         "$base (${schedule.selectedPackages.size})"
     } else {
         base
     }
+    val targetPart = formatScheduleTargetSummary(schedule.storageMode, schedule.cloudName)
+    return "$scopePart · $targetPart"
 }
 
 @ExperimentalMaterial3Api
@@ -256,10 +296,13 @@ private fun ScheduleCard(
     }
 }
 
+@ExperimentalLayoutApi
 @ExperimentalMaterial3Api
 @Composable
 private fun ScheduleFormSheet(
     initial: ScheduleEntity?,
+    clouds: List<CloudEntity>,
+    activatedCloudName: String,
     users: List<UserInfo>,
     backupApps: List<PackageEntity>,
     onDismiss: () -> Unit,
@@ -270,12 +313,27 @@ private fun ScheduleFormSheet(
     var dayOfWeek by remember { mutableStateOf(initial?.dayOfWeek ?: 1) }
     var dayOfMonth by remember { mutableStateOf(initial?.dayOfMonth ?: 1) }
     var scope by remember { mutableStateOf(initial?.scope ?: ScheduleScope.APPS_ALL) }
+    var storageMode by remember { mutableStateOf(initial?.storageMode ?: StorageMode.Local) }
+    var cloudName by remember { mutableStateOf(initial?.cloudName.orEmpty()) }
     var selectedPackages by remember { mutableStateOf(initial?.selectedPackages.orEmpty().toSet()) }
     var showAppPicker by remember { mutableStateOf(false) }
     var requireCharging by remember { mutableStateOf(initial?.requireCharging ?: false) }
     var requireBatteryNotLow by remember { mutableStateOf(initial?.requireBatteryNotLow ?: false) }
     var requireUnmetered by remember { mutableStateOf(initial?.requireUnmetered ?: false) }
     val context = LocalContext.current
+
+    val availableCloudNames = remember(clouds) { clouds.map { it.name } }
+    val effectiveCloudName = remember(cloudName, activatedCloudName, availableCloudNames) {
+        resolveEffectiveScheduleCloudName(
+            selectedCloudName = cloudName,
+            activatedCloudName = activatedCloudName,
+            availableCloudNames = availableCloudNames,
+        )
+    }
+    val initialCloudMissing = initial?.storageMode == StorageMode.Cloud &&
+        initial.cloudName.isNotBlank() &&
+        initial.cloudName !in availableCloudNames
+    val canConfirm = canConfirmScheduleTarget(storageMode, effectiveCloudName)
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -372,6 +430,53 @@ private fun ScheduleFormSheet(
                 }
             }
 
+            Text(text = "备份位置", fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(SizeTokens.Level8)) {
+                FilterChip(
+                    selected = storageMode == StorageMode.Local,
+                    onClick = { storageMode = StorageMode.Local },
+                    label = { Text(text = "本地") }
+                )
+                FilterChip(
+                    selected = storageMode == StorageMode.Cloud,
+                    onClick = {
+                        storageMode = StorageMode.Cloud
+                        if (cloudName.isBlank() && effectiveCloudName.isNotBlank()) {
+                            cloudName = effectiveCloudName
+                        }
+                    },
+                    label = { Text(text = "云端") }
+                )
+            }
+
+            if (storageMode == StorageMode.Cloud) {
+                if (clouds.isEmpty()) {
+                    Text(
+                        text = "尚未配置云端账号，请先在云端页面添加账号",
+                        color = ThemedColorSchemeKeyTokens.Error.value,
+                    )
+                } else {
+                    if (initialCloudMissing) {
+                        Text(
+                            text = "原云端账号「${initial?.cloudName.orEmpty()}」已不存在，已切换至「$effectiveCloudName」",
+                            color = ThemedColorSchemeKeyTokens.Error.value,
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(SizeTokens.Level8),
+                        verticalArrangement = Arrangement.spacedBy(SizeTokens.Level4),
+                    ) {
+                        clouds.forEach { cloud ->
+                            FilterChip(
+                                selected = effectiveCloudName == cloud.name,
+                                onClick = { cloudName = cloud.name },
+                                label = { Text(text = "${cloud.name} (${cloud.type.name})") }
+                            )
+                        }
+                    }
+                }
+            }
+
             Text(text = stringResource(id = R.string.schedule_conditions), fontWeight = FontWeight.Bold)
             ConditionRow(label = stringResource(id = R.string.require_charging), checked = requireCharging) { requireCharging = it }
             ConditionRow(label = stringResource(id = R.string.require_battery_not_low), checked = requireBatteryNotLow) { requireBatteryNotLow = it }
@@ -381,8 +486,10 @@ private fun ScheduleFormSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = SizeTokens.Level16),
+                enabled = canConfirm,
                 onClick = {
                     val base = initial ?: ScheduleEntity(name = "", frequency = frequency, hour = 0, minute = 0, scope = scope)
+                    val resolvedCloud = if (storageMode == StorageMode.Cloud) effectiveCloudName else ""
                     val edited = base.copy(
                         frequency = frequency,
                         hour = timeState.hour,
@@ -391,6 +498,8 @@ private fun ScheduleFormSheet(
                         dayOfMonth = if (frequency == ScheduleFrequency.MONTHLY) dayOfMonth else null,
                         scope = scope,
                         selectedPackages = if (scope.includeApps) SchedulePackageSelector.normalize(selectedPackages) else emptyList(),
+                        storageMode = storageMode,
+                        cloudName = resolvedCloud,
                         requireCharging = requireCharging,
                         requireBatteryNotLow = requireBatteryNotLow,
                         requireUnmetered = requireUnmetered,
@@ -402,6 +511,7 @@ private fun ScheduleFormSheet(
                     Text(text = stringResource(id = R.string.confirm))
                 }
             )
+            Spacer(modifier = Modifier.navigationBarsPadding())
         }
     }
 

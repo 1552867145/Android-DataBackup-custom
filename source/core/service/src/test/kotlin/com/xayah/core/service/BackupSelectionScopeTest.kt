@@ -266,4 +266,12 @@ class BackupSelectionScopeTest {
         assertFalse(canReuseInitializedService(explicitMedia, BackupSelectionScope.GlobalActivated))
         assertFalse(canReuseInitializedService(explicitMedia, explicitMedia))
     }
+
+    @Test
+    fun `cloudName propagates on explicit scopes and remains null on GlobalActivated`() {
+        assertEquals(null, BackupSelectionScope.GlobalActivated.cloudName)
+        assertEquals(null, BackupSelectionScope.ExplicitPackages(emptyList()).cloudName)
+        assertEquals("MyWebDAV", BackupSelectionScope.ExplicitPackages(emptyList(), cloudName = "MyWebDAV").cloudName)
+        assertEquals("HomeNAS", BackupSelectionScope.ExplicitMedia(emptyList(), cloudName = "HomeNAS").cloudName)
+    }
 }

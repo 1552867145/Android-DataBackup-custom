@@ -28,7 +28,7 @@ import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 
 @Database(
-    version = 11,
+    version = 12,
     exportSchema = true,
     entities = [
         PackageEntity::class,
@@ -59,6 +59,8 @@ import com.xayah.core.model.database.TaskEntity
         // 改由 ManualMigrations.MIGRATION_9_10 手写重建该表（见 DatabaseMigration.kt）。
         // v10 → v11：ScheduleEntity 新增 selectedPackages 列（默认值 "[]"）
         AutoMigration(from = 10, to = 11),
+        // v11 → v12：ScheduleEntity 新增 storageMode（默认 "Local"）与 cloudName（默认 ""）
+        AutoMigration(from = 11, to = 12),
     ]
 )
 @TypeConverters(StringListConverters::class)

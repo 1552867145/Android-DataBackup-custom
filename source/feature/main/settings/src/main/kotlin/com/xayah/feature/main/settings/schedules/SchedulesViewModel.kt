@@ -5,10 +5,13 @@ import android.content.pm.ApplicationInfo
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.xayah.core.data.repository.AppsRepo
+import com.xayah.core.data.repository.CloudRepository
 import com.xayah.core.data.repository.ScheduleRepository
 import com.xayah.core.data.repository.UsersRepo
+import com.xayah.core.datastore.readCloudActivatedAccountName
 import com.xayah.core.model.OpType
 import com.xayah.core.model.UserInfo
+import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.ScheduleEntity
 import com.xayah.core.util.launchOnDefault
@@ -26,11 +29,20 @@ import javax.inject.Inject
 class SchedulesViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val scheduleRepo: ScheduleRepository,
+    cloudRepo: CloudRepository,
     appsRepo: AppsRepo,
     usersRepo: UsersRepo,
 ) : ViewModel() {
     val schedules: StateFlow<List<ScheduleEntity>> = scheduleRepo.queryAllFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val clouds: StateFlow<List<CloudEntity>> = cloudRepo.clouds
+        .catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val activatedCloudName: StateFlow<String> = context.readCloudActivatedAccountName()
+        .catch { emit("") }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
 
     val users: StateFlow<List<UserInfo>> = usersRepo.getUsers(OpType.BACKUP)
         .catch { emit(emptyList()) }

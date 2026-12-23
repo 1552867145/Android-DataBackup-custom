@@ -12,9 +12,18 @@ import com.xayah.core.model.database.PackageEntity
  *   任务结束后绝不按 `readResetBackupList` 清空用户的手动勾选。
  */
 sealed interface BackupSelectionScope {
+    val cloudName: String? get() = null
+
     data object GlobalActivated : BackupSelectionScope
-    data class ExplicitPackages(val packages: List<PackageEntity>) : BackupSelectionScope
-    data class ExplicitMedia(val media: List<MediaEntity>) : BackupSelectionScope
+    data class ExplicitPackages(
+        val packages: List<PackageEntity>,
+        override val cloudName: String? = null,
+    ) : BackupSelectionScope
+
+    data class ExplicitMedia(
+        val media: List<MediaEntity>,
+        override val cloudName: String? = null,
+    ) : BackupSelectionScope
 }
 
 /**

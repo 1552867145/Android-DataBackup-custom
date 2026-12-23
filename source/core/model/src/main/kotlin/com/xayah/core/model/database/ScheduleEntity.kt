@@ -5,6 +5,7 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.xayah.core.model.ScheduleFrequency
 import com.xayah.core.model.ScheduleScope
+import com.xayah.core.model.StorageMode
 import com.xayah.core.model.includeApps
 import com.xayah.core.model.includeFiles
 import kotlinx.serialization.Serializable
@@ -32,6 +33,18 @@ data class ScheduleEntity(
      */
     @ColumnInfo(defaultValue = "[]")
     val selectedPackages: List<String> = emptyList(),
+    /**
+     * 备份存储位置：本地（默认）或云端。
+     * 兼容旧计划：Room v11 → v12 自动迁移默认值为 Local。
+     */
+    @ColumnInfo(defaultValue = "Local")
+    val storageMode: StorageMode = StorageMode.Local,
+    /**
+     * 云端定时备份目标账号名（对应 CloudEntity.name）。
+     * storageMode == Local 时为空字符串；storageMode == Cloud 且为空时回退当前激活云端账号。
+     */
+    @ColumnInfo(defaultValue = "")
+    val cloudName: String = "",
     val requireCharging: Boolean = false,
     val requireBatteryNotLow: Boolean = false,
     val requireUnmetered: Boolean = false,

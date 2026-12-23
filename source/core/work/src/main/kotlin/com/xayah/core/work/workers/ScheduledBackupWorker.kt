@@ -10,13 +10,16 @@ import com.xayah.core.data.repository.ScheduleRepository
 import com.xayah.core.data.repository.TaskRepository
 import com.xayah.core.model.ScheduleScope
 import com.xayah.core.model.OperationState
+import com.xayah.core.model.StorageMode
 import com.xayah.core.model.database.ScheduleEntity
 import com.xayah.core.model.includeApps
 import com.xayah.core.model.includeFiles
 import com.xayah.core.service.AbstractProcessingServiceProxy
 import com.xayah.core.service.BackupSelectionScope
-import com.xayah.core.service.medium.backup.ProcessingServiceProxyLocalImpl as MediumBackupProxy
-import com.xayah.core.service.packages.backup.ProcessingServiceProxyLocalImpl as PackagesBackupProxy
+import com.xayah.core.service.medium.backup.ProcessingServiceProxyCloudImpl as MediumCloudBackupProxy
+import com.xayah.core.service.medium.backup.ProcessingServiceProxyLocalImpl as MediumLocalBackupProxy
+import com.xayah.core.service.packages.backup.ProcessingServiceProxyCloudImpl as PackagesCloudBackupProxy
+import com.xayah.core.service.packages.backup.ProcessingServiceProxyLocalImpl as PackagesLocalBackupProxy
 import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.command.BaseUtil
 import com.xayah.core.util.withLog
@@ -27,13 +30,28 @@ import dagger.assisted.AssistedInject
 import kotlinx.coroutines.flow.first
 import java.io.IOException
 
+internal data class ResolvedScheduleBackupTarget(
+    val storageMode: StorageMode,
+    val cloudName: String?,
+)
+
+internal fun resolveScheduleBackupTarget(
+    storageMode: StorageMode,
+    cloudName: String,
+): ResolvedScheduleBackupTarget = when (storageMode) {
+    StorageMode.Local -> ResolvedScheduleBackupTarget(StorageMode.Local, null)
+    StorageMode.Cloud -> ResolvedScheduleBackupTarget(StorageMode.Cloud, cloudName.trim().ifBlank { null })
+}
+
 /**
  * 定时备份执行器。两种模式：
  * - 计划模式（默认）：按 scheduleId 读库执行，无论成败都自我重排下一次（否则计划静默死掉）。
  * - 一键模式（KEY_ONE_SHOT）：范围由 inputData 指定，不读库、不重排。
  * 执行条件（充电/电量/非计费网络）由 WorkManager Constraints 表达，条件不满足时系统自动顺延。
+ * 存储路径：按计划持久化的 storageMode（本地/云端）与 cloudName 路由至对应本地或云端备份服务，
+ * 绝不改写全局手动备份勾选或全局激活云端账号。
  * 与手动备份/其他计划串行：由 [ScheduledBackupCoordinator] 原子串行化忙检查、范围只读解析与任务初始化，
- * 绝不改写全局手动备份勾选；检测到处理中任务时 Result.retry()（走退避策略）。
+ * 检测到处理中任务时 Result.retry()（走退避策略）。
  */
 @HiltWorker
 internal class ScheduledBackupWorker @AssistedInject constructor(
@@ -43,34 +61,49 @@ internal class ScheduledBackupWorker @AssistedInject constructor(
     private val appsRepo: AppsRepo,
     private val filesRepo: FilesRepo,
     private val taskRepo: TaskRepository,
-    private val packagesBackupProxy: PackagesBackupProxy,
-    private val mediumBackupProxy: MediumBackupProxy,
+    private val packagesLocalBackupProxy: PackagesLocalBackupProxy,
+    private val packagesCloudBackupProxy: PackagesCloudBackupProxy,
+    private val mediumLocalBackupProxy: MediumLocalBackupProxy,
+    private val mediumCloudBackupProxy: MediumCloudBackupProxy,
     private val coordinator: ScheduledBackupCoordinator,
 ) : CoroutineWorker(appContext, workerParams) {
     override suspend fun doWork(): Result {
         val oneShot = inputData.getBoolean(KEY_ONE_SHOT, false)
         val scope: ScheduleScope
+        val target: ResolvedScheduleBackupTarget
         var schedule: ScheduleEntity? = null
         if (oneShot) {
             scope = inputData.getString(KEY_SCOPE)?.let { runCatching { ScheduleScope.valueOf(it) }.getOrNull() }
                 ?: ScheduleScope.APPS_ALL_FILES
+            val rawMode = inputData.getString(KEY_STORAGE_MODE)?.let { runCatching { StorageMode.valueOf(it) }.getOrNull() }
+                ?: StorageMode.Local
+            val rawCloud = inputData.getString(KEY_CLOUD_NAME).orEmpty()
+            target = resolveScheduleBackupTarget(rawMode, rawCloud)
         } else {
             val scheduleId = inputData.getLong(KEY_SCHEDULE_ID, -1L)
             if (scheduleId < 0L) return Result.failure()
             schedule = scheduleRepo.query(scheduleId) ?: return Result.failure()
             if (schedule.enabled.not()) return Result.failure()
             scope = schedule.scope
+            target = resolveScheduleBackupTarget(schedule.storageMode, schedule.cloudName)
         }
+
+        val useCloud = target.storageMode == StorageMode.Cloud
+        val packagesProxy: AbstractProcessingServiceProxy = if (useCloud) packagesCloudBackupProxy else packagesLocalBackupProxy
+        val mediumProxy: AbstractProcessingServiceProxy = if (useCloud) mediumCloudBackupProxy else mediumLocalBackupProxy
 
         val phases = buildList {
             if (scope.includeApps) {
                 val selected = schedule?.selectedPackages.orEmpty()
                 add(
                     buildPhaseSpec(
-                        proxy = packagesBackupProxy,
+                        proxy = packagesProxy,
                         label = "应用",
                         resolveScope = {
-                            BackupSelectionScope.ExplicitPackages(appsRepo.resolvePackagesForSchedule(selected))
+                            BackupSelectionScope.ExplicitPackages(
+                                packages = appsRepo.resolvePackagesForSchedule(selected),
+                                cloudName = target.cloudName,
+                            )
                         },
                     )
                 )
@@ -78,10 +111,13 @@ internal class ScheduledBackupWorker @AssistedInject constructor(
             if (scope.includeFiles) {
                 add(
                     buildPhaseSpec(
-                        proxy = mediumBackupProxy,
+                        proxy = mediumProxy,
                         label = "文件",
                         resolveScope = {
-                            BackupSelectionScope.ExplicitMedia(filesRepo.resolveFilesForSchedule())
+                            BackupSelectionScope.ExplicitMedia(
+                                media = filesRepo.resolveFilesForSchedule(),
+                                cloudName = target.cloudName,
+                            )
                         },
                     )
                 )
@@ -166,5 +202,7 @@ internal class ScheduledBackupWorker @AssistedInject constructor(
         const val KEY_SCHEDULE_ID = "scheduleId"
         const val KEY_ONE_SHOT = "oneShot"
         const val KEY_SCOPE = "scope"
+        const val KEY_STORAGE_MODE = "storageMode"
+        const val KEY_CLOUD_NAME = "cloudName"
     }
 }
