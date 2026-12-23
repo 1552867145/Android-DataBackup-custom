@@ -1,6 +1,9 @@
 package com.xayah.feature.main.settings.schedules
 
 import android.content.pm.ApplicationInfo
+import android.os.Build
+import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -8,10 +11,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -33,6 +38,7 @@ import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,11 +47,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import com.xayah.core.model.SchedulePackageSelector
 import com.xayah.core.model.UserInfo
 import com.xayah.core.model.database.PackageEntity
@@ -133,6 +146,32 @@ internal fun filterSchedulePickerApps(
     }
 }
 
+internal data class PickerSafeAreaPadding(
+    val extraTopDp: Float,
+    val extraBottomDp: Float,
+    val extraEndDp: Float,
+)
+
+internal fun computePickerSafeAreaPadding(
+    dialogSafeTopDp: Float,
+    hostSafeTopDp: Float,
+    dialogSafeBottomDp: Float,
+    hostSafeBottomDp: Float,
+    dialogSafeEndDp: Float,
+    hostSafeEndDp: Float,
+    minBottomMarginDp: Float = 16f,
+    minEndMarginDp: Float = 8f,
+): PickerSafeAreaPadding {
+    val missingTop = (hostSafeTopDp - dialogSafeTopDp).coerceAtLeast(0f)
+    val missingBottom = (hostSafeBottomDp - dialogSafeBottomDp).coerceAtLeast(0f)
+    val extraEnd = maxOf(dialogSafeEndDp, hostSafeEndDp) + minEndMarginDp
+    return PickerSafeAreaPadding(
+        extraTopDp = missingTop,
+        extraBottomDp = missingBottom + minBottomMarginDp,
+        extraEndDp = extraEnd,
+    )
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun ScheduleAppPickerDialog(
@@ -142,6 +181,16 @@ internal fun ScheduleAppPickerDialog(
     onDismiss: () -> Unit,
     onConfirm: (Set<String>) -> Unit,
 ) {
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val isRtl = layoutDirection == LayoutDirection.Rtl
+    val hostSafeDrawing = WindowInsets.safeDrawing
+    val hostSafeTopDp = with(density) { hostSafeDrawing.getTop(this).toDp().value }
+    val hostSafeBottomDp = with(density) { hostSafeDrawing.getBottom(this).toDp().value }
+    val hostSafeEndDp = with(density) {
+        (if (isRtl) hostSafeDrawing.getLeft(this, layoutDirection) else hostSafeDrawing.getRight(this, layoutDirection)).toDp().value
+    }
+
     val mergedUsers = remember(users, backupApps) { mergeSchedulePickerUsers(users, backupApps) }
     var draft by remember(initialSelected) { mutableStateOf(initialSelected) }
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -178,12 +227,53 @@ internal fun ScheduleAppPickerDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.let { window ->
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                window.setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                window.setDimAmount(0f)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+            }
+        }
+
+        val dialogSafeDrawing = WindowInsets.safeDrawing
+        val dialogSafeTopDp = with(density) { dialogSafeDrawing.getTop(this).toDp().value }
+        val dialogSafeBottomDp = with(density) { dialogSafeDrawing.getBottom(this).toDp().value }
+        val dialogSafeEndDp = with(density) {
+            (if (isRtl) dialogSafeDrawing.getLeft(this, layoutDirection) else dialogSafeDrawing.getRight(this, layoutDirection)).toDp().value
+        }
+        val safePadding = computePickerSafeAreaPadding(
+            dialogSafeTopDp = dialogSafeTopDp,
+            hostSafeTopDp = hostSafeTopDp,
+            dialogSafeBottomDp = dialogSafeBottomDp,
+            hostSafeBottomDp = hostSafeBottomDp,
+            dialogSafeEndDp = dialogSafeEndDp,
+            hostSafeEndDp = hostSafeEndDp,
+        )
+
         Surface(modifier = Modifier.fillMaxSize()) {
             Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = {
-                    Column {
+                    Column(modifier = Modifier.padding(top = safePadding.extraTopDp.dp)) {
                         SecondaryTopBar(
                             scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
                             title = "选择定时备份应用",
@@ -255,6 +345,10 @@ internal fun ScheduleAppPickerDialog(
                 },
                 floatingActionButton = {
                     ExtendedFloatingActionButton(
+                        modifier = Modifier.padding(
+                            bottom = safePadding.extraBottomDp.dp,
+                            end = safePadding.extraEndDp.dp,
+                        ),
                         onClick = { onConfirm(SchedulePackageSelector.normalize(draft).toSet()) },
                         icon = { Icon(imageVector = Icons.Rounded.Check, contentDescription = null) },
                         text = { Text(text = "${stringResource(id = R.string.confirm)} ($selectedCount)") },
@@ -324,7 +418,7 @@ internal fun ScheduleAppPickerDialog(
                             }
                         }
                         item {
-                            Spacer(modifier = Modifier.height(SizeTokens.Level80))
+                            Spacer(modifier = Modifier.height(96.dp + safePadding.extraBottomDp.dp))
                         }
                     }
                 }

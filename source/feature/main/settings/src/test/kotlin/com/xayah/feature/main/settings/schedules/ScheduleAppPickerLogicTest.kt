@@ -112,4 +112,33 @@ class ScheduleAppPickerLogicTest {
         val cleared = toggleScheduleAppSelection(legacy, wx999, select = false)
         assertTrue(cleared.isEmpty())
     }
+
+    @Test
+    fun safeAreaPaddingCompensatesMissingDialogInsetsWithoutDoublePadding() {
+        // When dialog already reports full safeDrawing insets matching host, only breathing margin is added
+        val normal = computePickerSafeAreaPadding(
+            dialogSafeTopDp = 32f,
+            hostSafeTopDp = 32f,
+            dialogSafeBottomDp = 48f,
+            hostSafeBottomDp = 48f,
+            dialogSafeEndDp = 0f,
+            hostSafeEndDp = 0f,
+        )
+        assertEquals(0f, normal.extraTopDp, 0.01f)
+        assertEquals(16f, normal.extraBottomDp, 0.01f)
+        assertEquals(8f, normal.extraEndDp, 0.01f)
+
+        // When OEM dialog window drops system bar insets (0), host insets are compensated automatically
+        val dropped = computePickerSafeAreaPadding(
+            dialogSafeTopDp = 0f,
+            hostSafeTopDp = 36f,
+            dialogSafeBottomDp = 0f,
+            hostSafeBottomDp = 48f,
+            dialogSafeEndDp = 0f,
+            hostSafeEndDp = 24f,
+        )
+        assertEquals(36f, dropped.extraTopDp, 0.01f)
+        assertEquals(64f, dropped.extraBottomDp, 0.01f)
+        assertEquals(32f, dropped.extraEndDp, 0.01f)
+    }
 }
