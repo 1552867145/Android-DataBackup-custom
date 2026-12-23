@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -328,16 +329,45 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                             md5Text = rec.md5Text,
                             preverifiedMd5 = false,
                         )
+                        val uploadedBefore = rec.uploadedParts.size
+                        val totalParts = rec.`object`.parts.size
+                        val resumeProgressTracker = SnapshotUploadProgressTracker(
+                            prefix = "Resume",
+                            initialUploadedParts = rec.uploadedParts,
+                            initialTotalParts = totalParts,
+                            onContentChanged = { content ->
+                                runCatching {
+                                    runBlocking {
+                                        task.updateInfo(
+                                            type,
+                                            OperationState.UPLOADING,
+                                            bytes = rec.`object`.totalSize,
+                                            content = content,
+                                        )
+                                    }
+                                }
+                            },
+                        )
                         val grant = SnapshotCommitCoordinator.ResumeGrant(
                             objectId = rec.`object`.objectId,
                             uploadedParts = rec.uploadedParts,
                             md5Uploaded = rec.md5Uploaded,
-                            onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
-                            onPartUnconfirmed = { partName -> cpStore.markPartUnconfirmed(slotKey, partName) },
-                            onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                            onPartUploaded = { partName ->
+                                cpStore.markPartUploaded(slotKey, partName)
+                                resumeProgressTracker.onPartUploaded(partName)
+                            },
+                            onPartUnconfirmed = { partName ->
+                                cpStore.markPartUnconfirmed(slotKey, partName)
+                                resumeProgressTracker.onPartUnconfirmed(partName)
+                            },
+                            onMd5Uploaded = {
+                                cpStore.markMd5Uploaded(slotKey)
+                                resumeProgressTracker.onMd5Uploaded()
+                            },
                             adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
                             onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
                                 val res = cpStore.replacePartWithSubParts(slotKey, oldPartName, targetSubPartBytes)
+                                resumeProgressTracker.onAdaptiveResplit(oldPartName, res.updatedObject.parts.size)
                                 SnapshotCommitCoordinator.AdaptiveResplitOutcome(
                                     updatedObject = res.updatedObject,
                                     updatedPartFiles = res.allPartFiles,
@@ -354,14 +384,7 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                 cpStore.recordProactivelyResplitOrigin(slotKey, originName)
                             },
                         )
-                        val uploadedBefore = rec.uploadedParts.size
-                        val totalParts = rec.`object`.parts.size
-                        task.updateInfo(
-                            type,
-                            OperationState.UPLOADING,
-                            bytes = rec.`object`.totalSize,
-                            content = "Resume $uploadedBefore/$totalParts",
-                        )
+                        resumeProgressTracker.emitInitial()
                         val job = coroutineContext
                         job.ensureActive()
                         LogUtil.log {
@@ -647,14 +670,41 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         )
                         cpStore.save(slotKey, record)
                         checkpointPersisted = true
+                        val uploadProgressTracker = SnapshotUploadProgressTracker(
+                            prefix = "Upload",
+                            initialUploadedParts = emptyList(),
+                            initialTotalParts = upload.`object`.parts.size,
+                            onContentChanged = { content ->
+                                runCatching {
+                                    runBlocking {
+                                        task.updateInfo(
+                                            type,
+                                            OperationState.UPLOADING,
+                                            bytes = uploadedBytes,
+                                            content = content,
+                                        )
+                                    }
+                                }
+                            },
+                        )
                         grant = SnapshotCommitCoordinator.ResumeGrant(
                             objectId = upload.`object`.objectId,
-                            onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
-                            onPartUnconfirmed = { partName -> cpStore.markPartUnconfirmed(slotKey, partName) },
-                            onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                            onPartUploaded = { partName ->
+                                cpStore.markPartUploaded(slotKey, partName)
+                                uploadProgressTracker.onPartUploaded(partName)
+                            },
+                            onPartUnconfirmed = { partName ->
+                                cpStore.markPartUnconfirmed(slotKey, partName)
+                                uploadProgressTracker.onPartUnconfirmed(partName)
+                            },
+                            onMd5Uploaded = {
+                                cpStore.markMd5Uploaded(slotKey)
+                                uploadProgressTracker.onMd5Uploaded()
+                            },
                             adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
                             onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
                                 val res = cpStore.replacePartWithSubParts(slotKey, oldPartName, targetSubPartBytes)
+                                uploadProgressTracker.onAdaptiveResplit(oldPartName, res.updatedObject.parts.size)
                                 SnapshotCommitCoordinator.AdaptiveResplitOutcome(
                                     updatedObject = res.updatedObject,
                                     updatedPartFiles = res.allPartFiles,
@@ -669,9 +719,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                 cpStore.recordProactivelyResplitOrigin(slotKey, originName)
                             },
                         )
+                        uploadProgressTracker.emitInitial()
+                    } else {
+                        task.updateInfo(type, OperationState.UPLOADING, bytes = uploadedBytes, content = "Upload")
                     }
-
-                    task.updateInfo(type, OperationState.UPLOADING, bytes = uploadedBytes, content = "WebDAV")
                     val job = coroutineContext
                     job.ensureActive()
                     stage = "commit-v2-head"
@@ -746,14 +797,41 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                         )
                         cpStore.save(slotKey, record)
                         checkpointPersisted = true
+                        val uploadProgressTracker = SnapshotUploadProgressTracker(
+                            prefix = "Upload",
+                            initialUploadedParts = emptyList(),
+                            initialTotalParts = upload.`object`.parts.size,
+                            onContentChanged = { content ->
+                                runCatching {
+                                    runBlocking {
+                                        task.updateInfo(
+                                            type,
+                                            OperationState.UPLOADING,
+                                            bytes = uploadedBytes,
+                                            content = content,
+                                        )
+                                    }
+                                }
+                            },
+                        )
                         grant = SnapshotCommitCoordinator.ResumeGrant(
                             objectId = upload.`object`.objectId,
-                            onPartUploaded = { partName -> cpStore.markPartUploaded(slotKey, partName) },
-                            onPartUnconfirmed = { partName -> cpStore.markPartUnconfirmed(slotKey, partName) },
-                            onMd5Uploaded = { cpStore.markMd5Uploaded(slotKey) },
+                            onPartUploaded = { partName ->
+                                cpStore.markPartUploaded(slotKey, partName)
+                                uploadProgressTracker.onPartUploaded(partName)
+                            },
+                            onPartUnconfirmed = { partName ->
+                                cpStore.markPartUnconfirmed(slotKey, partName)
+                                uploadProgressTracker.onPartUnconfirmed(partName)
+                            },
+                            onMd5Uploaded = {
+                                cpStore.markMd5Uploaded(slotKey)
+                                uploadProgressTracker.onMd5Uploaded()
+                            },
                             adaptiveResplit = SnapshotCommitCoordinator.AdaptiveResplitConfig(),
                             onAdaptiveResplit = { oldPartName, targetSubPartBytes ->
                                 val res = cpStore.replacePartWithSubParts(slotKey, oldPartName, targetSubPartBytes)
+                                uploadProgressTracker.onAdaptiveResplit(oldPartName, res.updatedObject.parts.size)
                                 SnapshotCommitCoordinator.AdaptiveResplitOutcome(
                                     updatedObject = res.updatedObject,
                                     updatedPartFiles = res.allPartFiles,
@@ -768,9 +846,10 @@ internal class PackagesSnapshotBackupUtil @Inject constructor(
                                 cpStore.recordProactivelyResplitOrigin(slotKey, originName)
                             },
                         )
+                        uploadProgressTracker.emitInitial()
+                    } else {
+                        task.updateInfo(type, OperationState.UPLOADING, bytes = uploadedBytes, content = "Upload")
                     }
-
-                    task.updateInfo(type, OperationState.UPLOADING, bytes = uploadedBytes, content = "WebDAV")
                     val job = coroutineContext
                     job.ensureActive()
                     stage = "commit-v1-head"
