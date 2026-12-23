@@ -51,6 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.model.ScheduleFrequency
 import com.xayah.core.model.SchedulePackageSelector
 import com.xayah.core.model.ScheduleScope
+import com.xayah.core.model.UserInfo
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.ScheduleEntity
 import com.xayah.core.model.includeApps
@@ -78,6 +79,7 @@ fun PageSchedules(viewModel: SchedulesViewModel = hiltViewModel()) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val schedules by viewModel.schedules.collectAsStateWithLifecycle()
     val backupApps by viewModel.backupApps.collectAsStateWithLifecycle()
+    val users by viewModel.users.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<ScheduleEntity?>(null) }
     var showSheet by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<ScheduleEntity?>(null) }
@@ -136,6 +138,7 @@ fun PageSchedules(viewModel: SchedulesViewModel = hiltViewModel()) {
     if (showSheet) {
         ScheduleFormSheet(
             initial = editing,
+            users = users,
             backupApps = backupApps,
             onDismiss = { showSheet = false },
             onConfirm = { schedule ->
@@ -257,6 +260,7 @@ private fun ScheduleCard(
 @Composable
 private fun ScheduleFormSheet(
     initial: ScheduleEntity?,
+    users: List<UserInfo>,
     backupApps: List<PackageEntity>,
     onDismiss: () -> Unit,
     onConfirm: (ScheduleEntity) -> Unit,
@@ -402,71 +406,14 @@ private fun ScheduleFormSheet(
     }
 
     if (showAppPicker) {
-        var draft by remember(selectedPackages) { mutableStateOf(selectedPackages) }
-        AlertDialog(
-            onDismissRequest = { showAppPicker = false },
-            title = { Text(text = "选择定时备份应用 (${draft.size})") },
-            text = {
-                if (backupApps.isEmpty()) {
-                    Text(text = "暂无已扫描的备份应用，请先在应用列表刷新。")
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 360.dp),
-                        verticalArrangement = Arrangement.spacedBy(SizeTokens.Level4),
-                    ) {
-                        items(backupApps, key = { "${it.packageName}@${it.userId}" }) { app ->
-                            val key = SchedulePackageSelector.keyOf(app.packageName, app.userId)
-                            val checked = key in draft || app.packageName in draft
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        draft = if (checked) {
-                                            draft - key - app.packageName
-                                        } else {
-                                            draft + key
-                                        }
-                                    }
-                                    .padding(vertical = SizeTokens.Level4),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = { isChecked ->
-                                        draft = if (isChecked) {
-                                            draft + key
-                                        } else {
-                                            draft - key - app.packageName
-                                        }
-                                    },
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    val userSuffix = if (app.userId != 0) " (User ${app.userId})" else ""
-                                    Text(text = "${app.packageInfo.label}$userSuffix", fontWeight = FontWeight.Medium)
-                                    Text(
-                                        text = app.packageName,
-                                        color = ThemedColorSchemeKeyTokens.Outline.value,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    selectedPackages = draft
-                    showAppPicker = false
-                }) {
-                    Text(text = stringResource(id = R.string.confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAppPicker = false }) {
-                    Text(text = stringResource(id = R.string.cancel))
-                }
+        ScheduleAppPickerDialog(
+            users = users,
+            backupApps = backupApps,
+            initialSelected = selectedPackages,
+            onDismiss = { showAppPicker = false },
+            onConfirm = { picked ->
+                selectedPackages = picked
+                showAppPicker = false
             },
         )
     }

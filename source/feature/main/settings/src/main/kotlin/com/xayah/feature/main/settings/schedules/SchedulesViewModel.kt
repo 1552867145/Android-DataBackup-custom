@@ -6,6 +6,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.xayah.core.data.repository.AppsRepo
 import com.xayah.core.data.repository.ScheduleRepository
+import com.xayah.core.data.repository.UsersRepo
+import com.xayah.core.model.OpType
+import com.xayah.core.model.UserInfo
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.ScheduleEntity
 import com.xayah.core.util.launchOnDefault
@@ -14,6 +17,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
@@ -23,8 +27,13 @@ class SchedulesViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val scheduleRepo: ScheduleRepository,
     appsRepo: AppsRepo,
+    usersRepo: UsersRepo,
 ) : ViewModel() {
     val schedules: StateFlow<List<ScheduleEntity>> = scheduleRepo.queryAllFlow()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val users: StateFlow<List<UserInfo>> = usersRepo.getUsers(OpType.BACKUP)
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val backupApps: StateFlow<List<PackageEntity>> = appsRepo.queryBackupAppsFlow()
