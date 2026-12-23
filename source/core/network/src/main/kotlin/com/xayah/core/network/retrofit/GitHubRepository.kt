@@ -7,8 +7,6 @@ import retrofit2.http.GET
 import javax.inject.Inject
 import javax.inject.Singleton
 
-private const val BASE_URL = "https://api.github.com/repos/boluo4169-commits/Android-DataBackup-custom/"
-
 private interface Api {
     @GET(value = "releases")
     suspend fun getReleases(): List<Release>
@@ -19,6 +17,12 @@ private interface Api {
 
 @Singleton
 class GitHubRepository @Inject constructor() {
+    companion object {
+        const val REPO_OWNER = "1552867145"
+        const val REPO_NAME = "Android-DataBackup-custom"
+        const val BASE_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/"
+    }
+
     private val service = Retrofit.Builder()
         .baseUrl(BASE_URL)
         .addConverterFactory(GsonConverterFactory.create())

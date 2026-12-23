@@ -13,6 +13,7 @@ import com.xayah.core.datastore.saveLastUpdateNotifyVersion
 import com.xayah.core.model.database.DirectoryEntity
 import com.xayah.core.network.model.Release
 import com.xayah.core.network.retrofit.GitHubRepository
+import com.xayah.core.network.util.ReleaseUpdateMatcher
 import com.xayah.core.ui.viewmodel.BaseViewModel
 import com.xayah.core.ui.viewmodel.IndexUiEffect
 import com.xayah.core.ui.viewmodel.UiIntent
@@ -36,9 +37,6 @@ sealed class IndexUiIntent : UiIntent {
     data class ToBrowser(val context: Context, val url: String) : IndexUiIntent()
 }
 
-// 应用版本 tag 形如 "v3.7.2"；配套工具等其他 release（如 companion-v1.0）不匹配
-private val appVersionTag = Regex("^v\\d")
-
 @ExperimentalMaterial3Api
 @HiltViewModel
 class IndexViewModel @Inject constructor(
@@ -57,20 +55,19 @@ class IndexViewModel @Inject constructor(
                 }
 
                 runCatching {
-                    // 只在应用版本（tag 以 v 开头，如 v3.6.6）中找最新版；
-                    // 排除配套工具等其他 release（如 companion-v1.0），避免手机端收到无关更新通知
+                    // 只在正式应用版本（tag 以 v+数字 开头且非 draft/prerelease）中找最新版；
+                    // 排除配套工具等其他 release（如 companion-v1.0）及预发布包，避免误推
                     // 国内直连 api.github.com 经常被重置，失败重试一次；再失败只留日志（角标消失属于静默降级）
                     val releases = runCatching { githubRepo.getReleases() }
                         .recoverCatching { githubRepo.getReleases() }
-                        .onFailure { LogUtil.log { "IndexViewModel" to "Update check failed: ${it.message}" } }
+                        .onFailure { LogUtil.log { "IndexViewModel" to "Update check failed (${GitHubRepository.BASE_URL}): ${it.message}" } }
                         .getOrDefault(emptyList())
-                    // 注意：String.matches() 是「整串匹配」，不是「查找」。
-                    // 用 matches(Regex("^v\\d+")) 匹配 "v3.7.2" 会失败（\d+ 吃掉 3 后还剩 ".7.2"），
-                    // 导致所有 release 被过滤掉、更新提示永远不出现 —— 这里必须用 containsMatchIn
-                    val release = releases.firstOrNull { appVersionTag.containsMatchIn(it.tagName) }
-                    LogUtil.log { "IndexViewModel" to "update check: size=${releases.size}, matched=${release?.tagName ?: "null"}" }
-                    // tag 形如 "v3.0.0"，versionName 形如 "3.0.0"，去掉 v 前缀后对比
-                    if (release != null && release.tagName.removePrefix("v") != BuildConfigUtil.VERSION_NAME) {
+                    val release = ReleaseUpdateMatcher.findLatestAppRelease(releases)
+                    val hasNewer = release != null && ReleaseUpdateMatcher.isRemoteVersionNewer(release.tagName, BuildConfigUtil.VERSION_NAME)
+                    LogUtil.log {
+                        "IndexViewModel" to "update check: repo=${GitHubRepository.REPO_OWNER}/${GitHubRepository.REPO_NAME}, size=${releases.size}, matched=${release?.tagName ?: "null"}, local=${BuildConfigUtil.VERSION_NAME}, updateAvailable=$hasNewer"
+                    }
+                    if (release != null && hasNewer) {
                         emitState(state.copy(latestRelease = release))
 
                         // 发现新版本时发一次系统通知（每个版本只发一次；顶栏角标仍常驻）。
@@ -78,7 +75,12 @@ class IndexViewModel @Inject constructor(
                         val notified = context.readLastUpdateNotifyVersion().first()
                         if (notified != release.tagName) {
                             context.saveLastUpdateNotifyVersion(release.tagName)
-                            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(release.assets.firstOrNull { it.url.contains(BuildConfigUtil.FLAVOR_feature) && it.url.contains(BuildConfigUtil.FLAVOR_abi) }?.url ?: release.url))
+                            val downloadUrl = ReleaseUpdateMatcher.resolveDownloadUrl(
+                                release = release,
+                                flavorFeature = BuildConfigUtil.FLAVOR_feature,
+                                flavorAbi = BuildConfigUtil.FLAVOR_abi,
+                            )
+                            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl))
                             val builder = NotificationUtil.getProgressNotificationBuilder(context).setContentIntent(
                                 PendingIntent.getActivity(context, 0, browserIntent, PendingIntent.FLAG_IMMUTABLE)
                             )

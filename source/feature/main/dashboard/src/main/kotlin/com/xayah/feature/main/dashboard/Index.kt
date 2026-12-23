@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.common.util.BuildConfigUtil
 import com.xayah.core.model.OpType
 import com.xayah.core.model.Target
+import com.xayah.core.network.util.ReleaseUpdateMatcher
 import com.xayah.core.ui.component.DismissState
 import com.xayah.core.ui.component.IconButton
 import com.xayah.core.ui.component.LocalSlotScope
@@ -113,8 +114,15 @@ fun PageDashboard() {
                 ).first
                 when (state) {
                     DismissState.CONFIRM -> {
-                        uiState.latestRelease?.assets?.firstOrNull { it.url.contains(BuildConfigUtil.FLAVOR_feature) && it.url.contains(BuildConfigUtil.FLAVOR_abi) }?.apply {
-                            viewModel.emitIntent(IndexUiIntent.ToBrowser(context = context, url = this.url))
+                        uiState.latestRelease?.let { release ->
+                            val downloadUrl = ReleaseUpdateMatcher.resolveDownloadUrl(
+                                release = release,
+                                flavorFeature = BuildConfigUtil.FLAVOR_feature,
+                                flavorAbi = BuildConfigUtil.FLAVOR_abi,
+                            )
+                            if (downloadUrl.isNotBlank()) {
+                                viewModel.emitIntent(IndexUiIntent.ToBrowser(context = context, url = downloadUrl))
+                            }
                         }
                     }
 

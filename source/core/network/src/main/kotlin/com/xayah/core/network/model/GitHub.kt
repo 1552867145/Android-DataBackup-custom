@@ -11,6 +11,8 @@ data class Release(
     @SerializedName("tag_name") val tagName: String = "",
     @SerializedName("assets") val assets: List<Asset> = listOf(),
     @SerializedName("body") val body: String = "",
+    @SerializedName("draft") val draft: Boolean = false,
+    @SerializedName("prerelease") val prerelease: Boolean = false,
 ) {
     val content get() = body.replace(Regex("[*`]"), "")
 }
